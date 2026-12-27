@@ -1,0 +1,673 @@
+/* ==========================================================================
+   PAINTED WORLDS · SCULPTURAL FRAMELESS 3-ACT SANCTUARY PAGES
+   Experience-mode editorial typography set directly over asymmetric 3D
+   negative space (Painted Sky Dome + SanctuarySilhouetteCushion).
+   Zero dark curtains, zero opaque plaques/cards, zero one-sided bars, zero
+   backdrop-filter. Unified Schibsted Grotesk + IBM Plex Mono over crisp
+   neutral light ink (WCAG AA >= 4.5:1 across all five Paint Styles).
+   ========================================================================== */
+
+@keyframes sanctuaryActReveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sanctuaryActExit {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+.sanctuary-page {
+  --sanctuary-ink-primary: var(--ink-primary);
+  --sanctuary-ink-body: rgba(244, 246, 250, 0.94);
+  --sanctuary-ink-muted: rgba(244, 246, 250, 0.82);
+  --sanctuary-ink-prompt: rgba(244, 246, 250, 0.80);
+  --sanctuary-ink-cue: rgba(244, 246, 250, 0.62);
+  --sanctuary-pill-border: rgba(244, 246, 250, 0.22);
+  --sanctuary-pill-border-hover: rgba(244, 246, 250, 0.56);
+  --sanctuary-pill-bg: rgba(244, 246, 250, 0.05);
+  --sanctuary-pill-bg-hover: rgba(244, 246, 250, 0.11);
+  --sanctuary-pill-bg-active: rgba(244, 246, 250, 0.14);
+  --sanctuary-shadow-hero: var(--shadow-text-hero);
+  --sanctuary-shadow-body: var(--shadow-text-body);
+  --headline-px: 0px;
+  --headline-py: 0px;
+  --emblem-px: 0px;
+  --emblem-py: 0px;
+  --prose-px: 0px;
+  --prose-py: 0px;
+
+  position: fixed;
+  inset: 0;
+  z-index: 25;
+  pointer-events: none;
+  color: var(--sanctuary-ink-primary);
+}
+
+/* Watercolour warm nocturnal paper ground lifts ink opacity & multi-layer offset
+   shadow so every body line, metric, and resting pill stays comfortably >= 4.5:1 WCAG AA */
+.sanctuary-page[data-paint-style='watercolour'] {
+  --sanctuary-ink-primary: #fafbfe;
+  --sanctuary-ink-body: rgba(250, 251, 254, 0.97);
+  --sanctuary-ink-muted: rgba(250, 251, 254, 0.90);
+  --sanctuary-ink-prompt: rgba(250, 251, 254, 0.88);
+  --sanctuary-ink-cue: rgba(250, 251, 254, 0.76);
+  --sanctuary-pill-border: rgba(250, 251, 254, 0.30);
+  --sanctuary-pill-border-hover: rgba(250, 251, 254, 0.68);
+  --sanctuary-pill-bg: rgba(250, 251, 254, 0.06);
+  --sanctuary-pill-bg-hover: rgba(250, 251, 254, 0.12);
+  --sanctuary-pill-bg-active: rgba(250, 251, 254, 0.14);
+  --sanctuary-shadow-hero:
+    0 6px 32px rgba(10, 8, 6, 0.90),
+    0 2px 10px rgba(10, 8, 6, 0.80),
+    0 1px 4px rgba(10, 8, 6, 0.72);
+  --sanctuary-shadow-body:
+    0 3px 16px rgba(10, 8, 6, 0.92),
+    0 1px 5px rgba(10, 8, 6, 0.80);
+}
+
+/* --------------------------------------------------------------------------
+   Asymmetric Negative-Space Focal Block (<= 34vw; 80%+ painted canvas open)
+   -------------------------------------------------------------------------- */
+
+.sanctuary-focal {
+  position: absolute;
+  top: 50%;
+  translate: 0 -50%;
+  width: 100%;
+  max-width: min(490px, 34vw);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  pointer-events: none;
+  animation: sanctuaryActReveal var(--dur-view) var(--ease-out-expo) both;
+}
+
+.sanctuary-focal[data-zone='left'] {
+  left: calc(var(--safe-left) + clamp(28px, 5.2vw, 84px));
+  right: auto;
+  text-align: left;
+}
+
+.sanctuary-focal[data-zone='right'] {
+  right: calc(var(--safe-right) + clamp(28px, 5.2vw, 84px));
+  left: auto;
+  text-align: left;
+}
+
+.sanctuary-focal.is-exiting {
+  pointer-events: none;
+  user-select: none;
+  animation: sanctuaryActExit var(--dur-view) var(--ease-out-expo) both;
+}
+
+.sanctuary-focal.is-exiting * {
+  pointer-events: none;
+}
+
+/* --------------------------------------------------------------------------
+   Act 1 Sculptural Display Headline, Word-Scale Contrast & Inline SVG Emblem
+   Display plane shifts +-6px; nested inline emblem reaches +-10px total depth
+   -------------------------------------------------------------------------- */
+
+.sanctuary-headline {
+  font-family: var(--font-display);
+  font-size: var(--text-display-sanctuary);
+  font-weight: 600;
+  line-height: 1.04;
+  letter-spacing: -0.032em;
+  text-wrap: balance;
+  color: var(--sanctuary-ink-primary);
+  text-shadow: var(--sanctuary-shadow-hero);
+  transform: translate3d(var(--headline-px, 0px), var(--headline-py, 0px), 0);
+  will-change: transform;
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-headline-focal {
+  font-weight: 600;
+  letter-spacing: -0.032em;
+}
+
+.sanctuary-headline-quiet {
+  font-size: 0.44em;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--sanctuary-ink-muted);
+  vertical-align: 0.16em;
+}
+
+.sanctuary-emblem-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0.8em;
+  height: 0.8em;
+  margin: 0 0.1em;
+  vertical-align: -0.1em;
+  color: var(--sanctuary-ink-primary);
+  transform: translate3d(
+    calc(var(--emblem-px, 0px) - var(--headline-px, 0px)),
+    calc(var(--emblem-py, 0px) - var(--headline-py, 0px)),
+    0
+  );
+  will-change: transform;
+}
+
+.sanctuary-emblem {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 3px 10px rgba(6, 5, 10, 0.72));
+}
+
+.sanctuary-emblem * {
+  vector-effect: non-scaling-stroke;
+}
+
+/* --------------------------------------------------------------------------
+   Acts 2 & 3 Sculptural Display Lead-In Heading (Zero Kickers Above h2)
+   -------------------------------------------------------------------------- */
+
+.sanctuary-act-lead {
+  font-family: var(--font-display);
+  font-size: var(--text-lead-sanctuary);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -0.028em;
+  text-wrap: balance;
+  color: var(--sanctuary-ink-primary);
+  text-shadow: var(--sanctuary-shadow-hero);
+  transform: translate3d(var(--headline-px, 0px), var(--headline-py, 0px), 0);
+  will-change: transform;
+  pointer-events: auto;
+  user-select: text;
+}
+
+/* --------------------------------------------------------------------------
+   Supporting Prose Depth Plane (+-3px on direct children to avoid double shift)
+   -------------------------------------------------------------------------- */
+
+.sanctuary-focal > .sanctuary-subline,
+.sanctuary-focal > .sanctuary-prose,
+.sanctuary-focal > .sanctuary-metrics,
+.sanctuary-focal > .sanctuary-dialogue,
+.sanctuary-focal > .sanctuary-graph-controls,
+.sanctuary-focal > .sanctuary-ext-link {
+  transform: translate3d(var(--prose-px, 0px), var(--prose-py, 0px), 0);
+  will-change: transform;
+}
+
+.sanctuary-subline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  max-width: 46ch;
+  font-family: var(--font-editorial);
+  font-size: 1.0625rem;
+  line-height: 1.52;
+  text-wrap: balance;
+  color: var(--sanctuary-ink-body);
+  text-shadow: var(--sanctuary-shadow-body);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-micro-label {
+  font-weight: 600;
+  letter-spacing: 0.008em;
+  color: var(--sanctuary-ink-primary);
+}
+
+.sanctuary-subtitle {
+  font-weight: 400;
+  color: var(--sanctuary-ink-body);
+}
+
+/* --------------------------------------------------------------------------
+   Act 2 & Act 3 Frameless Editorial Prose & Structured IBM Plex Mono Metrics
+   -------------------------------------------------------------------------- */
+
+.sanctuary-prose {
+  font-family: var(--font-editorial);
+  font-size: 1.0625rem;
+  font-weight: 400;
+  line-height: 1.6;
+  max-width: 46ch;
+  text-wrap: pretty;
+  color: var(--sanctuary-ink-body);
+  text-shadow: var(--sanctuary-shadow-body);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-prose--answer {
+  font-size: 1rem;
+  line-height: 1.58;
+  max-width: 46ch;
+  color: var(--sanctuary-ink-primary);
+}
+
+.sanctuary-prose--compact {
+  font-size: 0.96875rem;
+  line-height: 1.52;
+  max-width: 44ch;
+}
+
+.sanctuary-metrics {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1.5;
+  letter-spacing: 0.012em;
+  font-variant-numeric: tabular-nums;
+  max-width: 48ch;
+  color: var(--sanctuary-ink-muted);
+  text-shadow: var(--sanctuary-shadow-body);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-metric-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.sanctuary-metric-sep {
+  opacity: 0.56;
+  user-select: none;
+}
+
+/* --------------------------------------------------------------------------
+   Tactile Translucent Pill Controls (Companion Robot & Project 20-Node Graphs)
+   Layout wrappers stay pointer-events: none; controls use fit-content + 1px hairline
+   -------------------------------------------------------------------------- */
+
+.sanctuary-dialogue {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  pointer-events: none;
+}
+
+.sanctuary-prompt-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  pointer-events: none;
+}
+
+.sanctuary-prompt-line {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 14px 6px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--sanctuary-pill-border);
+  background-color: var(--sanctuary-pill-bg);
+  text-align: left;
+  font-family: var(--font-editorial);
+  font-size: 0.9375rem;
+  font-weight: 400;
+  line-height: 1.38;
+  color: var(--sanctuary-ink-prompt);
+  text-shadow: var(--sanctuary-shadow-body);
+  transition:
+    color var(--dur-instant) ease,
+    border-color var(--dur-ui) var(--ease-out-expo),
+    background-color var(--dur-ui) var(--ease-out-expo),
+    transform var(--dur-instant) ease;
+}
+
+.sanctuary-prompt-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--sanctuary-ink-prompt);
+  opacity: 0.58;
+  transition:
+    opacity var(--dur-instant) ease,
+    transform var(--dur-ui) var(--ease-out-expo),
+    color var(--dur-instant) ease;
+}
+
+.sanctuary-prompt-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sanctuary-prompt-line:hover,
+.sanctuary-prompt-line:focus-visible {
+  color: var(--sanctuary-ink-primary);
+  border-color: var(--sanctuary-pill-border-hover);
+  background-color: var(--sanctuary-pill-bg-hover);
+}
+
+.sanctuary-prompt-line:active {
+  color: var(--sanctuary-ink-primary);
+  border-color: var(--sanctuary-ink-primary);
+  background-color: var(--sanctuary-pill-bg-active);
+  transform: translateY(1px);
+}
+
+.sanctuary-prompt-line:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+  border-radius: var(--radius-pill);
+}
+
+.sanctuary-prompt-line.is-selected {
+  color: var(--sanctuary-ink-primary);
+  font-weight: 500;
+  border-color: var(--sanctuary-pill-border-hover);
+  background-color: var(--sanctuary-pill-bg-hover);
+}
+
+.sanctuary-prompt-line:hover .sanctuary-prompt-indicator,
+.sanctuary-prompt-line:focus-visible .sanctuary-prompt-indicator,
+.sanctuary-prompt-line.is-selected .sanctuary-prompt-indicator {
+  opacity: 1;
+  color: var(--sanctuary-ink-primary);
+  transform: translateX(2px);
+}
+
+.sanctuary-dialogue-answer {
+  padding-top: var(--space-1);
+  pointer-events: none;
+}
+
+/* --------------------------------------------------------------------------
+   Flagship Project Act 2 Graph Controls & IBM Plex Mono Hop Readout
+   Containers stay pointer-events: none so 20-item 3D graph hover/click stays open
+   -------------------------------------------------------------------------- */
+
+.sanctuary-graph-controls {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  pointer-events: none;
+}
+
+.sanctuary-prompt-list--graph {
+  align-items: flex-start;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+
+.sanctuary-graph-readout {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  pointer-events: none;
+}
+
+.sanctuary-readout-summary {
+  font-family: var(--font-editorial);
+  font-size: 0.90625rem;
+  font-weight: 400;
+  line-height: 1.5;
+  max-width: 46ch;
+  text-wrap: pretty;
+  color: var(--sanctuary-ink-body);
+  text-shadow: var(--sanctuary-shadow-body);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-readout-hops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  max-width: 46ch;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1.55;
+  letter-spacing: 0.008em;
+  font-variant-numeric: tabular-nums;
+  color: var(--sanctuary-ink-muted);
+  text-shadow: var(--sanctuary-shadow-body);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.sanctuary-readout-sep {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--sanctuary-ink-prompt);
+  opacity: 0.72;
+}
+
+/* --------------------------------------------------------------------------
+   Tactile Translucent Pill External Link (Flagship Project Sanctuaries)
+   -------------------------------------------------------------------------- */
+
+.sanctuary-ext-link {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--sanctuary-pill-border);
+  background-color: var(--sanctuary-pill-bg);
+  font-family: var(--font-editorial);
+  font-size: 0.90625rem;
+  font-weight: 500;
+  color: var(--sanctuary-ink-primary);
+  text-decoration: none;
+  text-shadow: var(--sanctuary-shadow-body);
+  transition:
+    border-color var(--dur-ui) var(--ease-out-expo),
+    background-color var(--dur-ui) var(--ease-out-expo),
+    color var(--dur-instant) ease;
+}
+
+.sanctuary-ext-link:hover,
+.sanctuary-ext-link:focus-visible {
+  border-color: var(--sanctuary-pill-border-hover);
+  background-color: var(--sanctuary-pill-bg-hover);
+}
+
+.sanctuary-ext-link:active {
+  border-color: var(--sanctuary-ink-primary);
+  background-color: var(--sanctuary-pill-bg-active);
+  transform: translate3d(var(--prose-px, 0px), calc(var(--prose-py, 0px) + 1px), 0);
+}
+
+.sanctuary-ext-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+  border-radius: var(--radius-pill);
+}
+
+.sanctuary-ext-link:hover .ui-icon,
+.sanctuary-ext-link:focus-visible .ui-icon {
+  transform: translate(2px, -2px);
+}
+
+/* --------------------------------------------------------------------------
+   Subtle Borderless Bottom-Center Scroll Micro-Cue
+   -------------------------------------------------------------------------- */
+
+.sanctuary-scroll-cue {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--safe-bottom) + var(--space-6));
+  transform: translateX(-50%);
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--font-editorial);
+  font-size: 0.75rem;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  color: var(--sanctuary-ink-cue);
+  text-shadow: var(--sanctuary-shadow-body);
+}
+
+/* --------------------------------------------------------------------------
+   Responsive Mobile Layout (Lower Safe-Area Reading Zone, Zero Clipping)
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 768px) {
+  .sanctuary-focal,
+  .sanctuary-focal[data-zone='left'],
+  .sanctuary-focal[data-zone='right'] {
+    top: auto;
+    translate: none;
+    left: calc(var(--safe-left) + 20px);
+    right: calc(var(--safe-right) + 20px);
+    bottom: calc(var(--safe-bottom) + 48px);
+    width: auto;
+    max-width: 100%;
+    max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 108px);
+    overflow-y: auto;
+    gap: var(--space-3);
+  }
+
+  .sanctuary-headline {
+    font-size: clamp(1.95rem, 7.6vw, 2.65rem);
+  }
+
+  .sanctuary-act-lead {
+    font-size: clamp(1.35rem, 5.4vw, 1.75rem);
+  }
+
+  .sanctuary-subline,
+  .sanctuary-prose {
+    font-size: 0.96875rem;
+    max-width: 100%;
+  }
+
+  .sanctuary-dialogue,
+  .sanctuary-graph-controls {
+    gap: var(--space-3);
+  }
+
+  .sanctuary-prompt-line {
+    min-height: 40px;
+    padding: 7px 14px 7px 11px;
+    font-size: 0.9375rem;
+  }
+
+  .sanctuary-readout-hops {
+    max-width: 100%;
+    font-size: 0.78125rem;
+    line-height: 1.5;
+  }
+
+  .sanctuary-scroll-cue {
+    bottom: calc(var(--safe-bottom) + var(--space-3));
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Coarse / Touch Pointer Parallax Disable
+   -------------------------------------------------------------------------- */
+
+@media (pointer: coarse) {
+  .sanctuary-page {
+    --headline-px: 0px;
+    --headline-py: 0px;
+    --emblem-px: 0px;
+    --emblem-py: 0px;
+    --prose-px: 0px;
+    --prose-py: 0px;
+  }
+
+  .sanctuary-headline,
+  .sanctuary-emblem-wrap,
+  .sanctuary-act-lead,
+  .sanctuary-focal > .sanctuary-subline,
+  .sanctuary-focal > .sanctuary-prose,
+  .sanctuary-focal > .sanctuary-metrics,
+  .sanctuary-focal > .sanctuary-dialogue,
+  .sanctuary-focal > .sanctuary-graph-controls,
+  .sanctuary-focal > .sanctuary-ext-link {
+    transform: none;
+    will-change: auto;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Reduced-Motion Accessibility Path
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .sanctuary-page {
+    --headline-px: 0px;
+    --headline-py: 0px;
+    --emblem-px: 0px;
+    --emblem-py: 0px;
+    --prose-px: 0px;
+    --prose-py: 0px;
+  }
+
+  .sanctuary-focal {
+    animation: none;
+  }
+
+  .sanctuary-focal.is-exiting {
+    display: none;
+    animation: none;
+  }
+
+  .sanctuary-headline,
+  .sanctuary-emblem-wrap,
+  .sanctuary-act-lead,
+  .sanctuary-focal > .sanctuary-subline,
+  .sanctuary-focal > .sanctuary-prose,
+  .sanctuary-focal > .sanctuary-metrics,
+  .sanctuary-focal > .sanctuary-dialogue,
+  .sanctuary-focal > .sanctuary-graph-controls,
+  .sanctuary-focal > .sanctuary-ext-link,
+  .sanctuary-prompt-line,
+  .sanctuary-prompt-line:active,
+  .sanctuary-prompt-indicator,
+  .sanctuary-ext-link,
+  .sanctuary-ext-link:active,
+  .sanctuary-ext-link .ui-icon {
+    transition: none;
+    transform: none;
+    will-change: auto;
+  }
+}

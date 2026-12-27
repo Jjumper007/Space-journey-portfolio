@@ -1,0 +1,19 @@
+# 03: Frameless 3-Act Discipline Sanctuary Pages and Single-Side Companion Robot Dialogue
+
+**What to build:** Replace the legacy sidebar, dark gradient scrims, split italic serif titles, and boxed plaques with the frameless 3-act `Sanctuary Page` web experience across all four discipline `Sanctuaries` (`Origins`, `Technical Journey`, `Python & AI`, and `Data Science`), presenting one concise typographic beat per act directly over the negative space of the 3D painted scene and integrating the `Companion Robot` Q&A as pure single-side typographic lines.
+
+**Blocked by:** 02: Continuous Scroll & Touch-Swipe Navigation Across One Thread and 3-Act Sanctuary Pages
+
+**Status:** done
+
+- [x] Zero dark column gradient curtains, zero opaque cards or bordered plaques, zero top/bottom button bars, zero decorative frequency tick meters, and zero split two-corner titles render on `Sanctuary Pages`; only the active act's frameless editorial content and a subtle borderless bottom-center `Scroll` micro-cue appear alongside the corner `Mute/Unmute` icon.
+- [x] Each discipline `Sanctuary Page` cross-fades cleanly across 3 airy acts synchronized with the 3D camera choreography, keeping `80%+` of the painted canvas unobstructed and showing at most one compact focal block at a time: Act 1 (`Sanctuary` micro-label, single clean `Schibsted Grotesk` headline, and concise one-line subtitle), Act 2 (primary factual story beat), and Act 3 (closing factual insight paired with `IBM Plex Mono` metrics, preserving all portfolio facts in English).
+- [x] On the `Python & AI` `Sanctuary Page`, Act 3 frames the painted `Companion Robot` close-up and replaces the old two-column layout and answer plaque with a single-side borderless typographic prompt list: muted question lines brighten with a minimal typographic indicator on hover/focus/selection, trigger the `Companion Robot`'s 3D reaction, and render the live answer as clean unobstructed prose directly over the dark sky/cushion space.
+- [x] Every `Sanctuary Page` act meets `/impeccable` craft-floor standards: WCAG AA contrast (`>= 4.5:1` for body, `>= 3:1` for large display) verified against the live painted negative space across all five `Paint Styles`, full keyboard navigation (`Tab` / arrow keys for `Companion Robot` prompts), `prefers-reduced-motion` support, responsive desktop and mobile layout without clipping, and passing automated tests.
+
+## Comments
+
+- **Verifier (`verifier`)**: Verified Ticket 03 across both parallel slices (`t03-components` and `t03-styles`).
+  - `node --test tests/*.test.js`: 74/74 passing (0 failed).
+  - `npm run build`: succeeded cleanly in 2.44s (1776 modules transformed).
+  - Confirmed legacy `SpatialNarrative.jsx`, `narrative.css`, and temporary plaque/brass aliases in `tokens.css` are deleted; `App.jsx` mounts `<SanctuaryPage />` behind `state.started && !state.uiHidden && state.focusedNodeId`; frameless `sanctuary-page.css` contains zero dark gradient scrims, opaque plaques/cards, box borders, one-sided border bars, or `backdrop-filter`, keeps `pointer-events: none` on wrappers with `max-width: min(440px, 32vw)` (`80%+` unobstructed canvas), and tunes `[data-paint-style='watercolour']` so WCAG 2.1 contrast stays `>= 4.5:1` (body/metrics/prompts) and `>= 3:1` (display) across all 5 `Paint Styles` and all 4 discipline Sanctuary cushions; Act 1 renders `<h1 className="sanctuary-headline">` first (obeying `craft-floor.md` eyebrow ban) with `.sanctuary-micro-label` + `.sanctuary-subtitle` inline below; all English portfolio facts and `IBM Plex Mono` metrics preserved; `Python & AI` Act 3 renders single-side borderless `Companion Robot` Q&A with roving keyboard focus (`ArrowUp`/`ArrowDown`/`Home`/`End` + `stopPropagation`) and `aria-live="polite"` answer prose; `prefers-reduced-motion` and mobile (`<= 768px`) lower safe-area anchoring verified; canonical `GLOSSARY.md` terms used throughout.

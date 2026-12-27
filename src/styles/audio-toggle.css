@@ -1,0 +1,54 @@
+/* ==========================================================================
+   PAINTED WORLDS · MINIMAL CORNER AUDIO TOGGLE
+   Single borderless, background-free fine-stroke SVG control in the top-right
+   safe-area corner. Rests quietly at 0.45 opacity and rises to 1.0 on hover
+   and keyboard focus; hides completely when clean-canvas mode (H) is active.
+   ========================================================================== */
+
+.audio-toggle {
+  position: fixed;
+  top: calc(var(--space-5) + var(--safe-top));
+  right: calc(var(--space-6) + var(--safe-right));
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  opacity: 0.45;
+  filter: drop-shadow(0 1px 6px rgba(6, 5, 10, 0.65));
+  transition:
+    opacity var(--dur-ui) var(--ease-out-expo),
+    transform var(--dur-ui) var(--ease-out-expo);
+}
+
+.audio-toggle:hover,
+.audio-toggle:focus-visible {
+  opacity: 1;
+}
+
+.audio-toggle:active .ui-icon {
+  transform: scale(0.94);
+}
+
+@media (max-width: 640px) {
+  .audio-toggle {
+    top: calc(var(--space-3) + var(--safe-top));
+    right: calc(var(--space-3) + var(--safe-right));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audio-toggle {
+    transition: opacity var(--dur-instant) ease;
+  }
+
+  .audio-toggle:active .ui-icon {
+    transform: none;
+  }
+}

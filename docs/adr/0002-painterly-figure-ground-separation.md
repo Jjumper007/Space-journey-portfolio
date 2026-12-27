@@ -1,0 +1,3 @@
+# Painterly Figure-Ground Separation Without Depth-of-Field Blur
+
+To prevent richly detailed Sanctuaries from camouflaging against the densely brushstroke-covered post-portal Painted Sky Dome, we separate foreground worlds from the celestial background through painterly cues—impasto relief and gloss hierarchy, tonal value separation with atmospheric silhouette cushions behind each Sanctuary, coherent low-turbulence sky currents, and canvas-modulated charcoal accents restricted to large depth discontinuities—rather than optical Depth-of-Field blur. Blurring the far plane would smear the fine individual brushstrokes of the inner Painted Sky Dome back into a flat gradient and soften distant Sanctuaries used as visual navigation landmarks during flight.

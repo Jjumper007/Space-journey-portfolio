@@ -1,0 +1,348 @@
+/* ==========================================================================
+   PAINTED WORLDS · MINIMALIST GROTESK INTRO OVERLAY
+   Pure editorial entrance framing the live painted Entry Portal:
+   monumental Schibsted Grotesk title above the untouched central sightline
+   and two quiet audio-choice entry actions below.
+   ========================================================================== */
+
+.intro-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.intro-overlay.is-exiting,
+.intro-overlay.is-exiting * {
+  pointer-events: none !important;
+}
+
+.intro-overlay.is-exiting .intro-veil {
+  animation: intro-veil-exit 480ms var(--ease-out-expo) forwards;
+}
+
+.intro-overlay.is-exiting .intro-stage {
+  animation: intro-stage-exit 480ms var(--ease-out-expo) forwards;
+}
+
+/* Soft neutral edge veils framing an open central window onto the Entry Portal */
+.intro-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(11, 10, 16, 0.78) 0%,
+      rgba(11, 10, 16, 0.36) 20%,
+      rgba(11, 10, 16, 0) 38%,
+      rgba(11, 10, 16, 0) 62%,
+      rgba(11, 10, 16, 0.42) 80%,
+      rgba(11, 10, 16, 0.82) 100%
+    );
+  animation: intro-veil-enter 440ms var(--ease-out-expo) both;
+}
+
+.intro-frame {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 1440px;
+  height: 100%;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  padding:
+    calc(var(--space-8) + var(--safe-top))
+    calc(var(--space-8) + var(--safe-right))
+    calc(var(--space-8) + var(--safe-bottom))
+    calc(var(--space-8) + var(--safe-left));
+}
+
+/* Split Upper Monumental Title / Open Entry Portal Window / Lower Minimal Actions */
+.intro-stage {
+  flex: 1;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  align-items: center;
+  justify-items: center;
+  width: 100%;
+  min-height: 0;
+  text-align: center;
+  animation: intro-hero-focus var(--dur-hero) var(--ease-out-expo) both;
+}
+
+.intro-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 920px;
+  padding-top: clamp(var(--space-4), 4vh, var(--space-12));
+}
+
+.intro-portal-window {
+  width: 100%;
+  min-height: clamp(160px, 34vh, 360px);
+  pointer-events: none;
+}
+
+.intro-entry {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding-bottom: clamp(var(--space-4), 4.5vh, var(--space-12));
+}
+
+.intro-name {
+  --intro-px: 0px;
+  --intro-py: 0px;
+  font-family: var(--font-display);
+  font-size: var(--text-display-intro);
+  font-weight: 600;
+  line-height: 1.02;
+  letter-spacing: -0.028em;
+  color: var(--ink-primary);
+  text-wrap: balance;
+  text-shadow: var(--shadow-text-hero);
+  transform: translate3d(var(--intro-px, 0px), var(--intro-py, 0px), 0);
+  will-change: transform;
+  user-select: text;
+}
+
+/* Ultra-Minimalist Entry Actions */
+.intro-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3) var(--space-6);
+}
+
+.intro-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  font-family: var(--font-editorial);
+  font-size: var(--text-ui);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition:
+    border-color var(--dur-ui) var(--ease-out-expo),
+    background-color var(--dur-ui) var(--ease-out-expo),
+    color var(--dur-instant) ease,
+    opacity var(--dur-instant) ease;
+}
+
+.intro-cta-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  transition: transform var(--dur-ui) var(--ease-out-expo);
+}
+
+/* Delicate translucent pill — elevation declared once via 1px hairline border, zero box-shadow */
+.intro-cta--sound {
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(244, 246, 250, 0.28);
+  background: rgba(244, 246, 250, 0.08);
+  color: var(--ink-primary);
+  font-weight: 500;
+  text-shadow: var(--shadow-text-body);
+}
+
+.intro-cta--sound:hover {
+  border-color: rgba(244, 246, 250, 0.54);
+  background: rgba(244, 246, 250, 0.14);
+}
+
+.intro-cta--sound:hover .intro-cta-inner {
+  transform: translateY(-1px);
+}
+
+.intro-cta--sound:active {
+  background: rgba(244, 246, 250, 0.18);
+}
+
+.intro-cta--sound:active .intro-cta-inner {
+  transform: translateY(0);
+}
+
+.intro-cta--sound:focus-visible {
+  border-radius: var(--radius-pill);
+}
+
+/* Quiet borderless typographic action */
+.intro-cta--muted {
+  padding: 0 var(--space-3);
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-weight: 400;
+  text-shadow: var(--shadow-text-body);
+}
+
+.intro-cta--muted:hover {
+  color: var(--ink-primary);
+  text-decoration: underline;
+  text-underline-offset: 5px;
+  text-decoration-color: rgba(244, 246, 250, 0.45);
+}
+
+/* Authored Focal Entrance */
+@keyframes intro-veil-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes intro-hero-focus {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes intro-veil-exit {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes intro-stage-exit {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-22px);
+  }
+}
+
+/* Tablet & Mobile Viewports */
+@media (max-width: 768px) {
+  .intro-frame {
+    padding:
+      calc(var(--space-6) + var(--safe-top))
+      calc(var(--space-5) + var(--safe-right))
+      calc(var(--space-6) + var(--safe-bottom))
+      calc(var(--space-5) + var(--safe-left));
+  }
+
+  .intro-portal-window {
+    min-height: clamp(120px, 28vh, 260px);
+  }
+
+  .intro-name {
+    font-size: clamp(2.25rem, 7.6vw, 3.5rem);
+  }
+}
+
+@media (max-width: 480px) {
+  .intro-frame {
+    padding:
+      calc(var(--space-4) + var(--safe-top))
+      calc(var(--space-4) + var(--safe-right))
+      calc(var(--space-4) + var(--safe-bottom))
+      calc(var(--space-4) + var(--safe-left));
+  }
+
+  .intro-name {
+    font-size: clamp(2rem, 9.2vw, 2.65rem);
+  }
+
+  .intro-actions {
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+}
+
+/* Short Viewport Adaptation */
+@media (max-height: 740px) {
+  .intro-frame {
+    padding-top: calc(var(--space-5) + var(--safe-top));
+    padding-bottom: calc(var(--space-5) + var(--safe-bottom));
+  }
+
+  .intro-head {
+    padding-top: var(--space-2);
+  }
+
+  .intro-entry {
+    padding-bottom: var(--space-2);
+  }
+
+  .intro-portal-window {
+    min-height: clamp(84px, 22vh, 180px);
+  }
+
+  .intro-name {
+    font-size: clamp(2.1rem, 4.8vw, 3.6rem);
+  }
+}
+
+/* Wide Desktop Framing (1920px to 2560px+) */
+@media (min-width: 1920px) {
+  .intro-frame {
+    max-width: 1680px;
+    padding:
+      calc(var(--space-10) + var(--safe-top))
+      calc(var(--space-12) + var(--safe-right))
+      calc(var(--space-10) + var(--safe-bottom))
+      calc(var(--space-12) + var(--safe-left));
+  }
+}
+
+/* Coarse Pointer Guard */
+@media (pointer: coarse) {
+  .intro-name {
+    --intro-px: 0px;
+    --intro-py: 0px;
+    transform: none;
+    will-change: auto;
+  }
+}
+
+/* Intentional Reduced-Motion Path */
+@media (prefers-reduced-motion: reduce) {
+  .intro-name {
+    --intro-px: 0px;
+    --intro-py: 0px;
+    transform: none;
+    will-change: auto;
+  }
+
+  .intro-veil,
+  .intro-stage {
+    animation: intro-veil-enter 220ms ease-out both;
+    transform: none;
+  }
+
+  .intro-overlay.is-exiting .intro-veil,
+  .intro-overlay.is-exiting .intro-stage {
+    animation: intro-veil-exit 120ms ease-out forwards;
+    transform: none;
+  }
+
+  .intro-cta--sound:hover .intro-cta-inner {
+    transform: none;
+  }
+}
