@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
-import { useGameState, worldRef } from '../state/gameState.js'
+import { useGameSelector, worldRef } from '../state/gameState.js'
 import { PORTAL_ANCHOR_MONOLITHS } from '../paint/PaintedSkyAndPortal.jsx'
 import { isSealedBehindEntryPortal } from '../paint/sanctuaryFanMath.js'
 import {
@@ -42,7 +42,11 @@ function createShardGeometry(seed) {
  * the 8 Anchor Monoliths themselves are rendered in Stroke Cloud by PaintedEntryPortal).
  */
 export function AsteroidField() {
-  const { focusedNodeId } = useGameState()
+  const focusedNodeId = useGameSelector((s) =>
+    s.focusedNodeId === 'valenhack' || s.focusedNodeId === 'datahelper' || s.focusedNodeId === 'aya'
+      ? s.focusedNodeId
+      : null
+  )
   const corridorRef = useRef()
   const innerRef = useRef()
 
@@ -210,7 +214,10 @@ export function AsteroidField() {
 
   useFrame((state) => {
     const camZ = state.camera.position.z
-    const dockedInProject = focusedNodeId === 'valenhack' || focusedNodeId === 'datahelper'
+    const dockedInProject =
+      focusedNodeId === 'valenhack' ||
+      focusedNodeId === 'datahelper' ||
+      focusedNodeId === 'aya'
 
     // Corridor markers fade cleanly once deep into the inner universe
     const corridorVis = dockedInProject ? 0.0 : THREE.MathUtils.smoothstep(camZ, -22.0, 10.0)

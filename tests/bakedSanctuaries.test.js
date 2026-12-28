@@ -49,12 +49,28 @@ const EXPECTED_LAYERS = {
     'robot_hover_wave_1',
     'robot_hover_wave_2',
   ],
+  aya: [
+    'solid',
+    'water',
+    'glow',
+    'signoff_stone',
+    'beam',
+    'old_pan',
+    'new_pan',
+    'sweep_stream',
+    'tier_glow_1',
+    'tier_glow_2',
+    'tier_glow_3',
+    'tier_glow_4',
+    'tier_glow_5',
+    'tier_glow_6',
+  ],
   datahelper: ['opaque', 'translucent', 'additive'],
   valenhack: ['opaque', 'translucent', 'additive'],
   'data-science': ['terrain', 'foliage', 'wind', 'packets'],
 }
 
-test('All 6 baked SCB1 Float32 Sanctuary binaries parse cleanly with 100% portalClip and valid 6x2 geometry', () => {
+test('All 7 baked SCB1 Float32 Sanctuary binaries parse cleanly with 100% portalClip and valid 6x2 geometry', () => {
   for (const id of BAKED_SANCTUARY_IDS) {
     const binPath = path.join(ROOT, 'public', 'sanctuaries', `${id}.bin`)
     assert.ok(fs.existsSync(binPath), `Missing baked binary: ${binPath}`)

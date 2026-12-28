@@ -184,7 +184,15 @@ test('Paint Style presets & reactive store cover all 5 mediums cleanly', () => {
 })
 
 test('Sanctuary Palette interpolation & Paint Front reveal progression behave deterministically', () => {
-  const requiredSanctuaries = ['origins', 'tech', 'python-ai', 'data-science', 'valenhack', 'datahelper']
+  const requiredSanctuaries = [
+    'origins',
+    'tech',
+    'python-ai',
+    'aya',
+    'data-science',
+    'valenhack',
+    'datahelper',
+  ]
   for (const id of requiredSanctuaries) {
     assert.ok(SANCTUARY_PALETTES[id], `missing Sanctuary Palette ${id}`)
   }

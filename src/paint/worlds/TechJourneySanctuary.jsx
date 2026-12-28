@@ -3,9 +3,9 @@ import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { worldRef } from '../../state/gameState.js'
 import {
+  getPaintStyleState,
   paintRuntimeRef,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import {
   SANCTUARY_FAN_LAYOUT,
@@ -85,7 +85,6 @@ export function TechJourneySanctuary({
   stateRef = worldRef,
   seed = 8831,
 }) {
-  const paintStyle = usePaintStyle()
   const binary = useSanctuaryBinary('tech')
 
   const nodeId = node?.id || 'tech'
@@ -189,6 +188,7 @@ export function TechJourneySanctuary({
     const awakenVis = THREE.MathUtils.smoothstep(front.awaken, 0.04, 0.58)
     const pulseLift = 1.0 + pulse * 0.42
 
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId('tech', paintStyle),
       inkContours: paintStyle.inkContours,

@@ -16,6 +16,7 @@ import { TechJourneySanctuary } from '../../src/paint/worlds/TechJourneySanctuar
 import { PythonAiSanctuary } from '../../src/paint/worlds/PythonAiSanctuary.jsx'
 import { DataScienceSanctuary } from '../../src/paint/worlds/DataScienceSanctuary.jsx'
 import {
+  AyaSanctuaryBase,
   DataHelperSanctuaryBase,
   ValenHackSanctuaryBase,
 } from '../../src/paint/worlds/PaintedProjectSanctuaries.jsx'
@@ -25,6 +26,7 @@ import { createGalleryLabelCanvasTexture } from '../../src/paint/worlds/PaintedS
 import { DebugDataHelperGraph, DebugValenHackGraph } from './DebugProjectGraphs.jsx'
 import { ROW_Y, ROW_Z } from './sanctuaryRowLayout.js'
 import {
+  BlenderAyaSanctuary,
   BlenderDataHelperBase,
   BlenderDataScienceSanctuary,
   BlenderOriginsSanctuary,
@@ -356,6 +358,7 @@ export function SanctuaryDebugScene({
   showCushions,
   showProjectGraphs,
   showWaveSea,
+  ayaCaseId,
   valenRouteId,
   dataHelperModeId,
   useBlenderVersion = true,
@@ -437,6 +440,19 @@ export function SanctuaryDebugScene({
                   <BlenderPythonAiSanctuary node={node} perSanctuaryStyle={perSanctuaryStyle} />
                 ) : (
                   <PythonAiSanctuary node={node} dioramaYaw={0} />
+                ))}
+
+              {node.id === 'aya' &&
+                (useBlenderVersion ? (
+                  <BlenderAyaSanctuary
+                    node={node}
+                    caseId={ayaCaseId}
+                    perSanctuaryStyle={perSanctuaryStyle}
+                  />
+                ) : (
+                  <group rotation={[0, counterYaw, 0]}>
+                    <AyaSanctuaryBase node={node} />
+                  </group>
                 ))}
 
               {node.id === 'datahelper' && (

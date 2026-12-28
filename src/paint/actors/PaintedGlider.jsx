@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { NODES } from '../../data/portfolioData.js'
-import { getGameState, useGameState, worldRef } from '../../state/gameState.js'
+import { getGameState, useGameSelector, worldRef } from '../../state/gameState.js'
 import { paintRuntimeRef } from '../paintStyleStore.js'
 import {
   createStrokeCloudMaterial,
@@ -24,7 +24,7 @@ const NODE_PALETTES = NODES.map((n) => ({
 }))
 
 export function PaintedGlider() {
-  const { cameraMode } = useGameState()
+  const cameraMode = useGameSelector((s) => s.cameraMode)
   const isFirstPerson = cameraMode === 'first'
 
   const shipRootRef = useRef(null)
@@ -86,7 +86,8 @@ export function PaintedGlider() {
     }
   }, [])
 
-  // Persistent ribbon history & scratch objects (zero per-frame GC)
+  // Persistent ribbon history & damped attitude state (zero per-frame GC)
+  const attitudeState = useRef({ bank: 0, pitch: 0 })
   const trailState = useRef({
     initialized: false,
     lastShipPos: new THREE.Vector3(),
@@ -98,6 +99,7 @@ export function PaintedGlider() {
 
   const scratch = useMemo(
     () => ({
+      bankEuler: new THREE.Euler(0, 0, 0, 'XYZ'),
       bankQuat: new THREE.Quaternion(),
       totalQuat: new THREE.Quaternion(),
       zAxis: new THREE.Vector3(0, 0, 1),
@@ -157,35 +159,57 @@ export function PaintedGlider() {
     const showCraft = isOverride || uiStateNow.started
     const portalStreamIntensity = THREE.MathUtils.clamp(worldRef.portalWingStreamIntensity || 0, 0, 1)
 
-    // Smoothly damp sanctuaryFocusBlend (0 -> 1 when Sanctuary Page is open; instant under cameraOverride)
-    const targetFocusBlend = uiStateNow.focusedNodeId ? 1.0 : 0.0
+    // Read sanctuaryFocusBlend & flyFactor authored by FlightController (instant deterministic snap under cameraOverride)
+    const flyFactor = isOverride
+      ? 1.0
+      : THREE.MathUtils.clamp(
+          Number.isFinite(worldRef.flyFactor)
+            ? worldRef.flyFactor
+            : 1.0 - THREE.MathUtils.clamp(worldRef.sanctuaryFocusBlend || 0, 0, 1),
+          0,
+          1
+        )
+    const focusBlend = isOverride
+      ? uiStateNow.focusedNodeId
+        ? 1.0
+        : 0.0
+      : THREE.MathUtils.clamp(
+          Number.isFinite(worldRef.sanctuaryFocusBlend)
+            ? worldRef.sanctuaryFocusBlend
+            : 1.0 - flyFactor,
+          0,
+          1
+        )
     if (isOverride) {
-      worldRef.sanctuaryFocusBlend = targetFocusBlend
-    } else {
-      const nextBlend = THREE.MathUtils.lerp(
-        worldRef.sanctuaryFocusBlend || 0,
-        targetFocusBlend,
-        1 - Math.exp(-4.2 * delta)
-      )
-      worldRef.sanctuaryFocusBlend = Math.abs(nextBlend - targetFocusBlend) < 0.001 ? targetFocusBlend : nextBlend
+      worldRef.sanctuaryFocusBlend = focusBlend
     }
-    const focusBlend = THREE.MathUtils.clamp(worldRef.sanctuaryFocusBlend || 0, 0, 1)
-    const berthAtten = isOverride ? 1.0 : THREE.MathUtils.clamp(1.0 - focusBlend, 0, 1)
+    const berthAtten = isOverride ? 1.0 : THREE.MathUtils.clamp(1.0 - focusBlend * 0.85, 0, 1)
 
-    let effectiveBank = worldRef.bankAngle
-    let effectivePitch = Math.cos(t * 0.9) * 0.008
+    let targetBank = worldRef.bankAngle || 0
+    let targetPitch = worldRef.pitchAngle || 0
     if (isOverride) {
       const shotId = uiStateNow.activeShot
       if (shotId === 'S01' || worldRef.shipPosition.x > 10) {
-        effectiveBank = -0.18
-        effectivePitch = -0.035
+        targetBank = -0.18
+        targetPitch = -0.035
       } else if (shotId === 'S03' || worldRef.shipPosition.x < -10) {
-        effectiveBank = 0.23
-        effectivePitch = -0.025
+        targetBank = 0.23
+        targetPitch = -0.025
+      } else {
+        targetPitch = Math.cos(t * 0.9) * 0.008
       }
+      attitudeState.current.bank = targetBank
+      attitudeState.current.pitch = targetPitch
     } else {
-      effectiveBank += Math.sin(t * 1.15) * 0.016
+      const idleWave = 0.35 + 0.65 * flyFactor
+      targetBank += Math.sin(t * 1.15) * 0.016 * idleWave
+      targetPitch += Math.cos(t * 0.9) * 0.008 * idleWave
+      const rotAlpha = 1 - Math.exp(-12.0 * delta)
+      attitudeState.current.bank = THREE.MathUtils.lerp(attitudeState.current.bank, targetBank, rotAlpha)
+      attitudeState.current.pitch = THREE.MathUtils.lerp(attitudeState.current.pitch, targetPitch, rotAlpha)
     }
+    const effectiveBank = attitudeState.current.bank
+    const effectivePitch = attitudeState.current.pitch
 
     if (shipRootRef.current) {
       shipRootRef.current.visible = showCraft
@@ -251,7 +275,8 @@ export function PaintedGlider() {
     const ts = trailState.current
     if (!showCraft) ts.initialized = false
 
-    scratch.bankQuat.setFromAxisAngle(scratch.zAxis, effectiveBank)
+    scratch.bankEuler.set(effectivePitch, 0, effectiveBank, 'XYZ')
+    scratch.bankQuat.setFromEuler(scratch.bankEuler)
     scratch.totalQuat.copy(worldRef.shipQuaternion).multiply(scratch.bankQuat)
     scratch.rightAxis.set(1, 0, 0).applyQuaternion(worldRef.shipQuaternion).normalize()
     scratch.upAxis.set(0, 1, 0).applyQuaternion(worldRef.shipQuaternion).normalize()
@@ -268,9 +293,14 @@ export function PaintedGlider() {
       const jumpDist = ts.lastShipPos.distanceTo(worldRef.shipPosition)
 
       if (!ts.initialized || jumpDist > 9 || isStaticShot) {
+        const flightCenterLen = THREE.MathUtils.clamp(
+          4.8 + worldRef.shipSpeed * 0.44 + boostFactor * 4.8,
+          4.8,
+          13.5
+        )
         const centerLen = isStaticShot
           ? 4.15
-          : THREE.MathUtils.clamp(4.8 + worldRef.shipSpeed * 0.44 + boostFactor * 4.8, 4.8, 13.5)
+          : THREE.MathUtils.lerp(2.2, flightCenterLen, flyFactor)
         const tipLen = isStaticShot ? 2.35 : Math.min(3.4, centerLen * 0.36)
         const bankCurve = -effectiveBank * (isStaticShot ? 4.4 : 3.2)
 
@@ -411,7 +441,7 @@ export function PaintedGlider() {
     // 4. Calm world-space painterly ambient flight motes
     const effectiveSpeed = Math.max(worldRef.shipSpeed, Math.abs(worldRef.scrollVelocity || 0) * 18)
     const speedStreakFactor = THREE.MathUtils.clamp((effectiveSpeed - 1.2) / 16.0, 0, 1.35)
-    const moteVis = THREE.MathUtils.smoothstep(effectiveSpeed, 0.8, 5.2) * berthAtten
+    const moteVis = THREE.MathUtils.smoothstep(effectiveSpeed, 0.8, 5.2) * flyFactor * berthAtten
     ts.dustTravel = (ts.dustTravel + delta * (1.1 + effectiveSpeed * 0.68)) % 44
 
     if (motesMeshRef.current) {

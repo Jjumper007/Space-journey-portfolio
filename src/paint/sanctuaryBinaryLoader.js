@@ -6,6 +6,7 @@ export const BAKED_SANCTUARY_IDS = Object.freeze([
   'origins',
   'tech',
   'python-ai',
+  'aya',
   'datahelper',
   'valenhack',
   'data-science',

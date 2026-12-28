@@ -2,14 +2,16 @@ import React, { useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { ENTRY_PORTAL, NODES, RECOMMENDED_NODE_ID } from '../data/portfolioData.js'
-import { ONE_THREAD_CURVES, TOUR_SPLINE, useGameState, worldRef } from '../state/gameState.js'
+import { ONE_THREAD_CURVES, TOUR_SPLINE, useGameSelector, worldRef } from '../state/gameState.js'
+import { MAIN_FLIGHT_CURVE } from '../state/flightCurve.js'
 import { ANCHOR_MONOLITHS } from './AsteroidField.jsx'
 import { PaintedEntryPortal, PaintedOneThread } from '../paint/PaintedSkyAndPortal.jsx'
+import { PaintedMainFlightLine } from '../paint/PaintedMainFlightLine.jsx'
 
 // Ticket 03: Pure Stroke Cloud Entry Portal (carved Anchor Monoliths, Spiral Event Horizon with
 // reversible iris dilation, perimeter electric arcs, alignment beams) & One Thread filaments.
 export function CoreLaserCross() {
-  const { focusedNodeId } = useGameState()
+  const focusedNodeId = useGameSelector((s) => s.focusedNodeId)
   const portalLightRef = useRef()
   const focusFadeRef = useRef(focusedNodeId ? 0.0 : 1.0)
 
@@ -48,6 +50,12 @@ export function CoreLaserCross() {
       <PaintedEntryPortal
         monoliths={ANCHOR_MONOLITHS}
         ringRadius={ENTRY_PORTAL.ringRadius}
+        portalStateRef={worldRef}
+        focusedNodeId={focusedNodeId}
+      />
+
+      <PaintedMainFlightLine
+        flightCurve={MAIN_FLIGHT_CURVE}
         portalStateRef={worldRef}
         focusedNodeId={focusedNodeId}
       />

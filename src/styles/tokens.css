@@ -147,12 +147,17 @@
 }
 
 html,
-body,
-#root,
-.ignition-root {
+body {
+  margin: 0;
+  padding: 0;
   width: 100%;
-  height: 100%;
-  overflow: hidden;
+  min-height: 100%;
+  height: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: none;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: var(--void-bg);
   color: var(--ink-primary);
   font-family: var(--font-editorial);
@@ -161,11 +166,48 @@ body,
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   caret-color: var(--ink-primary);
+  user-select: none;
 }
 
+html.is-scroll-locked,
+body.is-scroll-locked {
+  overflow: hidden !important;
+  height: 100% !important;
+  touch-action: none;
+}
+
+#root,
 .ignition-root {
+  width: 100%;
+  min-height: 100vh;
+  height: auto;
   position: relative;
+  overflow: visible;
+  background: var(--void-bg);
+  color: var(--ink-primary);
   user-select: none;
+}
+
+.scroll-spacer {
+  position: relative;
+  width: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.viewport-stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  z-index: 1;
+  touch-action: pan-y;
+}
+
+.viewport-stage canvas {
+  touch-action: pan-y !important;
 }
 
 /* Browser Surface Theming */
@@ -195,6 +237,17 @@ body,
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(244, 246, 250, 0.22) transparent;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  display: none;
+}
+
+html,
+body {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 button,

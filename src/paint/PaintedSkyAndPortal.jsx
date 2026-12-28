@@ -222,7 +222,10 @@ export function PaintedSkyDome({ radius = PAINTED_SKY_DOME_RADIUS, portalStateRe
   }, [skyAssets])
 
   useFrame((state) => {
-    const dockedInProject = focusedNodeId === 'valenhack' || focusedNodeId === 'datahelper'
+    const dockedInProject =
+      focusedNodeId === 'valenhack' ||
+      focusedNodeId === 'datahelper' ||
+      focusedNodeId === 'aya'
     const camZ = state.camera.position.z
     const activeStateRef = portalStateRef || worldRef
     const apertureR = activeStateRef?.cameraOverride
@@ -489,7 +492,11 @@ export function PaintedCelestialBodies({
   }, [bodyGeo, haloGeo, bodyMat, haloMat])
 
   const projectDimRef = useRef(
-    focusedNodeId === 'valenhack' || focusedNodeId === 'datahelper' ? 1.0 : 0.0
+    focusedNodeId === 'valenhack' ||
+      focusedNodeId === 'datahelper' ||
+      focusedNodeId === 'aya'
+      ? 1.0
+      : 0.0
   )
 
   useFrame((state, rawDelta) => {
@@ -505,7 +512,10 @@ export function PaintedCelestialBodies({
     }
     if (sealed) return
 
-    const dockedInProject = focusedNodeId === 'valenhack' || focusedNodeId === 'datahelper'
+    const dockedInProject =
+      focusedNodeId === 'valenhack' ||
+      focusedNodeId === 'datahelper' ||
+      focusedNodeId === 'aya'
     projectDimRef.current = dampOpacity(
       projectDimRef.current,
       dockedInProject ? 1.0 : 0.0,
@@ -1046,6 +1056,7 @@ export function PaintedOneThread({
           nofog: false,
           motion: STROKE_MOTION.SWIRL,
           body: isRecommended ? STROKE_BODY.GOLD_LEAF : STROKE_BODY.STANDARD,
+          portalClip: true,
           bendAmp: 0.08,
           sway: 0.28,
         })
@@ -1066,6 +1077,7 @@ export function PaintedOneThread({
           unlit: true,
           nofog: false,
           motion: STROKE_MOTION.SWIRL,
+          portalClip: true,
           bendAmp: 0.12,
           sway: 0.22,
         })
@@ -1107,6 +1119,7 @@ export function PaintedOneThread({
         facing: STROKE_FACING.RIBBON,
         unlit: true,
         motion: STROKE_MOTION.SWIRL,
+        portalClip: true,
         sway: 0.18,
         seed: rng(),
       })
@@ -1132,13 +1145,32 @@ export function PaintedOneThread({
   }, [branches, tourGuide])
 
   const focusOpacityRef = useRef(focusedNodeId ? 0.0 : 1.0)
+  const recommendedOpacityRef = useRef(focusedNodeId ? 0.16 : 0.48)
+  const secondaryOpacityRef = useRef(focusedNodeId ? 0.12 : 0.34)
 
   useFrame((_, rawDelta) => {
     const isDeterministic = Boolean(portalStateRef?.cameraOverride)
     const targetFocusVis = focusedNodeId ? 0.0 : 1.0
+    const targetRecommended = focusedNodeId ? 0.16 : 0.48
+    const targetSecondary = focusedNodeId ? 0.12 : 0.34
+
     focusOpacityRef.current = dampOpacity(
       focusOpacityRef.current,
       targetFocusVis,
+      5.5,
+      rawDelta,
+      isDeterministic
+    )
+    recommendedOpacityRef.current = dampOpacity(
+      recommendedOpacityRef.current,
+      targetRecommended,
+      5.5,
+      rawDelta,
+      isDeterministic
+    )
+    secondaryOpacityRef.current = dampOpacity(
+      secondaryOpacityRef.current,
+      targetSecondary,
       5.5,
       rawDelta,
       isDeterministic
@@ -1150,7 +1182,8 @@ export function PaintedOneThread({
         : 0.0
       : THREE.MathUtils.clamp(portalStateRef?.oneThreadIgnition || 0, 0, 1)
 
-    const effectiveVis = globalIgnition * focusOpacityRef.current
+    const effectiveVis =
+      globalIgnition * Math.max(recommendedOpacityRef.current, secondaryOpacityRef.current)
     const show = effectiveVis > 0.004
     if (groupRef.current) {
       groupRef.current.visible = show
@@ -1161,17 +1194,18 @@ export function PaintedOneThread({
       const b = branches[i]
       const awaken = portalStateRef?.nodeAwakening?.[b.id] || 0
       const head = Math.max(globalIgnition * 1.15, b.isRecommended ? globalIgnition * 1.25 : 0)
-      const op = (0.48 + awaken * 0.52) * (b.isRecommended ? 1.15 : 0.85) * effectiveVis
+      const baseOp = b.isRecommended ? recommendedOpacityRef.current : secondaryOpacityRef.current
+      const op = baseOp * (0.72 + awaken * 0.28) * globalIgnition
       syncStrokeMaterialUniforms(b.mat, {
         revealHead: head,
-        opacity: Math.min(1.25, op),
+        opacity: Math.min(0.65, op),
       })
     }
 
     if (tourGuide) {
       syncStrokeMaterialUniforms(tourGuide.mat, {
         revealHead: globalIgnition * 1.2,
-        opacity: 0.34 * effectiveVis,
+        opacity: secondaryOpacityRef.current * 0.6 * globalIgnition,
       })
     }
   })

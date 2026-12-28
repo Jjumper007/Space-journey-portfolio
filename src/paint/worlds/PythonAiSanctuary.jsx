@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { worldRef } from '../../state/gameState.js'
 import {
+  getPaintStyleState,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import { getSanctuaryDioramaYaw, isSealedBehindEntryPortal } from '../sanctuaryFanMath.js'
 import {
@@ -78,7 +78,6 @@ function buildReactionRippleRingGeometry() {
  * The companion robot layers from the same binary are rendered by PaintedCompanionRobot.
  */
 export function PythonAiSanctuary({ node, dioramaYaw }) {
-  const paintStyle = usePaintStyle()
   const binary = useSanctuaryBinary('python-ai')
 
   const groupRef = useRef(null)
@@ -164,6 +163,7 @@ export function PythonAiSanctuary({ node, dioramaYaw }) {
     const reactProgress = isReacting ? sinceReact / 1.6 : 0
     const reactEnv = isReacting ? Math.sin(reactProgress * Math.PI) : 0
 
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId('python-ai', paintStyle),
       inkContours: paintStyle.inkContours,

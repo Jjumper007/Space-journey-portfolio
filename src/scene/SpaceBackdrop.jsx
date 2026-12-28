@@ -2,7 +2,7 @@ import React, { useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { NODES } from '../data/portfolioData.js'
-import { useGameState, worldRef } from '../state/gameState.js'
+import { useGameSelector, worldRef } from '../state/gameState.js'
 import { CELESTIAL_BODIES, PAINTED_SKY_DOME_RADIUS } from '../paint/sanctuaryFanMath.js'
 import { PaintedCelestialBodies, PaintedSkyDome } from '../paint/PaintedSkyAndPortal.jsx'
 import { SANCTUARY_PALETTES, paintRuntimeRef } from '../paint/paintStyleStore.js'
@@ -11,7 +11,7 @@ const RINGED_WORLD = CELESTIAL_BODIES.originsRingedWorld
 const BANDED_GIANT = CELESTIAL_BODIES.bandedGiant
 
 export function SpaceBackdrop() {
-  const { focusedNodeId } = useGameState()
+  const focusedNodeId = useGameSelector((s) => s.focusedNodeId)
   const sanctuaryLightRefs = useRef([])
   const awakenSmoothRef = useRef(Object.fromEntries(NODES.map((n) => [n.id, 0])))
 

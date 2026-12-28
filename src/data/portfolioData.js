@@ -233,6 +233,85 @@ export const DATAHELPER_GRAPH = {
   ],
 }
 
+// Curated Old-Code Arbiter bench across the 4 real AI-written PRs to junction26-messagepack-csharp
+// evaluated by AYA at Junction 2026 (Finland · Tieto Challenge). All 4 PRs passed ~1,250 existing tests.
+export const AYA_ARBITER = Object.freeze({
+  challenge: 'Junction 2026 · Tieto Challenge',
+  targetRepo: 'te-industry-tech-office/junction26-messagepack-csharp',
+  existingTestsCount: 1250,
+  discardedFalseAlarms: 15,
+  reviewerTestsTotal: 51,
+  reviewerKeptRegressions: 16,
+  reviewerPreExistingDefects: 8,
+  tiersCount: 6,
+  cases: Object.freeze([
+    Object.freeze({
+      id: 'ju26-issue-2297',
+      branch: 'ju26-issue-2297',
+      title: 'Coverage Attribute',
+      scope: '237 files',
+      prompt: '#2297 · Coverage Attribute (237 files)',
+      tiltDeg: -14,
+      activeTiers: Object.freeze([1]),
+      equilibrium: false,
+      sweepInputs: 2995,
+      selfDiffsFiltered: 1811,
+      readout:
+        'TIER 1 · 2,995 SWEEP INPUTS · 1,811 SELF-DIFFS FILTERED · 3 USER BUILDS FAIL (CS0579)',
+      summary:
+        'Passed all ~1,250 existing tests, yet AYA’s 2,995-input rule sweep separates 1,811 harmless self-diffs and catches 3 user projects breaking with duplicate ExcludeFromCodeCoverage (CS0579).',
+    }),
+    Object.freeze({
+      id: 'ju26-issue-2283',
+      branch: 'ju26-issue-2283',
+      title: 'Referenced Assembly Crash',
+      scope: '4 files',
+      prompt: '#2283 · Referenced Assembly Crash (4 files)',
+      tiltDeg: -10,
+      activeTiers: Object.freeze([1, 3]),
+      equilibrium: false,
+      sweepInputs: 2542,
+      readout:
+        'TIERS 1 & 3 · 2,542 SWEEP · REFERENCED-TYPE ERRORS DROPPED · FILTER NEEDED BY 1 AGENT TEST',
+      summary:
+        'Silently drops diagnostics on defective referenced-assembly types (caught by a kept K*.cs regression test), while --mutate undoes parts of the diff to prove the new check is needed by only 1 agent-written test.',
+    }),
+    Object.freeze({
+      id: 'ju26-issue-2234',
+      branch: 'ju26-issue-2234',
+      title: 'Analyzer & Suppress Gen',
+      scope: '4 files',
+      prompt: '#2234 · Analyzer & Suppress Gen (4 files)',
+      tiltDeg: -12,
+      activeTiers: Object.freeze([1, 2]),
+      equilibrium: false,
+      sweepInputs: 2542,
+      sweepDiffs: 49,
+      readout:
+        'TIERS 1 & 2 · 2,542 SWEEP (49 DIFFS) · LOST DIAGNOSTIC & REPEATED-KEY COMPILE BREAK · 4 UNNEEDED LINES',
+      summary:
+        '34-operator C# syntax alterations expose 49 behavioural divergences across 2,542 inputs: a lost analyzer diagnostic, generated code failing to compile on repeated keys, and 4 lines removable with every test still green.',
+    }),
+    Object.freeze({
+      id: 'ju26-issue-2129',
+      branch: 'ju26-issue-2129',
+      title: 'Cross-Assembly Formatters',
+      scope: '28 files · New Feature',
+      prompt: '#2129 · Cross-Assembly Formatters (28 files · New Feature)',
+      tiltDeg: 0,
+      activeTiers: Object.freeze([3, 4]),
+      equilibrium: true,
+      sweepInputs: 2542,
+      readout:
+        'TIERS 3 & 4 · 0 REGRESSIONS (2,542 SWEEP) · 0/5 REQ ITEMS PROVEN · 65 LINES UNEXECUTED → HUMAN REVIEW',
+      summary:
+        'All 2,542 sweep inputs match, locking the Old-Code Arbiter dead-level (0°, zero false regressions). Because old code cannot arbitrate a brand-new feature, 0/5 unproven requirement items and 65 unexecuted lines route openly to a named human reviewer.',
+    }),
+  ]),
+})
+
+export const AYA_CHALLENGE_PRS = AYA_ARBITER.cases
+
 function withFanSpatial(nodeDef) {
   const layout = SANCTUARY_FAN_LAYOUT[nodeDef.id]
   return {
@@ -313,6 +392,131 @@ export const NODES = [
     ],
   }),
   withFanSpatial({
+    id: 'aya',
+    kind: 'project',
+    graphType: null,
+    title: 'AYA',
+    splitTop: 'AYA',
+    splitBottom: 'Junction 2026',
+    subtitle: 'Old-Code Arbiter for AI-Written PRs',
+    isRecommended: false,
+    accentColor: '#4ce0b3',
+    secondaryColor: '#ffd28a',
+    biomeMist: '#151929',
+    externalLink: {
+      href: 'https://github.com/Jjumper007/ValenTech-Junction',
+      label: 'Explore AYA on GitHub',
+    },
+    paragraphs: [
+      'Built at [Junction 2026] in Finland for the [Tieto Challenge]: how can humans trust AI-written code without trusting a second LLM? [AYA] compiles Old vs. New C# on [Roslyn] and lets the old code act as the arbiter.',
+      'Across 4 green agent PRs (~1,250 passing tests), AYA sweeps [2,500+ rule-built inputs], drops [15 model false alarms], keeps proven [K*.cs] regression checks, and orders every touched unit across [6 fixed tiers] for a named human owner.',
+    ],
+    stages: [
+      {
+        id: 'thesis',
+        label: 'Junction 2026 · Tieto Challenge',
+        splitTop: 'AYA',
+        splitBottom: 'Junction 2026',
+        headline: 'Trust is earned by the measurement, not by the model that proposes it',
+        body: 'Built at [Junction 2026] (Finland) for the [Tieto Challenge], AYA compiles Old vs. New C# on [Roslyn], sweeps 2,500+ rule-built syntax inputs, discards 15 model false alarms, and ranks every touched unit across 6 fixed tiers.',
+      },
+      {
+        id: 'arbiter-bench',
+        label: 'Old-Code Arbiter Bench',
+        splitTop: 'Old vs. New',
+        splitBottom: 'arbiter bench',
+        headline: 'Step through 4 real AI-written PRs that passed ~1,250 existing tests',
+        body: 'Select any of the 4 [junction26-messagepack-csharp] branches to inspect how Old-vs-New rule sweeps, `--mutate` reverts, and kept regressions expose hidden breaks—or lock level at `0°` on a new feature.',
+      },
+      {
+        id: 'human-signoff',
+        label: 'Independent Audit & Human Sign-Off',
+        splitTop: 'Human sign-off',
+        splitBottom: '0 auto-approvals',
+        headline: 'Audited beside 4 independent reviewers and locked by sha256 evidence',
+        body: '51 independent reviewer tests entered AYA’s arbiter, turning [16 true regressions] into permanent `K*.cs` checks and separating 8 pre-existing defects. Every number locks to `sha256` `evidence.json`, ending with a named human sign-off.',
+      },
+    ],
+    stats: [
+      { label: 'Hackathon', value: 'Junction 2026 · Tieto' },
+      { label: 'Rule sweep', value: '2,500+ C# / Roslyn inputs' },
+      { label: 'Governance', value: '6 tiers · 0 auto-approvals' },
+    ],
+  }),
+  withFanSpatial({
+    id: 'data-science',
+    kind: 'sector',
+    title: 'Data Science',
+    splitTop: 'Wildfire',
+    splitBottom: 'prediction',
+    subtitle: 'Centinela · Physics & terrain-wind modeling',
+    isRecommended: false,
+    accentColor: '#2faf74',
+    secondaryColor: '#ff8a4c',
+    biomeMist: '#182924',
+    paragraphs: [
+      'My flagship [Data Science] project, [Centinela], is a physics-based wildfire engine built in [Python and Numba] on a 30 m [topographic grid], coupling Rothermel spread, [WindNinja] terrain wind, Minimum Travel Time propagation, ember spotting, and Sentinel-2 across 6 weather scenarios.',
+      'Benchmarked on [624 real wildfires] across Extremadura, western Spain, and Portugal, v28 reaches [77% arrival accuracy] (±3 h) on all free-burning first-24h fronts (158 fires, 6 scenarios) and [86% on unobstructed free paths] (117 fires).',
+    ],
+    stats: [
+      { label: 'Free-fire (±3 h)', value: '77% · 158 fires' },
+      { label: 'Free-path (±3 h)', value: '86% · 117 fires' },
+      { label: 'Engine', value: '30 m · Rothermel · WindNinja' },
+    ],
+  }),
+  withFanSpatial({
+    id: 'valenhack',
+    kind: 'project',
+    graphType: 'valenhack',
+    title: 'ValenHack',
+    splitTop: 'ValenHack',
+    splitBottom: 'shortest path',
+    subtitle: 'Claude + BFS Municipal Graph Navigator',
+    isRecommended: false,
+    accentColor: '#ff5e3a',
+    secondaryColor: '#ffd6ba',
+    biomeMist: '#2b2022',
+    externalLink: {
+      href: 'https://github.com/Jjumper007/ValenHack',
+      label: 'Explore ValenHack on GitHub',
+    },
+    paragraphs: [
+      'A hackathon Manifest V3 Chrome extension and Python server guiding citizens across [València City Council] (`www.valencia.es` & `Sede Electrónica`). From [941 crawled pages] (911 catalog procedures) and 3,839 links, [Claude] picks the procedure and [BFS] computes verified shortest paths with zero hallucinated URLs.',
+      'Type or speak via [Alt+G] (Web Speech API) in natural Spanish: an animated bat flies to each link, points out folded menus first, prefetches the next page, and recalculates if you leave the route.',
+    ],
+    stages: [
+      {
+        id: 'challenge',
+        label: 'Municipal Labyrinth',
+        splitTop: 'ValenHack',
+        splitBottom: '941 pages mapped',
+        headline: 'Turning municipal bureaucracy into a verified directed graph',
+        body: 'Citizens navigate [941 crawled pages] (911 procedures & info pages) and 3,839 links across `www.valencia.es` and `Sede Electrónica`. A Python crawler prunes news and noise, keeping every procedure in a deterministic directed graph.',
+      },
+      {
+        id: 'routes',
+        label: 'Shortest-Path Routes',
+        splitTop: 'Verified',
+        splitBottom: 'citizen routes',
+        headline: 'Select a real citizen request to trace the shortest path',
+        body: '[Claude] maps plain-language Spanish intent to official catalog procedures (with local n-gram fallback) while [BFS] computes the shortest hop-by-hop route—visualized here across [20 core municipal nodes].',
+      },
+      {
+        id: 'voice-guide',
+        label: 'Voice & Bat Guide',
+        splitTop: 'Alt+G voice',
+        splitBottom: 'zero hallucination',
+        headline: 'Click-by-click browser guidance with zero invented links',
+        body: 'Press [Alt+G] to speak via Chrome’s Web Speech API inside a Shadow DOM panel. An animated bat flies to each link, unfolds collapsed menus first, prefetches the next step, and recalculates if you go off-path.',
+      },
+    ],
+    stats: [
+      { label: 'Full crawl', value: '941 pages · 3,839 links' },
+      { label: 'Catalog', value: '911 procedures & guides' },
+      { label: 'Stack', value: 'Manifest V3 · Python · Claude + BFS' },
+    ],
+  }),
+  withFanSpatial({
     id: 'datahelper',
     kind: 'project',
     graphType: 'datahelper',
@@ -360,79 +564,6 @@ export const NODES = [
       { label: 'Status', value: 'In Development' },
     ],
   }),
-  withFanSpatial({
-    id: 'valenhack',
-    kind: 'project',
-    graphType: 'valenhack',
-    title: 'ValenHack',
-    splitTop: 'ValenHack',
-    splitBottom: 'shortest path',
-    subtitle: 'Claude + Municipal Graph Navigator',
-    isRecommended: false,
-    accentColor: '#ff5e3a',
-    secondaryColor: '#ffd6ba',
-    biomeMist: '#2b2022',
-    externalLink: {
-      href: 'https://github.com/Jjumper007/ValenHack',
-      label: 'Explore ValenHack on GitHub',
-    },
-    paragraphs: [
-      'A hackathon Chrome extension guiding citizens across [València City Council] (`www.valencia.es` & `Sede Electrónica`). From [941 crawled pages] and 3,839 links, graph search computes verified shortest paths with zero hallucinated URLs.',
-      'Type or speak via [Alt+G voice] in natural Spanish and an animated bat walks you button by button across the exact municipal procedure.',
-    ],
-    stages: [
-      {
-        id: 'challenge',
-        label: 'Municipal Labyrinth',
-        splitTop: 'ValenHack',
-        splitBottom: '941 pages mapped',
-        headline: 'Turning municipal bureaucracy into a verified directed graph',
-        body: 'Citizens get lost across [941 municipal pages] and 3,839 internal links on `www.valencia.es` and `Sede Electrónica`. ValenHack crawls the entire portal once and structures every procedure as a deterministic graph.',
-      },
-      {
-        id: 'routes',
-        label: 'Shortest-Path Routes',
-        splitTop: 'Verified',
-        splitBottom: 'citizen routes',
-        headline: 'Select a real citizen request to trace the shortest path',
-        body: '[Claude] maps plain-language intent to the official target procedure while breadth-first search illuminates the exact hop-by-hop route across these [20 core municipal nodes].',
-      },
-      {
-        id: 'voice-guide',
-        label: 'Voice & Bat Guide',
-        splitTop: 'Alt+G voice',
-        splitBottom: 'zero hallucination',
-        headline: 'Button-by-button browser guidance with zero invented links',
-        body: 'Press [Alt+G] to speak your request directly inside Chrome. An animated bat guide highlights each real DOM button step by step until your certificate or payment is complete.',
-      },
-    ],
-    stats: [
-      { label: 'Full crawl', value: '941 pages · 3,839 links' },
-      { label: 'Curated view', value: '20 core nodes' },
-      { label: 'Guidance', value: 'Claude + BFS + Alt+G' },
-    ],
-  }),
-  withFanSpatial({
-    id: 'data-science',
-    kind: 'sector',
-    title: 'Data Science',
-    splitTop: 'Wildfire',
-    splitBottom: 'prediction',
-    subtitle: 'Topographic wind & spread modeling',
-    isRecommended: false,
-    accentColor: '#2faf74',
-    secondaryColor: '#ff8a4c',
-    biomeMist: '#182924',
-    paragraphs: [
-      'My flagship pure [Data Science] project models wildfire spread by fusing environmental variables with 3D [topographic relief] and slope gradients.',
-      'Validated on real terrain, the model reaches [70% accuracy on free-burning fire] prediction paired with [terrain-simulated wind] vectors at [80% effectiveness].',
-    ],
-    stats: [
-      { label: 'Free-fire spread', value: '70% accuracy' },
-      { label: 'Terrain wind', value: '80% effectiveness' },
-      { label: 'Discipline', value: 'Python Data Science' },
-    ],
-  }),
 ]
 
 // Ordered continuous tour stops along the inline threshold and forward -Z Sanctuary Fan
@@ -440,14 +571,19 @@ export const TOUR_STOP_ORDER = [...TOUR_FAN_STOP_ORDER]
 
 export const ROBOT_QA = [
   {
-    question: 'What is the Wildfire Prediction model?',
+    question: 'How did AYA earn human trust at Junction 2026?',
     answer:
-      'Beep boop. It is Juan’s flagship pure Data Science model: combining meteorology with 3D topographic relief, it predicts free-burning fire spread with 70% accuracy and simulates terrain-deflected wind with 80% effectiveness.',
+      'Built in Finland for the Tieto Challenge at Junction 2026, AYA never asks you to believe a second LLM. It compiles Old vs. New C# on Roslyn, lets the old code act as the arbiter across 2,500+ rule-built inputs, drops 15 model false alarms, and ranks every touched unit across 6 tiers for a named human to sign.',
+  },
+  {
+    question: 'What is Centinela (Wildfire Prediction)?',
+    answer:
+      'Beep boop. Centinela is Juan’s physics-based wildfire propagation engine in Python and Numba. On a 30 m topographic grid, it combines Rothermel spread, WindNinja terrain wind, ember spotting, and 6 weather scenarios—reaching 77% ±3 h arrival accuracy across 158 free-burning first-24h wildfires and 86% on unobstructed free paths.',
   },
   {
     question: 'What is ValenHack?',
     answer:
-      'ValenHack is a Chrome extension Juan built at a hackathon. Speak or type what you need on València City Council portal and a shortest-path graph routes you across 941 pages with zero hallucinated links.',
+      'ValenHack is a hackathon Chrome extension (Manifest V3) and Python server for València City Council. Speak via Alt+G or type in natural Spanish: Claude selects from 911 indexed procedures, BFS finds the shortest verified path across 941 pages and 3,839 links with zero hallucinated URLs, and an animated bat guides you click by click.',
   },
   {
     question: 'How does DataHelper avoid hallucinations?',

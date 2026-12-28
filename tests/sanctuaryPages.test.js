@@ -361,13 +361,19 @@ test('all 4 discipline Sanctuaries define 3 airy factual acts synced with camera
   assert.match(pyText, /RAG/)
 
   const dsText = JSON.stringify(DISCIPLINE_SANCTUARY_ACTS['data-science'])
-  assert.match(dsText, /70%/)
-  assert.match(dsText, /80%/)
+  assert.match(dsText, /Centinela/)
+  assert.match(dsText, /77%/)
+  assert.match(dsText, /86%/)
+  assert.match(dsText, /624/)
+  assert.match(dsText, /158/)
+  assert.match(dsText, /Rothermel/)
+  assert.match(dsText, /WindNinja/)
   assert.match(dsText, /wildfire/i)
   assert.match(dsText, /topographic/i)
 
-  assert.equal(ROBOT_QA.length, 5, 'Companion Robot must preserve all 5 Q&A prompts')
+  assert.equal(ROBOT_QA.length, 6, 'Companion Robot must expose all 6 Q&A prompts including AYA at Junction 2026')
   assert.equal(NODES.filter((n) => n.kind === 'sector').length, 4)
+  assert.equal(NODES.filter((n) => n.kind === 'project').length, 3)
 })
 
 test('SanctuaryPage and DisciplineSanctuaryActs render frameless DOM contract, keyboard Companion Robot Q&A, zero eyebrow above h1, and canonical glossary', async () => {
@@ -410,7 +416,7 @@ test('SanctuaryPage and DisciplineSanctuaryActs render frameless DOM contract, k
     assert.match(robotHtml, /role="tablist"/)
     assert.match(robotHtml, /aria-orientation="vertical"/)
     assert.match(robotHtml, /aria-label="Companion Robot prompts"/)
-    assert.equal((robotHtml.match(/role="tab"/g) || []).length, 5)
+    assert.equal((robotHtml.match(/role="tab"/g) || []).length, 6)
     assert.match(robotHtml, /role="tabpanel"/)
     assert.match(robotHtml, /aria-live="polite"/)
     assert.match(robotHtml, /id="robot-tab-1"[^>]*aria-selected="true"/)
@@ -422,12 +428,12 @@ test('SanctuaryPage and DisciplineSanctuaryActs render frameless DOM contract, k
   }
 
   // Behavioral roving-focus keyboard checks for Companion Robot prompts
-  assert.equal(getNextRobotPromptIndex(0, 'ArrowDown', 5), 1)
-  assert.equal(getNextRobotPromptIndex(4, 'ArrowDown', 5), 0)
-  assert.equal(getNextRobotPromptIndex(0, 'ArrowUp', 5), 4)
-  assert.equal(getNextRobotPromptIndex(2, 'Home', 5), 0)
-  assert.equal(getNextRobotPromptIndex(2, 'End', 5), 4)
-  assert.equal(getNextRobotPromptIndex(2, 'KeyW', 5), null)
+  assert.equal(getNextRobotPromptIndex(0, 'ArrowDown', 6), 1)
+  assert.equal(getNextRobotPromptIndex(5, 'ArrowDown', 6), 0)
+  assert.equal(getNextRobotPromptIndex(0, 'ArrowUp', 6), 5)
+  assert.equal(getNextRobotPromptIndex(2, 'Home', 6), 0)
+  assert.equal(getNextRobotPromptIndex(2, 'End', 6), 5)
+  assert.equal(getNextRobotPromptIndex(2, 'KeyW', 6), null)
 
   // Zero legacy chrome or forbidden synonyms
   const combined = `${pageSrc}\n${actsSrc}`
@@ -478,7 +484,7 @@ async function loadLiveJsxModule(relPath) {
   return import(dataUrl)
 }
 
-test('SanctuaryEmblems exports six bespoke uniform 1.5px non-scaling-stroke geometric inline SVG emblems with zero emojis or sketch filters', async () => {
+test('SanctuaryEmblems exports seven bespoke uniform 1.5px non-scaling-stroke geometric inline SVG emblems with zero emojis or sketch filters', async () => {
   const emblemPath = path.join(ROOT, 'src/ui/SanctuaryEmblems.jsx')
   assert.equal(fs.existsSync(emblemPath), true, 'src/ui/SanctuaryEmblems.jsx must exist')
 
@@ -487,7 +493,7 @@ test('SanctuaryEmblems exports six bespoke uniform 1.5px non-scaling-stroke geom
   assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(src), false, 'emblems must contain zero unicode emoji')
 
   const mod = await loadLiveJsxModule('src/ui/SanctuaryEmblems.jsx')
-  const expectedIds = ['origins', 'tech', 'python-ai', 'datahelper', 'valenhack', 'data-science']
+  const expectedIds = ['origins', 'tech', 'python-ai', 'aya', 'data-science', 'valenhack', 'datahelper']
   assert.deepEqual(Array.from(mod.SANCTUARY_EMBLEM_IDS), expectedIds)
   assert.ok(mod.SANCTUARY_EMBLEM_META, 'must export SANCTUARY_EMBLEM_META')
 
@@ -522,10 +528,10 @@ test('SanctuaryEmblems exports six bespoke uniform 1.5px non-scaling-stroke geom
     renderedShapes.add(inner)
   }
 
-  assert.equal(renderedShapes.size, 6, 'all 6 Sanctuaries must have visually distinct geometric SVG emblems')
+  assert.equal(renderedShapes.size, 7, 'all 7 Sanctuaries must have visually distinct geometric SVG emblems')
 })
 
-test('all 6 Sanctuaries expose sculptural Act 1 headlineSegments (focal + quiet + emblem), Acts 2-3 lead headings, and literal structured metricItems', async () => {
+test('all 7 Sanctuaries expose sculptural Act 1 headlineSegments (focal + quiet + emblem), Acts 2-3 lead headings, and literal structured metricItems', async () => {
   const {
     DISCIPLINE_SANCTUARY_IDS,
     PROJECT_SANCTUARY_IDS,
@@ -537,9 +543,11 @@ test('all 6 Sanctuaries expose sculptural Act 1 headlineSegments (focal + quiet 
     'origins:2': ['13y start', 'Python', 'SQL', 'DAW Hz'],
     'tech:2': ['React', 'Three.js', 'GLSL', 'Python', 'SQL'],
     'python-ai:1': ['UPV Data Science', 'Python', 'RAG'],
-    'data-science:2': ['70% fire accuracy', '80% terrain-wind', 'Python'],
-    'valenhack:0': ['941 pages', '3,839 links', '20 nodes', 'BFS', 'Alt+G'],
-    'valenhack:2': ['Alt+G', 'Chrome DOM', '0 hallucinated URLs'],
+    'data-science:2': ['77% free-fire', '86% free-path', '158 fires', '30 m', 'Python/Numba'],
+    'aya:0': ['Junction 2026', '3/4 green PRs broken', '2,500+ rule sweep', '15 false alarms dropped'],
+    'aya:2': ['51 reviewer tests', '16 kept K*.cs', 'sha256 evidence.json', '0 auto-approvals'],
+    'valenhack:0': ['941 pages', '3,839 links', '911 procedures', 'BFS', 'Alt+G'],
+    'valenhack:2': ['Alt+G', 'Web Speech', 'Shadow DOM', '0 hallucinated URLs'],
     'datahelper:0': ['PDF', 'XML', 'XLS', 'WAV', '12 KG + 8 SQL'],
     'datahelper:2': ['PDF', 'XLS', 'WAV', 'Graph-RAG + SQL'],
   }
@@ -548,7 +556,7 @@ test('all 6 Sanctuaries expose sculptural Act 1 headlineSegments (focal + quiet 
     ...DISCIPLINE_SANCTUARY_IDS.map((id) => [id, DISCIPLINE_SANCTUARY_ACTS[id]]),
     ...PROJECT_SANCTUARY_IDS.map((id) => [id, PROJECT_SANCTUARY_ACTS[id]]),
   ]
-  assert.equal(allEntries.length, 6)
+  assert.equal(allEntries.length, 7)
 
   for (const [id, acts] of allEntries) {
     assert.equal(acts.length, 3, `${id} must have 3 acts`)

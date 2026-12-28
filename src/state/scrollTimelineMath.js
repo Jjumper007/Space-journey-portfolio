@@ -3,6 +3,9 @@
 // Strictly monotonic in forward and reverse with zero DOM or Three.js dependencies.
 
 import { TOUR_FAN_STOP_ORDER as ONE_THREAD_ANCHOR_ORDER } from '../paint/sanctuaryFanMath.js'
+import { NODES } from '../data/portfolioData.js'
+
+export const SCROLL_SPACER_VH = 2200
 
 export const ENTRY_CORRIDOR_WEIGHT = 1.15
 export const TRAVEL_WEIGHT = 1.0
@@ -185,4 +188,45 @@ export function threadProgressToTimeline(threadT) {
   const span = Math.max(1e-9, seg.threadEnd - seg.threadStart)
   const u = clamp01((s - seg.threadStart) / span)
   return seg.start + (seg.end - seg.start) * u
+}
+
+const NODE_TITLE_BY_ID = Object.fromEntries(NODES.map((node) => [node.id, node.title]))
+
+export const CHAPTER_RAIL_STOPS = Object.freeze(
+  ONE_THREAD_ANCHOR_ORDER.map((id, index) => {
+    const numberLabel = String(index).padStart(2, '0')
+    if (index === 0) {
+      return Object.freeze({
+        id: 'entry-portal',
+        index: 0,
+        numberLabel: '00',
+        title: 'Threshold',
+        scrollProgress: 0,
+      })
+    }
+    return Object.freeze({
+      id,
+      index,
+      numberLabel,
+      title: NODE_TITLE_BY_ID[id] || id,
+      scrollProgress: getSanctuaryActTimelineCenter(id, 0),
+    })
+  })
+)
+
+/**
+ * Resolves the active chapter rail ID for any normalized scroll progress t in [0, 1].
+ */
+export function resolveActiveChapterId(t) {
+  const ct = clamp01(t)
+  const sample = evaluateScrollTimeline(ct)
+  if (sample.mode === 'sanctuary') {
+    return sample.sanctuaryId
+  }
+  if (sample.segmentId === 'entry-corridor') {
+    return ct >= TIMELINE_SEGMENTS[0].end * 0.78 ? 'origins' : 'entry-portal'
+  }
+  const seg = TIMELINE_SEGMENTS[sample.segmentIndex]
+  const mid = 0.5 * (seg.start + seg.end)
+  return ct < mid ? sample.fromAnchorId : sample.toAnchorId
 }

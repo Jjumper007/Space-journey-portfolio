@@ -492,9 +492,9 @@ export function PaintedCanvasComposer({
     const childCount = scene.children.length
     if (
       ps.frameCount === 0 ||
-      ps.frameCount % 15 === 0 ||
-      childCount !== ps.lastChildCount ||
-      focusedSanctuaryId !== ps.lastFocus
+      ps.frameCount === 3 ||
+      ps.frameCount === 15 ||
+      childCount !== ps.lastChildCount
     ) {
       patchSceneMaterialsForMRT(scene)
       ps.lastChildCount = childCount

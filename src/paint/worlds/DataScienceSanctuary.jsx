@@ -3,9 +3,9 @@ import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { worldRef } from '../../state/gameState.js'
 import {
+  getPaintStyleState,
   paintRuntimeRef,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import { getSanctuaryDioramaYaw, isSealedBehindEntryPortal } from '../sanctuaryFanMath.js'
 import {
@@ -48,7 +48,6 @@ function computePulseBoost(nodePos, radius) {
  * tarn lake, meltwater cascade & cliff waterfall, subtle topographic contours, and alpine wind ribbons.
  */
 export function DataScienceSanctuary({ node, dioramaYaw }) {
-  const paintStyle = usePaintStyle()
   const binary = useSanctuaryBinary('data-science')
 
   const groupRef = useRef(null)
@@ -150,6 +149,7 @@ export function DataScienceSanctuary({ node, dioramaYaw }) {
       )
     }
 
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId('data-science', paintStyle),
       inkContours: paintStyle.inkContours,

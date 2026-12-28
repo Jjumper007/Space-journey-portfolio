@@ -1,4 +1,4 @@
-import { DATAHELPER_GRAPH, ROBOT_QA, VALENHACK_GRAPH } from './portfolioData.js'
+import { AYA_ARBITER, DATAHELPER_GRAPH, ROBOT_QA, VALENHACK_GRAPH } from './portfolioData.js'
 
 export const DISCIPLINE_SANCTUARY_IDS = Object.freeze([
   'origins',
@@ -7,7 +7,7 @@ export const DISCIPLINE_SANCTUARY_IDS = Object.freeze([
   'data-science',
 ])
 
-export const PROJECT_SANCTUARY_IDS = Object.freeze(['valenhack', 'datahelper'])
+export const PROJECT_SANCTUARY_IDS = Object.freeze(['aya', 'valenhack', 'datahelper'])
 
 export function parseSanctuaryMetricItems(metrics) {
   if (typeof metrics !== 'string' || !metrics.trim()) return Object.freeze([])
@@ -111,19 +111,21 @@ export const DISCIPLINE_SANCTUARY_ACTS = Object.freeze({
         { type: 'emblem', sanctuaryId: 'data-science' },
         { text: 'prediction', tone: 'focal' },
       ]),
-      subtitle: 'Topographic wind & spread modeling',
+      subtitle: 'Centinela · Physics & terrain-wind modeling',
     }),
     Object.freeze({
       act: 1,
-      lead: 'Relief and slope gradients',
-      body: 'My flagship pure Data Science project models wildfire spread by fusing environmental variables with 3D topographic relief and slope gradients.',
+      lead: 'Physics on 30 m relief',
+      body: 'Centinela is a physics-based wildfire engine built in Python and Numba for Extremadura and the western Iberian Peninsula. On a 30 m topographic grid, it couples Rothermel spread, WindNinja terrain wind, Minimum Travel Time propagation, ember spotting, and Sentinel-2 across 6 weather scenarios.',
     }),
     Object.freeze({
       act: 2,
-      lead: 'Validated on real terrain',
-      body: 'Validated on real terrain, the model reaches 70% accuracy on free-burning fire prediction paired with terrain-simulated wind vectors at 80% effectiveness.',
-      metrics: '70% fire accuracy · 80% terrain-wind · Python',
-      metricItems: parseSanctuaryMetricItems('70% fire accuracy · 80% terrain-wind · Python'),
+      lead: 'Validated on 624 real fires',
+      body: 'Benchmarked on 624 real wildfires (2016–2026) and scored without suppression bias on 158 fires with free-burning first-24h fronts (6 scenarios, ±3 h): v28 reaches 77% arrival accuracy overall, 86% on unobstructed free paths (117 fires), and 0.78 Dice extent overlap.',
+      metrics: '77% free-fire · 86% free-path · 158 fires · 30 m · Python/Numba',
+      metricItems: parseSanctuaryMetricItems(
+        '77% free-fire · 86% free-path · 158 fires · 30 m · Python/Numba'
+      ),
     }),
   ]),
 })
@@ -140,6 +142,42 @@ export const COMPANION_ROBOT_PROMPTS = Object.freeze(
 )
 
 export const PROJECT_SANCTUARY_ACTS = Object.freeze({
+  aya: Object.freeze([
+    Object.freeze({
+      act: 0,
+      headline: 'AYA at Junction 2026',
+      headlineSegments: freezeSegments([
+        { text: 'AYA', tone: 'focal' },
+        { type: 'emblem', sanctuaryId: 'aya' },
+        { text: 'at', tone: 'quiet' },
+        { text: 'Junction 2026', tone: 'focal' },
+      ]),
+      label: 'Junction 2026 · Tieto Challenge',
+      subtitle: 'Old-Code Arbiter for AI-Written PRs',
+      body: 'Built in Finland for the Tieto Challenge—how can humans trust AI-written code without trusting a second LLM? AYA compiles Old vs. New C# on Roslyn, sweeps 2,500+ rule-built syntax inputs, drops 15 model false alarms, and orders every touched unit across 6 fixed tiers.',
+      metrics: 'Junction 2026 · 3/4 green PRs broken · 2,500+ rule sweep · 15 false alarms dropped',
+      metricItems: parseSanctuaryMetricItems(
+        'Junction 2026 · 3/4 green PRs broken · 2,500+ rule sweep · 15 false alarms dropped'
+      ),
+    }),
+    Object.freeze({
+      act: 1,
+      kind: 'aya-arbiter',
+      lead: 'Old-code arbiter bench',
+      label: 'Old-Code Arbiter Bench',
+      body: 'Four AI-written PRs to MessagePack-CSharp all passed ~1,250 existing tests. Select a challenge branch to run Old vs. New arbitration across rule-built sweeps, --mutate reverts, and kept regressions.',
+    }),
+    Object.freeze({
+      act: 2,
+      lead: 'Human sign-off, never auto-approve',
+      label: 'Independent Audit & Human Sign-Off',
+      body: 'Tested beside 4 independent reviewers at Junction: 51 reviewer tests entered AYA’s arbiter, turning 16 true regressions into permanent K*.cs checks and separating 8 pre-existing bugs. Every number locks to sha256 evidence.json—and a named human decides how far down the 6 tiers to read and signs.',
+      metrics: '51 reviewer tests · 16 kept K*.cs · sha256 evidence.json · 0 auto-approvals',
+      metricItems: parseSanctuaryMetricItems(
+        '51 reviewer tests · 16 kept K*.cs · sha256 evidence.json · 0 auto-approvals'
+      ),
+    }),
+  ]),
   valenhack: Object.freeze([
     Object.freeze({
       act: 0,
@@ -150,25 +188,29 @@ export const PROJECT_SANCTUARY_ACTS = Object.freeze({
         { text: 'civic graph', tone: 'quiet' },
       ]),
       label: 'Municipal Labyrinth',
-      subtitle: 'Claude + Municipal Graph Navigator',
-      body: 'A hackathon Chrome extension turning 941 crawled València City Council pages and 3,839 links across www.valencia.es and Sede Electrónica into a deterministic shortest-path graph with zero hallucinated URLs.',
-      metrics: '941 pages · 3,839 links · 20 nodes · BFS · Alt+G',
-      metricItems: parseSanctuaryMetricItems('941 pages · 3,839 links · 20 nodes · BFS · Alt+G'),
+      subtitle: 'Claude + BFS Municipal Graph Navigator',
+      body: 'A hackathon Manifest V3 Chrome extension and Python server mapping 941 crawled València City Council pages (911 catalog procedures) and 3,839 links across www.valencia.es and Sede Electrónica into a shortest-path graph with zero hallucinated URLs.',
+      metrics: '941 pages · 3,839 links · 911 procedures · BFS · Alt+G',
+      metricItems: parseSanctuaryMetricItems(
+        '941 pages · 3,839 links · 911 procedures · BFS · Alt+G'
+      ),
     }),
     Object.freeze({
       act: 1,
       kind: 'valenhack-routes',
       lead: 'Shortest-path routes',
       label: 'Shortest-Path Routes',
-      body: 'Hover or select a real citizen request to illuminate its verified breadth-first shortest path across the 20 municipal nodes.',
+      body: 'Claude maps natural Spanish intent to official catalog procedures (with local n-gram fallback), while BFS traces the shortest verified click path from your current page—recalculating live if you stray. Select a citizen request below.',
     }),
     Object.freeze({
       act: 2,
       lead: 'Voice & bat guide',
       label: 'Voice & Bat Guide',
-      body: 'Press Alt+G in Chrome to speak your request in natural Spanish. An animated bat guide walks button by button across the exact DOM procedure with zero invented links.',
-      metrics: 'Alt+G · Chrome DOM · 0 hallucinated URLs',
-      metricItems: parseSanctuaryMetricItems('Alt+G · Chrome DOM · 0 hallucinated URLs'),
+      body: 'Press Alt+G to speak via Chrome’s Web Speech API or type in the Shadow DOM panel. An animated bat flies to each link, highlights collapsed menus first, and prefetches the next page while guiding you click by click to the procedure.',
+      metrics: 'Alt+G · Web Speech · Shadow DOM · 0 hallucinated URLs',
+      metricItems: parseSanctuaryMetricItems(
+        'Alt+G · Web Speech · Shadow DOM · 0 hallucinated URLs'
+      ),
     }),
   ]),
   datahelper: Object.freeze([
@@ -256,6 +298,15 @@ export function getDataHelperModeTokens(mode) {
       : mode
   if (!resolved || !Array.isArray(resolved.highlightPath)) return []
   return resolved.highlightPath.map((nodeId) => DATAHELPER_NODE_TOKEN_MAP[nodeId] || nodeId)
+}
+
+export function formatAyaCaseReadout(ayaCase) {
+  const resolved =
+    typeof ayaCase === 'string'
+      ? AYA_ARBITER.cases.find((item) => item.id === ayaCase) || AYA_ARBITER.cases[0]
+      : ayaCase
+  if (!resolved) return ''
+  return resolved.readout || ''
 }
 
 export function formatDataHelperModeReadout(mode) {

@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { DATAHELPER_GRAPH, NODES, VALENHACK_GRAPH } from '../../data/portfolioData.js'
-import { gameActions, useGameState, worldRef } from '../../state/gameState.js'
+import { gameActions, getGameState, useGameSelector, worldRef } from '../../state/gameState.js'
 import {
   SANCTUARY_PALETTES,
+  getPaintStyleState,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import {
   getSanctuaryDioramaYaw,
@@ -601,7 +601,6 @@ function PaintedDocumentCard({
   phase = 0,
   seed = 9001,
 }) {
-  const paintStyle = usePaintStyle()
   const groupRef = useRef()
   const [w, h] = size
 
@@ -699,6 +698,7 @@ function PaintedDocumentCard({
     )
 
     const vis = (0.22 + a * 0.78) * f * stageFocus
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId(spec.sanctuaryId, paintStyle),
       inkContours: paintStyle.inkContours,
@@ -810,13 +810,13 @@ function PaintedWaveTopography({
 // 1. VALENHACK PAINTED 20-NODE INTERACTIVE 3D MUNICIPAL GRAPH
 // ============================================================================
 function PaintedValenHackLandscape({ node }) {
-  const gameState = useGameState()
-  const paintStyle = usePaintStyle()
-  const { focusedNodeId, projectStage } = gameState
-  const activeRouteId = gameState.selectedRouteId ?? gameState.activeRouteId ?? VALENHACK_GRAPH.routes[0].id
+  const activeRouteId = useGameSelector(
+    (s) => s.selectedRouteId ?? s.activeRouteId ?? VALENHACK_GRAPH.routes[0].id
+  )
+  const externalSelectedGraphNodeId = useGameSelector((s) => s.selectedGraphNodeId)
   const [hoveredId, setHoveredId] = useState(null)
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState(null)
-  const selectedGraphNodeId = gameState.selectedGraphNodeId ?? localSelectedNodeId
+  const selectedGraphNodeId = externalSelectedGraphNodeId ?? localSelectedNodeId
 
   const rootGroupRef = useRef()
   const graphGroupRef = useRef()
@@ -830,8 +830,6 @@ function PaintedValenHackLandscape({ node }) {
   const stageWeightsRef = useRef({ s0: 1, s1: 0, s2: 0 })
 
   const PULSE_COUNT = 16
-  const isValenFocused = focusedNodeId === node.id
-  const activeStage = isValenFocused ? projectStage : 1
   const dioramaYaw = useMemo(() => getSanctuaryDioramaYaw(node.id), [node.id])
 
   const graphModel = useMemo(
@@ -1037,6 +1035,8 @@ function PaintedValenHackLandscape({ node }) {
     }
 
     const sw = stageWeightsRef.current
+    const liveUi = getGameState()
+    const activeStage = liveUi.focusedNodeId === node.id ? liveUi.projectStage : 1
     sw.s0 = stepValue(sw.s0, activeStage === 0 ? 1 : 0, delta, 5.2)
     sw.s1 = stepValue(sw.s1, activeStage === 1 ? 1 : 0, delta, 5.2)
     sw.s2 = stepValue(sw.s2, activeStage === 2 ? 1 : 0, delta, 5.2)
@@ -1056,6 +1056,7 @@ function PaintedValenHackLandscape({ node }) {
         Math.sin(t * 0.16) * 0.032 + sw.s0 * 0.05 - sw.s2 * 0.04
     }
 
+    const paintStyle = getPaintStyleState()
     const valenSyncOpts = {
       styleId: resolveSanctuaryStyleId('valenhack', paintStyle),
       inkContours: paintStyle.inkContours,
@@ -1316,12 +1317,11 @@ function PaintedValenHackLandscape({ node }) {
 // 2. DATAHELPER PAINTED 20-NODE DUAL-LAYER ARCHITECTURE (12 KG + 8 SQL)
 // ============================================================================
 function PaintedDataHelperLandscape({ node }) {
-  const gameState = useGameState()
-  const paintStyle = usePaintStyle()
-  const { focusedNodeId, projectStage, selectedDataModeId } = gameState
+  const selectedDataModeId = useGameSelector((s) => s.selectedDataModeId)
+  const externalSelectedGraphNodeId = useGameSelector((s) => s.selectedGraphNodeId)
   const [hoveredId, setHoveredId] = useState(null)
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState(null)
-  const selectedGraphNodeId = gameState.selectedGraphNodeId ?? localSelectedNodeId
+  const selectedGraphNodeId = externalSelectedGraphNodeId ?? localSelectedNodeId
 
   const rootGroupRef = useRef()
   const graphGroupRef = useRef()
@@ -1333,8 +1333,6 @@ function PaintedDataHelperLandscape({ node }) {
   const distFadeRef = useRef(1)
   const stageWeightsRef = useRef({ s0: 1, s1: 0, s2: 0 })
 
-  const isDataFocused = focusedNodeId === node.id
-  const activeStage = isDataFocused ? projectStage : 1
   const dioramaYaw = useMemo(() => getSanctuaryDioramaYaw(node.id), [node.id])
 
   const graphModel = useMemo(
@@ -1562,6 +1560,8 @@ function PaintedDataHelperLandscape({ node }) {
     }
 
     const sw = stageWeightsRef.current
+    const liveUi = getGameState()
+    const activeStage = liveUi.focusedNodeId === node.id ? liveUi.projectStage : 1
     sw.s0 = stepValue(sw.s0, activeStage === 0 ? 1 : 0, delta, 5.2)
     sw.s1 = stepValue(sw.s1, activeStage === 1 ? 1 : 0, delta, 5.2)
     sw.s2 = stepValue(sw.s2, activeStage === 2 ? 1 : 0, delta, 5.2)
@@ -1585,6 +1585,7 @@ function PaintedDataHelperLandscape({ node }) {
         Math.sin(t * 0.16) * 0.032 + sw.s0 * 0.04 - sw.s2 * 0.04
     }
 
+    const paintStyle = getPaintStyleState()
     const dhSyncOpts = {
       styleId: resolveSanctuaryStyleId('datahelper', paintStyle),
       inkContours: paintStyle.inkContours,

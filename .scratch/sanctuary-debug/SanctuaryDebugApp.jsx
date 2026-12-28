@@ -1,7 +1,8 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Canvas } from '@react-three/fiber'
 import * as THREE from 'three'
-import { DATAHELPER_GRAPH, PALETTE, VALENHACK_GRAPH } from '../../src/data/portfolioData.js'
+import { AYA_ARBITER, DATAHELPER_GRAPH, PALETTE, VALENHACK_GRAPH } from '../../src/data/portfolioData.js'
+import { worldRef } from '../../src/state/gameState.js'
 import {
   PAINT_STYLES,
   PAINT_STYLE_IDS,
@@ -32,6 +33,7 @@ export default function SanctuaryDebugApp() {
   const [showCushions, setShowCushions] = useState(false)
   const [showProjectGraphs, setShowProjectGraphs] = useState(true)
   const [showWaveSea, setShowWaveSea] = useState(false)
+  const [ayaCaseId, setAyaCaseId] = useState(AYA_ARBITER.cases[0].id)
   const [valenRouteId, setValenRouteId] = useState(VALENHACK_GRAPH.routes[0].id)
   const [dataHelperModeId, setDataHelperModeId] = useState(DATAHELPER_GRAPH.modes[0].id)
   const [panelOpen, setPanelOpen] = useState(false)
@@ -82,7 +84,7 @@ export default function SanctuaryDebugApp() {
 
       if (e.key === '0' || e.key === 'r' || e.key === 'R') {
         focusTarget('all')
-      } else if (e.key >= '1' && e.key <= '6') {
+      } else if (e.key >= '1' && e.key <= '7') {
         const idx = Number(e.key) - 1
         if (rowNodes[idx]) focusTarget(rowNodes[idx].id)
       } else if (e.key === 'h' || e.key === 'H') {
@@ -140,6 +142,7 @@ export default function SanctuaryDebugApp() {
             showCushions={showCushions}
             showProjectGraphs={showProjectGraphs}
             showWaveSea={showWaveSea}
+            ayaCaseId={ayaCaseId}
             valenRouteId={valenRouteId}
             dataHelperModeId={dataHelperModeId}
             useBlenderVersion={useBlenderVersion}
@@ -402,6 +405,30 @@ export default function SanctuaryDebugApp() {
                 </div>
               </div>
 
+              <div className="sdebug-section">
+                <div className="sdebug-label-row">
+                  <span>AYA Arbiter PR (Junction 2026)</span>
+                </div>
+                <select
+                  id="sdebug-aya-case"
+                  name="ayaCase"
+                  className="sdebug-select"
+                  value={ayaCaseId}
+                  onChange={(e) => {
+                    const nextId = e.target.value
+                    setAyaCaseId(nextId)
+                    worldRef.selectedAyaCaseId = nextId
+                  }}
+                  aria-label="AYA Arbiter Case"
+                >
+                  {AYA_ARBITER.cases.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      AYA: {c.prompt} ({c.tiltDeg}°)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {showProjectGraphs && (
                 <div className="sdebug-section">
                   <div className="sdebug-label-row">
@@ -451,7 +478,7 @@ export default function SanctuaryDebugApp() {
               <span className="ui-kbd">Scroll</span> Zoom
             </span>
             <span className="sdebug-hint-item">
-              <span className="ui-kbd">1-6</span> Focus
+              <span className="ui-kbd">1-7</span> Focus
             </span>
             <span className="sdebug-hint-item">
               <span className="ui-kbd">0</span> Row

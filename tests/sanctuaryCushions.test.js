@@ -35,8 +35,8 @@ import {
 
 const ROOT = process.cwd()
 
-test('all 6 Sanctuaries generate deterministic, lightweight cushion stroke buffers', () => {
-  assert.equal(NODES.length, 6, 'Expected 6 Sanctuaries (Origins + 5 downstream fan worlds)')
+test('all 7 Sanctuaries generate deterministic, lightweight cushion stroke buffers', () => {
+  assert.equal(NODES.length, 7, 'Expected 7 Sanctuaries (Origins + 6 downstream fan worlds)')
 
   for (const node of NODES) {
     const dataA = buildSanctuaryCushionData(node)

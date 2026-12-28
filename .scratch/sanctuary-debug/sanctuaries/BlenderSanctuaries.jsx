@@ -19,11 +19,17 @@ import {
   syncSanctuaryMaterial,
   applyCompiledPaletteToRuntime,
 } from './strokeJsonRuntime.js'
+import {
+  DEFAULT_AYA_ARBITER_PIVOTS,
+  createAyaArbiterKineticState,
+  stepAyaArbiterKinematics,
+} from '../../../src/paint/worlds/ayaArbiterKinematics.js'
 import { DATA_SCIENCE_NATURAL_PALETTE } from './data-science/palette.js'
 
 import originsData from './origins/strokes.json'
 import techData from './tech/strokes.json'
 import pythonAiData from './python-ai/strokes.json'
+import ayaData from './aya/strokes.json'
 import datahelperData from './datahelper/strokes.json'
 import valenhackData from './valenhack/strokes.json'
 import dataScienceData from './data-science/strokes.json'
@@ -32,9 +38,10 @@ export const RECOMMENDED_SANCTUARY_STYLES = Object.freeze({
   origins: 'gold-leaf',
   tech: 'palette-knife',
   'python-ai': 'impasto',
-  datahelper: 'palette-knife',
-  valenhack: 'swirl',
+  aya: 'gold-leaf',
   'data-science': 'impasto',
+  valenhack: 'swirl',
+  datahelper: 'palette-knife',
 })
 
 export const COMPILED_DATA_SCIENCE_PALETTE = compilePaletteOverride(DATA_SCIENCE_NATURAL_PALETTE)
@@ -528,6 +535,208 @@ export function BlenderValenHackBase({ perSanctuaryStyle = true }) {
       data={valenhackData}
       perSanctuaryStyle={perSanctuaryStyle}
     />
+  )
+}
+
+// ============================================================================
+// 4B. AYA PROJECT SANCTUARY (Cold Nordic Concentric Timber Pavilion & Arbiter Balance)
+// ============================================================================
+const AYA_TIER_KEYS = Object.freeze([
+  'tier_glow_1',
+  'tier_glow_2',
+  'tier_glow_3',
+  'tier_glow_4',
+  'tier_glow_5',
+  'tier_glow_6',
+])
+
+const _debugAyaWorld = new THREE.Vector3()
+const _debugAyaColor = new THREE.Color()
+
+export function BlenderAyaSanctuary({ node, caseId = null, perSanctuaryStyle = true }) {
+  const { styleId: globalStyleId, inkContours } = usePaintStyle()
+  const rootRef = useRef()
+  const beamRef = useRef()
+  const oldPanRef = useRef()
+  const newPanRef = useRef()
+  const sweepRef = useRef()
+  const lightRef = useRef()
+  const awakenRef = useRef(worldRef.nodeAwakening.aya ?? 1)
+  const awakenAgeRef = useRef(10.0)
+  const kineticRef = useRef(
+    createAyaArbiterKineticState(caseId || worldRef.selectedAyaCaseId, DEFAULT_AYA_ARBITER_PIVOTS)
+  )
+
+  const assets = useMemo(() => {
+    const layers = ayaData.layers || {}
+    const meta = ayaData.meta || {}
+    const pivots = {
+      beamPivot: meta.beamPivot || DEFAULT_AYA_ARBITER_PIVOTS.beamPivot,
+      oldPanPivot: meta.oldPanPivot || DEFAULT_AYA_ARBITER_PIVOTS.oldPanPivot,
+      newPanPivot: meta.newPanPivot || DEFAULT_AYA_ARBITER_PIVOTS.newPanPivot,
+      armHalfSpan: Number(meta.armHalfSpan ?? DEFAULT_AYA_ARBITER_PIVOTS.armHalfSpan),
+      panDrop: Number(meta.panDrop ?? DEFAULT_AYA_ARBITER_PIVOTS.panDrop),
+      sweepCrownCenter: meta.sweepCrownCenter || DEFAULT_AYA_ARBITER_PIVOTS.sweepCrownCenter,
+      signoffStoneAnchor:
+        meta.signoffStoneAnchor || DEFAULT_AYA_ARBITER_PIVOTS.signoffStoneAnchor,
+      tierAnchors: meta.tierAnchors || DEFAULT_AYA_ARBITER_PIVOTS.tierAnchors,
+    }
+    return {
+      pivots,
+      solidGeo: buildGeometryFromStrokeList(layers.solid || []),
+      signoffGeo: buildGeometryFromStrokeList(layers.signoff_stone || []),
+      beamGeo: buildGeometryFromStrokeList(layers.beam || []),
+      oldPanGeo: buildGeometryFromStrokeList(layers.old_pan || []),
+      newPanGeo: buildGeometryFromStrokeList(layers.new_pan || []),
+      waterGeo: buildGeometryFromStrokeList(layers.water || []),
+      glowGeo: buildGeometryFromStrokeList(layers.glow || []),
+      sweepGeo: buildGeometryFromStrokeList(layers.sweep_stream || []),
+      tierGeos: AYA_TIER_KEYS.map((k) => buildGeometryFromStrokeList(layers[k] || [])),
+      opaqueMat: createStrokeCloudMaterial({ mode: 'opaque', awaken: 1.0 }),
+      newPanMat: createStrokeCloudMaterial({ mode: 'opaque', awaken: 1.0 }),
+      waterMat: createStrokeCloudMaterial({ mode: 'translucent', awaken: 1.0, opacity: 0.86 }),
+      glowMat: createStrokeCloudMaterial({ mode: 'additive', awaken: 1.0, depthWrite: false }),
+      sweepMat: createStrokeCloudMaterial({ mode: 'additive', awaken: 1.0, depthWrite: false }),
+      tierMats: AYA_TIER_KEYS.map(() =>
+        createStrokeCloudMaterial({ mode: 'additive', awaken: 1.0, depthWrite: false })
+      ),
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      assets.solidGeo.dispose()
+      assets.signoffGeo.dispose()
+      assets.beamGeo.dispose()
+      assets.oldPanGeo.dispose()
+      assets.newPanGeo.dispose()
+      assets.waterGeo.dispose()
+      assets.glowGeo.dispose()
+      assets.sweepGeo.dispose()
+      assets.tierGeos.forEach((g) => g.dispose())
+      assets.opaqueMat.dispose()
+      assets.newPanMat.dispose()
+      assets.waterMat.dispose()
+      assets.glowMat.dispose()
+      assets.sweepMat.dispose()
+      assets.tierMats.forEach((m) => m.dispose())
+    }
+  }, [assets])
+
+  useFrame((state, rawDelta) => {
+    const dt = Math.min(rawDelta, 0.05)
+    const t = worldRef.time
+    const targetAwaken = worldRef.nodeAwakening[node?.id || 'aya'] ?? 1
+    awakenRef.current += (targetAwaken - awakenRef.current) * Math.min(1, dt * 4.5)
+    awakenAgeRef.current = awakenRef.current > 0.02 ? Math.min(20, awakenAgeRef.current + dt) : 0
+
+    const k = stepAyaArbiterKinematics(kineticRef.current, {
+      caseId: caseId || worldRef.selectedAyaCaseId,
+      actIndex: 1,
+      delta: dt,
+      time: t,
+      pivots: assets.pivots,
+      immediate: false,
+    })
+
+    const effStyle = resolveStyleId('aya', perSanctuaryStyle, globalStyleId)
+    const syncOpts = { styleId: effStyle, inkContours }
+    const ov = { awaken: awakenRef.current, awakenAge: awakenAgeRef.current }
+
+    syncSanctuaryMaterial(assets.opaqueMat, ov, syncOpts)
+    syncSanctuaryMaterial(assets.newPanMat, ov, syncOpts)
+    const baseGold = assets.opaqueMat.uniforms.uGoldBoost.value
+    assets.newPanMat.uniforms.uGoldBoost.value = Math.min(1.65, baseGold * (1.0 + k.alarmBlend * 0.42))
+
+    syncSanctuaryMaterial(assets.waterMat, { ...ov, opacity: 0.86 }, syncOpts)
+    syncSanctuaryMaterial(assets.glowMat, { ...ov, opacity: 0.86 }, syncOpts)
+    syncSanctuaryMaterial(assets.sweepMat, { ...ov, opacity: k.sweepOpacity }, syncOpts)
+    for (let i = 0; i < assets.tierMats.length; i++) {
+      const tierLevel = k.tierOpacities[i] ?? 0.08
+      const tierMat = assets.tierMats[i]
+      syncSanctuaryMaterial(tierMat, { ...ov, opacity: 0.1 + tierLevel * 1.12 }, syncOpts)
+      tierMat.uniforms.uGoldBoost.value = baseGold * (0.62 + tierLevel * 0.72)
+    }
+
+    if (beamRef.current) beamRef.current.rotation.z = k.beamRotationZ
+    if (oldPanRef.current) {
+      oldPanRef.current.position.set(k.oldPanPosition[0], k.oldPanPosition[1], k.oldPanPosition[2])
+      oldPanRef.current.rotation.set(0, 0, 0)
+    }
+    if (newPanRef.current) {
+      newPanRef.current.position.set(k.newPanPosition[0], k.newPanPosition[1], k.newPanPosition[2])
+      newPanRef.current.rotation.set(0, 0, 0)
+    }
+    if (sweepRef.current) {
+      const crownY = assets.pivots.sweepCrownCenter[1]
+      sweepRef.current.scale.set(1, k.sweepScaleY, 1)
+      sweepRef.current.position.set(0, crownY * (1 - k.sweepScaleY), 0)
+    }
+
+    if (lightRef.current) {
+      lightRef.current.position.set(k.lightPosition[0], k.lightPosition[1], k.lightPosition[2])
+      _debugAyaColor.setRGB(k.lightColorSrgb[0], k.lightColorSrgb[1], k.lightColorSrgb[2])
+      lightRef.current.color.copy(_debugAyaColor)
+      lightRef.current.intensity = (2.4 + k.lightIntensity * 2.2) * awakenRef.current
+    }
+
+    if (rootRef.current) {
+      rootRef.current.getWorldPosition(_debugAyaWorld)
+      const camDist = state.camera.position.distanceTo(_debugAyaWorld)
+      if (camDist < 78) {
+        const falloff = THREE.MathUtils.clamp((78 - camDist) / 28, 0, 1)
+        paintRuntimeRef.pointLightPos[4].set(
+          _debugAyaWorld.x + k.lightPosition[0],
+          _debugAyaWorld.y + k.lightPosition[1],
+          _debugAyaWorld.z + k.lightPosition[2],
+          1.0 / (28 * 28)
+        )
+        paintRuntimeRef.pointLightCol[4].set(
+          k.lightColorLinear[0],
+          k.lightColorLinear[1],
+          k.lightColorLinear[2],
+          (0.9 + k.lightIntensity * 1.1) * falloff * awakenRef.current
+        )
+      }
+    }
+  })
+
+  return (
+    <group ref={rootRef} name="blender-aya-sanctuary">
+      <pointLight
+        ref={lightRef}
+        position={[0, 4.7, 0.4]}
+        color="#ff6e48"
+        intensity={0}
+        distance={26}
+        decay={1.6}
+      />
+      <mesh geometry={assets.solidGeo} material={assets.opaqueMat} frustumCulled={false} />
+      <mesh geometry={assets.signoffGeo} material={assets.opaqueMat} frustumCulled={false} />
+      <group ref={beamRef} position={assets.pivots.beamPivot}>
+        <mesh geometry={assets.beamGeo} material={assets.opaqueMat} frustumCulled={false} />
+      </group>
+      <group ref={oldPanRef} position={assets.pivots.oldPanPivot}>
+        <mesh geometry={assets.oldPanGeo} material={assets.opaqueMat} frustumCulled={false} />
+      </group>
+      <group ref={newPanRef} position={assets.pivots.newPanPivot}>
+        <mesh geometry={assets.newPanGeo} material={assets.newPanMat} frustumCulled={false} />
+      </group>
+      <mesh geometry={assets.waterGeo} material={assets.waterMat} frustumCulled={false} renderOrder={4} />
+      <mesh geometry={assets.glowGeo} material={assets.glowMat} frustumCulled={false} renderOrder={5} />
+      <group ref={sweepRef}>
+        <mesh geometry={assets.sweepGeo} material={assets.sweepMat} frustumCulled={false} renderOrder={6} />
+      </group>
+      {assets.tierGeos.map((geo, idx) => (
+        <mesh
+          key={AYA_TIER_KEYS[idx]}
+          geometry={geo}
+          material={assets.tierMats[idx]}
+          frustumCulled={false}
+          renderOrder={6}
+        />
+      ))}
+    </group>
   )
 }
 

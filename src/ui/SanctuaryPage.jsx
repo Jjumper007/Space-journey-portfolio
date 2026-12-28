@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { NODES } from '../data/portfolioData.js'
+import { NODES, TOUR_STOP_ORDER } from '../data/portfolioData.js'
 import { clampSanctuaryAct } from '../data/sanctuaryPageContent.js'
 import { useGameState, worldRef } from '../state/gameState.js'
 import { POINTER_PLANE_MAX_PX } from '../state/pointerReactivity.js'
@@ -54,6 +54,7 @@ function renderActView(actView) {
         actIndex={actView.actIndex}
         selectedRouteId={actView.selectedRouteId}
         selectedDataModeId={actView.selectedDataModeId}
+        selectedAyaCaseId={actView.selectedAyaCaseId}
       />
     )
   }
@@ -73,6 +74,7 @@ export function SanctuaryPage() {
     projectStage,
     selectedRouteId,
     selectedDataModeId,
+    selectedAyaCaseId,
     robotQuestionIdx,
   } = useGameState()
   const { styleId } = usePaintStyle()
@@ -109,6 +111,7 @@ export function SanctuaryPage() {
       textZone,
       selectedRouteId,
       selectedDataModeId,
+      selectedAyaCaseId,
       robotQuestionIdx,
     }
 
@@ -136,10 +139,11 @@ export function SanctuaryPage() {
         ...prevViewRef.current,
         selectedRouteId,
         selectedDataModeId,
+        selectedAyaCaseId,
         robotQuestionIdx,
       }
     }
-  }, [node, selectedRouteId, selectedDataModeId, robotQuestionIdx])
+  }, [node, selectedRouteId, selectedDataModeId, selectedAyaCaseId, robotQuestionIdx])
 
   useEffect(() => {
     if (!node || typeof window === 'undefined') return undefined
@@ -189,13 +193,15 @@ export function SanctuaryPage() {
 
   if (!node) return null
 
-  const showScrollCue = !(node.id === 'data-science' && actIndex === 2)
+  const finalTourSanctuaryId = TOUR_STOP_ORDER[TOUR_STOP_ORDER.length - 1]
+  const showScrollCue = !(node.id === finalTourSanctuaryId && actIndex === 2)
   const activeView = {
     node,
     actIndex,
     textZone,
     selectedRouteId,
     selectedDataModeId,
+    selectedAyaCaseId,
     robotQuestionIdx,
   }
 

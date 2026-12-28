@@ -3,9 +3,9 @@ import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { worldRef } from '../../state/gameState.js'
 import {
+  getPaintStyleState,
   paintRuntimeRef,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import {
   ORIGINS_ANCHOR,
@@ -75,7 +75,6 @@ export function OriginsSanctuary({
   node = null,
   stateRef = worldRef,
 }) {
-  const paintStyle = usePaintStyle()
   const binary = useSanctuaryBinary('origins')
 
   const nodeId = node?.id || 'origins'
@@ -170,6 +169,7 @@ export function OriginsSanctuary({
 
     const awakenVis = THREE.MathUtils.smoothstep(front.awaken, 0.04, 0.58)
     const pulseLift = 1.0 + pulse * 0.45
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId('origins', paintStyle),
       inkContours: paintStyle.inkContours,

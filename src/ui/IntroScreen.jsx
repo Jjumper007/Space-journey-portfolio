@@ -163,7 +163,17 @@ export function IntroScreen({ isExiting = false, onExitComplete } = {}) {
       dismissedRef.current = true
       gameActions.startExperience(withAudio)
       if (scrollDelta > 0) {
-        gameActions.nudgeThreadScroll(scrollDelta)
+        const targetProgress = Math.max(0.018, Math.min(0.045, scrollDelta))
+        gameActions.scrollToProgress(targetProgress, { behavior: 'smooth' })
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => {
+            if (typeof document !== 'undefined') {
+              document.documentElement.classList.remove('is-scroll-locked')
+              document.body.classList.remove('is-scroll-locked')
+            }
+            gameActions.scrollToProgress(targetProgress, { behavior: 'smooth' })
+          })
+        }
       }
     },
     [isExiting]

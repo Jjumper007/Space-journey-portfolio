@@ -47,6 +47,14 @@ export const SANCTUARY_ACT_COMPOSITIONS = Object.freeze({
     // Act 3: Intimate Companion Robot portrait close-up on the right half; calm dark left space for single-side Q&A
     freezeAct([-3.2, 2.3, 13.4], [-3.1, 1.65, 0.0], 40, 'left'),
   ]),
+  aya: Object.freeze([
+    // Act 1: Hero Nordic concentric-slat wooden pavilion, birch, conifers & Gold Leaf Arbiter Balance on right; calm left textZone
+    freezeAct([-6.4, 7.2, 34.8], [-7.2, 1.4, -0.4], 44, 'left'),
+    // Act 2: Medium-close look over low front wooden lip onto Kinetic Arbiter Balance & all 6 Tier Monoliths on right; left textZone
+    freezeAct([-3.4, 7.2, 19.6], [-4.8, 4.1, -1.2], 42, 'left'),
+    // Act 3: Close architectural counter-angle framing Human Sign-Off Stone on prow deck on left; receding slats & Balance behind; calm right textZone
+    freezeAct([4.2, 3.8, 21.4], [3.8, 1.8, 4.4], 42, 'right'),
+  ]),
   datahelper: Object.freeze([
     // 20-node Dual-Layer Graph centered local x≈+4.8, elevated PDF/WAV/XLS cards x∈[+2,+15.8]: keep left zone clear
     freezeAct([-4.2, 5.4, 37.8], [-1.2, 1.4, -2.0], 46, 'left'),
@@ -96,9 +104,11 @@ export function computeSanctuaryActCameraPose(sanctuaryId, actIndex = 0, time = 
   let lz = spec.localCam[2]
 
   if (Number.isFinite(time) && time > 0) {
-    // Tight close-ups (e.g. Companion Robot portrait) use a gentler breathing amplitude
-    const isCloseUp = sanctuaryId === 'python-ai' && clampActIndex(actIndex) === 2
-    const ampScale = isCloseUp ? 0.35 : 1.0
+    // Tight close-ups (Companion Robot portrait & AYA bench/sign-off acts) use a gentler breathing amplitude
+    const actClamped = clampActIndex(actIndex)
+    const isRobotCloseUp = sanctuaryId === 'python-ai' && actClamped === 2
+    const isAyaCloseUp = sanctuaryId === 'aya' && (actClamped === 1 || actClamped === 2)
+    const ampScale = isRobotCloseUp ? 0.35 : isAyaCloseUp ? 0.45 : 1.0
     const swayAngle = Math.sin(time * 0.16) * 0.025 * ampScale
     const cosA = Math.cos(swayAngle)
     const sinA = Math.sin(swayAngle)

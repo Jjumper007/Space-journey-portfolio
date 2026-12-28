@@ -23,13 +23,15 @@ export const ORIGINS_ANCHOR = Object.freeze({
 })
 
 // Continuous panoramic -Z fan order sweeping monotonically right (+X) -> center (-Z) -> left (-X)
-// with Technical Journey ('tech') as the Recommended first downstream branch.
+// with Technical Journey ('tech') as the Recommended first downstream branch and AYA + Data Science
+// placed right after the introductory chapters.
 export const SANCTUARY_FAN_ORDER = Object.freeze([
   'tech',
   'python-ai',
-  'datahelper',
-  'valenhack',
+  'aya',
   'data-science',
+  'valenhack',
+  'datahelper',
 ])
 
 export const TOUR_FAN_STOP_ORDER = Object.freeze([
@@ -39,19 +41,19 @@ export const TOUR_FAN_STOP_ORDER = Object.freeze([
 ])
 
 export const PAINTED_SKY_DOME_RADIUS = 720
-export const FREE_FLIGHT_ORBIT_RADIUS = 420
+export const FREE_FLIGHT_ORBIT_RADIUS = 450
 export const CAMERA_FAR_CLIP = 1600
 
-// Deep non-occluded Celestial Bodies framing the sky behind the expanded Sanctuary Fan
+// Deep non-occluded Celestial Bodies framing the sky behind the expanded 6-stop Sanctuary Fan
 export const CELESTIAL_BODIES = Object.freeze({
   originsRingedWorld: Object.freeze({
     id: 'origins-ringed-world',
-    worldPosition: Object.freeze([-52, 118, -456]),
+    worldPosition: Object.freeze([-64, 152, -488]),
     // Local offset inside OriginsDiorama (<group position={[0, -4.4, 0]}> under Origins [0, 0, -56])
     localToOriginsRoot: Object.freeze([
-      -52 - ORIGINS_ANCHOR.position[0],
-      118 - (ORIGINS_ANCHOR.position[1] + ORIGINS_ANCHOR.dioramaOffsetY),
-      -456 - ORIGINS_ANCHOR.position[2],
+      -64 - ORIGINS_ANCHOR.position[0],
+      152 - (ORIGINS_ANCHOR.position[1] + ORIGINS_ANCHOR.dioramaOffsetY),
+      -488 - ORIGINS_ANCHOR.position[2],
     ]),
     radius: 62,
     ringInnerRadius: 78,
@@ -60,13 +62,13 @@ export const CELESTIAL_BODIES = Object.freeze({
   }),
   bandedGiant: Object.freeze({
     id: 'banded-giant',
-    worldPosition: Object.freeze([334, 148, -456]),
+    worldPosition: Object.freeze([338, 164, -488]),
     radius: 58,
     coronaSize: 212,
   }),
 })
 
-// Raw Sanctuary specs in the expanded forward -Z Sanctuary Fan (~±52° arc, >= 119u pairwise clearance, zero Sanctuaries on +Z)
+// Raw Sanctuary specs in the expanded forward -Z 6-stop Sanctuary Fan (~±52.6° arc, >= 117u pairwise clearance, zero Sanctuaries on +Z)
 const RAW_SANCTUARY_SPECS = Object.freeze([
   {
     id: 'origins',
@@ -81,52 +83,62 @@ const RAW_SANCTUARY_SPECS = Object.freeze([
   },
   {
     id: 'tech',
-    position: Object.freeze([188, -12, -202]),
+    position: Object.freeze([245, -14, -243]),
     radius: 7.0,
     boundingRadius: 12.0,
     interactRadius: 36,
     approachOrigin: ORIGINS_ANCHOR.position,
-    lateralBowRad: 0.055,
+    lateralBowRad: 0.05,
     isDownstream: true,
   },
   {
     id: 'python-ai',
-    position: Object.freeze([112, 22, -288]),
+    position: Object.freeze([163, 20, -320]),
     radius: 6.6,
     boundingRadius: 11.5,
     interactRadius: 36,
     approachOrigin: ORIGINS_ANCHOR.position,
-    lateralBowRad: 0.04,
+    lateralBowRad: 0.032,
     isDownstream: true,
   },
   {
-    id: 'datahelper',
-    position: Object.freeze([0, -16, -320]),
-    radius: 8.5,
+    id: 'aya',
+    position: Object.freeze([57, -16, -363]),
+    radius: 8.2,
     boundingRadius: 12.5,
-    interactRadius: 42,
+    interactRadius: 40,
     approachOrigin: ORIGINS_ANCHOR.position,
-    lateralBowRad: 0.0,
-    isDownstream: true,
-  },
-  {
-    id: 'valenhack',
-    position: Object.freeze([-112, 18, -286]),
-    radius: 8.5,
-    boundingRadius: 12.5,
-    interactRadius: 42,
-    approachOrigin: ORIGINS_ANCHOR.position,
-    lateralBowRad: -0.04,
+    lateralBowRad: 0.012,
     isDownstream: true,
   },
   {
     id: 'data-science',
-    position: Object.freeze([-190, -10, -200]),
+    position: Object.freeze([-57, 16, -363]),
     radius: 7.4,
     boundingRadius: 12.5,
     interactRadius: 38,
     approachOrigin: ORIGINS_ANCHOR.position,
-    lateralBowRad: -0.055,
+    lateralBowRad: -0.012,
+    isDownstream: true,
+  },
+  {
+    id: 'valenhack',
+    position: Object.freeze([-163, -15, -320]),
+    radius: 8.5,
+    boundingRadius: 12.5,
+    interactRadius: 42,
+    approachOrigin: ORIGINS_ANCHOR.position,
+    lateralBowRad: -0.032,
+    isDownstream: true,
+  },
+  {
+    id: 'datahelper',
+    position: Object.freeze([-245, 18, -243]),
+    radius: 8.5,
+    boundingRadius: 12.5,
+    interactRadius: 42,
+    approachOrigin: ORIGINS_ANCHOR.position,
+    lateralBowRad: -0.05,
     isDownstream: true,
   },
 ])
@@ -363,8 +375,8 @@ export function buildTourSplineControlPoints() {
     } else if (i === 1) {
       // Segment 1 -> 2: graceful right-flank departure around Origins (clearing Origins island R = 15.2)
       // heading smoothly toward Technical Journey's expanded front-facing arrival standoff.
-      controlPoints.push([34, 0.6, -54])
-      controlPoints.push([98, -4.6, -118])
+      controlPoints.push([38, 0.6, -54])
+      controlPoints.push([126, -5.2, -138])
     } else {
       // Segments 2 -> 3 -> 4 -> 5 -> 6: smooth panoramic inner-arc sweep across the -Z Sanctuary Fan
       const a = stopArrivals[i]
@@ -389,6 +401,82 @@ export function buildTourSplineControlPoints() {
   }
 
   return { stopArrivals, controlPoints }
+}
+
+/**
+ * Builds the single continuous main flight waypoint sequence across Entry Corridor,
+ * Entry Portal, Origins, and the entire 6-stop Sanctuary Fan, plus a 24u outgoing
+ * tangent tail past the final Sanctuary so curve tangents never degenerate.
+ */
+export function buildMainFlightWaypoints() {
+  const round3 = (n) => Number(n.toFixed(3))
+  const orig = ORIGINS_ANCHOR.position
+
+  const waypoints = [
+    // Entry Corridor & Entry Portal strictly inline along X = 0
+    [...ENTRY_PORTAL_ANCHOR.startPosition], // 0: entry-portal / hub
+    [0, 0.9, 14.0], // 1
+    [0, 0.4, 0.0], // 2: Entry Portal center
+    [0, 0.9, -10.5], // 3
+    [...SANCTUARY_FAN_LAYOUT.origins.arrivalPosition], // 4: origins arrival berth
+
+    // Origins -> Technical Journey right-flank sweep (>= 28u clear of Origins [0, 0, -56])
+    [24.0, 1.8, -32.0], // 5
+    [52.0, 0.5, -66.0], // 6
+    [136.0, -6.8, -148.0], // 7
+    [...SANCTUARY_FAN_LAYOUT.tech.arrivalPosition], // 8: tech
+  ]
+
+  const stopWaypointIndices = {
+    'entry-portal': 0,
+    hub: 0,
+    origins: 4,
+    tech: 8,
+  }
+
+  // Downstream Sanctuary Fan inner-arc legs (tech -> python-ai -> aya -> data-science -> valenhack -> datahelper)
+  for (let i = 0; i < SANCTUARY_FAN_ORDER.length - 1; i++) {
+    const idA = SANCTUARY_FAN_ORDER[i]
+    const idB = SANCTUARY_FAN_ORDER[i + 1]
+    const a = SANCTUARY_FAN_LAYOUT[idA].arrivalPosition
+    const b = SANCTUARY_FAN_LAYOUT[idB].arrivalPosition
+
+    const midX = (a[0] + b[0]) * 0.5
+    const midY = (a[1] + b[1]) * 0.5 + 3.2
+    const midZ = (a[2] + b[2]) * 0.5
+    const toMidX = midX - orig[0]
+    const toMidZ = midZ - orig[2]
+    const pull = 0.9
+
+    waypoints.push([
+      round3(orig[0] + toMidX * pull),
+      round3(midY),
+      round3(orig[2] + toMidZ * pull),
+    ])
+
+    waypoints.push([...b])
+    stopWaypointIndices[idB] = waypoints.length - 1
+  }
+
+  // 24u outgoing tangent tail past the final Sanctuary (datahelper)
+  const lastId = SANCTUARY_FAN_ORDER[SANCTUARY_FAN_ORDER.length - 1]
+  const lastSpec = SANCTUARY_FAN_LAYOUT[lastId]
+  const lastPt = waypoints[waypoints.length - 1]
+  const prevPt = waypoints[waypoints.length - 2]
+  let tailDir = vecNormalize(vecSub(lastPt, prevPt))
+  const towardOrigDot = vecDot(tailDir, lastSpec.approachDir)
+  if (towardOrigDot < 0.08) {
+    tailDir = vecNormalize(
+      vecAdd(tailDir, vecScale(lastSpec.approachDir, 0.08 - towardOrigDot))
+    )
+  }
+  const tailPt = vecAdd(lastPt, vecScale(tailDir, 24.0)).map(round3)
+  waypoints.push(tailPt)
+
+  return {
+    waypoints,
+    stopWaypointIndices,
+  }
 }
 
 /**
@@ -489,9 +577,9 @@ export function segmentsIntersect2DXZ(a1, a2, b1, b2, eps = 1e-6) {
  * above it, and all five downstream Sanctuaries fanning cleanly across the upper arc.
  */
 export function projectFanToMinimap(x, z, mapW = 168, mapH = 128, pad = 14) {
-  const minX = -224
-  const maxX = 224
-  const minZ = -344
+  const minX = -280
+  const maxX = 280
+  const minZ = -392
   const maxZ = 52
 
   const u = (x - minX) / (maxX - minX)
@@ -633,14 +721,14 @@ export function buildFanShotPresets() {
       portalAperture: 1,
       portalCrossingProgress: 1,
     },
-    // S05: Panoramic Sanctuary Fan vista from Origins arrival framing all 5 expanded downstream Sanctuaries & both Celestial Bodies
+    // S05: Panoramic Sanctuary Fan vista from Origins arrival framing all 6 expanded downstream Sanctuaries & both Celestial Bodies
     S05: {
       id: 'S05',
       cameraPos: [0, 9.5, -16.0],
-      cameraTarget: [0, 6.0, -270.0],
+      cameraTarget: [0, 6.0, -305.0],
       shipPos: [0, 1.2, -30.0],
-      shipLookAt: [0, 2.0, -250.0],
-      fov: 62,
+      shipLookAt: [0, 2.0, -280.0],
+      fov: 65,
       cameraMode: 'third',
       focusedNodeId: null,
       projectStage: 0,
@@ -648,10 +736,11 @@ export function buildFanShotPresets() {
       awakened: {
         origins: 1.0,
         tech: 0.9,
-        'python-ai': 0.8,
-        datahelper: 0.8,
-        valenhack: 0.8,
+        'python-ai': 0.85,
+        aya: 0.85,
         'data-science': 0.85,
+        valenhack: 0.8,
+        datahelper: 0.8,
       },
       pulseActive: false,
       motionIntensity: 0.18,

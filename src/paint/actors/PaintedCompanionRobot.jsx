@@ -2,12 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { NODES } from '../../data/portfolioData.js'
-import { gameActions, useGameState, worldRef } from '../../state/gameState.js'
-import { soundEngine } from '../../audio/soundEngine.js'
+import { gameActions, getGameState, useGameSelector, worldRef } from '../../state/gameState.js'
 import {
+  getPaintStyleState,
   paintRuntimeRef,
   resolveSanctuaryStyleId,
-  usePaintStyle,
 } from '../paintStyleStore.js'
 import { isSealedBehindEntryPortal } from '../sanctuaryFanMath.js'
 import {
@@ -65,8 +64,7 @@ function buildRobotReactWaveGeometry() {
  * idle hover breathing, and Q&A reactions (hop, double-nod, cheerful right-arm wave, ripple ring).
  */
 export function PaintedCompanionRobot({ node = null }) {
-  const { focusedNodeId } = useGameState()
-  const paintStyle = usePaintStyle()
+  const focusedNodeId = useGameSelector((s) => (s.focusedNodeId === 'python-ai' ? 'python-ai' : null))
   const binary = useSanctuaryBinary('python-ai')
   const [hovered, setHovered] = useState(false)
 
@@ -188,6 +186,7 @@ export function PaintedCompanionRobot({ node = null }) {
       0.38 + a * 0.78 + (isFocused ? 0.3 : 0) + (hovered ? 0.22 : 0) + reactEnv * 0.72
     )
 
+    const paintStyle = getPaintStyleState()
     const syncOpts = {
       styleId: resolveSanctuaryStyleId('python-ai', paintStyle),
       inkContours: paintStyle.inkContours,
@@ -331,18 +330,11 @@ export function PaintedCompanionRobot({ node = null }) {
 
   const handleClick = (e) => {
     e.stopPropagation()
-    if ((e?.delta ?? 0) > 6 || worldRef.lastPointerDragMoved) return
-    worldRef.freeFlightDismissedNodeId = null
-    worldRef.freeFlightDwellTime = 0
-    worldRef.freeFlightDwellNodeId = null
-    _targetPos.set(...anchorNode.position)
-    const dist = worldRef.shipPosition.distanceTo(_targetPos)
-    if (dist <= anchorNode.interactRadius * 1.25) {
-      gameActions.focusNode('python-ai', 0)
-      soundEngine.dock()
-    } else {
-      gameActions.engageAutopilot('python-ai')
-    }
+    if ((e?.delta ?? 0) > 6) return
+    const st = getGameState()
+    if (!st.started) return
+    const targetAct = st.focusedNodeId === 'python-ai' ? 2 : 0
+    gameActions.scrollToChapter('python-ai', targetAct)
   }
 
   const handleOver = (e) => {

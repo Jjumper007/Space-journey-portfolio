@@ -5,9 +5,10 @@ export const SANCTUARY_EMBLEM_IDS = Object.freeze([
   'origins',
   'tech',
   'python-ai',
-  'datahelper',
-  'valenhack',
+  'aya',
   'data-science',
+  'valenhack',
+  'datahelper',
 ])
 
 export const SANCTUARY_EMBLEM_META = Object.freeze({
@@ -23,17 +24,21 @@ export const SANCTUARY_EMBLEM_META = Object.freeze({
     id: 'python-ai',
     motif: 'Neural constellation graph',
   }),
-  datahelper: Object.freeze({
-    id: 'datahelper',
-    motif: 'Dual-plane Knowledge Graph and SQL grid',
+  aya: Object.freeze({
+    id: 'aya',
+    motif: 'Arbiter balance fulcrum and twin pans',
+  }),
+  'data-science': Object.freeze({
+    id: 'data-science',
+    motif: 'Topographic terrain and wind contours',
   }),
   valenhack: Object.freeze({
     id: 'valenhack',
     motif: 'Civic shortest-path route compass',
   }),
-  'data-science': Object.freeze({
-    id: 'data-science',
-    motif: 'Topographic terrain and wind contours',
+  datahelper: Object.freeze({
+    id: 'datahelper',
+    motif: 'Dual-plane Knowledge Graph and SQL grid',
   }),
 })
 
@@ -96,6 +101,26 @@ function PythonAiGeometry() {
   )
 }
 
+function AyaGeometry() {
+  return (
+    <>
+      <path {...STROKE_EFFECT} d="M18 6V25" />
+      <polygon {...STROKE_EFFECT} points="18,24.5 22.4,30.5 13.6,30.5" />
+      <circle {...STROKE_EFFECT} cx="18" cy="10.5" r="1.8" />
+      <path {...STROKE_EFFECT} d="M7.5 10.5H16.2" />
+      <path {...STROKE_EFFECT} d="M19.8 10.5H28.5" />
+      <path {...STROKE_EFFECT} d="M16.2 15.5H19.8" />
+      <path {...STROKE_EFFECT} d="M16.2 19.5H19.8" />
+      <path {...STROKE_EFFECT} d="M9.5 10.5L6.5 19.2" />
+      <path {...STROKE_EFFECT} d="M9.5 10.5L12.5 19.2" />
+      <path {...STROKE_EFFECT} d="M5.6 19.2A4.2 4.2 0 0 0 13.4 19.2Z" />
+      <path {...STROKE_EFFECT} d="M26.5 10.5L23.5 19.2" />
+      <path {...STROKE_EFFECT} d="M26.5 10.5L29.5 19.2" />
+      <path {...STROKE_EFFECT} d="M22.6 19.2A4.2 4.2 0 0 0 30.4 19.2Z" />
+    </>
+  )
+}
+
 function DataHelperGeometry() {
   return (
     <>
@@ -145,9 +170,10 @@ const EMBLEM_COMPONENTS = Object.freeze({
   origins: OriginsGeometry,
   tech: TechGeometry,
   'python-ai': PythonAiGeometry,
-  datahelper: DataHelperGeometry,
-  valenhack: ValenHackGeometry,
+  aya: AyaGeometry,
   'data-science': DataScienceGeometry,
+  valenhack: ValenHackGeometry,
+  datahelper: DataHelperGeometry,
 })
 
 export function SanctuaryEmblem({ sanctuaryId = 'origins', className = '' }) {

@@ -28,7 +28,7 @@ import { gameActions, getGameState, worldRef } from '../src/state/gameState.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 
-const SANCTUARY_ORDER = TOUR_STOP_ORDER.slice(1) // ['origins', 'tech', 'python-ai', 'datahelper', 'valenhack', 'data-science']
+const SANCTUARY_ORDER = TOUR_STOP_ORDER.slice(1) // ['origins', 'tech', 'python-ai', 'aya', 'data-science', 'valenhack', 'datahelper']
 
 function resetGameStateForTest() {
   gameActions.applyShotPreset(null)
@@ -40,9 +40,9 @@ function resetGameStateForTest() {
   gameActions.startExperience(false)
 }
 
-test('scrollTimelineMath covers Entry Corridor -> all 6 Sanctuaries x 3 acts -> One Thread monotonically in forward and reverse', () => {
-  // 6 travel segments + 6 sanctuary segments = 12 contiguous segments spanning [0, 1]
-  assert.equal(TIMELINE_SEGMENTS.length, 12)
+test('scrollTimelineMath covers Entry Corridor -> all 7 Sanctuaries x 3 acts -> One Thread monotonically in forward and reverse', () => {
+  // 7 travel segments + 7 sanctuary segments = 14 contiguous segments spanning [0, 1]
+  assert.equal(TIMELINE_SEGMENTS.length, 14)
   assert.equal(TIMELINE_SEGMENTS[0].mode, 'travel')
   assert.equal(TIMELINE_SEGMENTS[0].segmentId, 'entry-corridor')
   assert.equal(TIMELINE_SEGMENTS[0].start, 0)
@@ -116,12 +116,13 @@ test('scrollTimelineMath covers Entry Corridor -> all 6 Sanctuaries x 3 acts -> 
   }
 
   assert.equal(threadProgressToTimeline(0), 0)
-  const midTravelT = threadProgressToTimeline(0.25) // midway between origins (1/6) and tech (2/6)
+  const midThreadSample = 1.5 / (TOUR_STOP_ORDER.length - 1) // midway between origins (1/7) and tech (2/7)
+  const midTravelT = threadProgressToTimeline(midThreadSample)
   const midTravelEv = evaluateScrollTimeline(midTravelT)
   assert.equal(midTravelEv.mode, 'travel')
   assert.equal(midTravelEv.fromAnchorId, 'origins')
   assert.equal(midTravelEv.toAnchorId, 'tech')
-  assert.ok(Math.abs(midTravelEv.threadProgress - 0.25) < 1e-6)
+  assert.ok(Math.abs(midTravelEv.threadProgress - midThreadSample) < 1e-6)
 
   // GLOSSARY.md hygiene: zero avoided stop/spline identifiers in scrollTimelineMath.js and dead HUD state removed
   const timelineSrc = fs.readFileSync(path.join(ROOT, 'src/state/scrollTimelineMath.js'), 'utf8')
@@ -130,7 +131,7 @@ test('scrollTimelineMath covers Entry Corridor -> all 6 Sanctuaries x 3 acts -> 
   assert.equal('toggleDiscoveryLog' in gameActions, false, 'Unused toggleDiscoveryLog must be removed from gameActions')
 })
 
-test('All 6 Sanctuaries x 3 acts produce distinct asymmetric screen-space framing leaving textZone negative space unobstructed', () => {
+test('All 7 Sanctuaries x 3 acts produce distinct asymmetric screen-space framing leaving textZone negative space unobstructed', () => {
   const aspect = 16 / 9
 
   for (const id of SANCTUARY_ORDER) {
@@ -236,6 +237,81 @@ test('All 6 Sanctuaries x 3 acts produce distinct asymmetric screen-space framin
       assert.equal(getSanctuaryActTextZone(projId, act), 'left')
     }
   }
+
+  // AYA frames left -> left -> right across its 3 sculptural acts
+  assert.deepEqual(
+    [0, 1, 2].map((act) => getSanctuaryActTextZone('aya', act)),
+    ['left', 'left', 'right']
+  )
+
+  // Dedicated 16:9 frustum projection checks for AYA's sculpted aya.bin landmarks across Acts 1-3
+  const ayaLayout = SANCTUARY_FAN_LAYOUT.aya
+  const projectAyaPoint = (cam, localPt) =>
+    new THREE.Vector3(
+      ...computeLocalToWorldPoint(ayaLayout.position, ayaLayout.dioramaYaw, localPt)
+    ).project(cam)
+
+  const makeCam = (act) => {
+    const pose = computeSanctuaryActCameraPose('aya', act, 0)
+    const cam = new THREE.PerspectiveCamera(pose.fov, aspect, 0.2, 1600)
+    cam.position.copy(pose.position)
+    cam.lookAt(pose.target)
+    cam.updateMatrixWorld(true)
+    return { pose, cam }
+  }
+
+  // Act 1 (left textZone): Hero pavilion & Arbiter Balance cleanly on right half
+  {
+    const { cam } = makeCam(0)
+    const beamNdc = projectAyaPoint(cam, [0.0, 5.2, -0.4])
+    const pavTopNdc = projectAyaPoint(cam, [0.0, 10.9, 0.0])
+    assert.ok(beamNdc.x > 0.12 && beamNdc.x < 0.65, `AYA Act 1 beamPivot right-half (ndc.x=${beamNdc.x.toFixed(2)})`)
+    assert.ok(pavTopNdc.y < 0.9, `AYA Act 1 pavilion crown unclipped (ndc.y=${pavTopNdc.y.toFixed(2)})`)
+  }
+
+  // Act 2 (left textZone): Over front wooden lip onto Kinetic Arbiter Balance & all 6 Tier Monoliths on right
+  {
+    const act2Spec = SANCTUARY_ACT_COMPOSITIONS.aya[1]
+    assert.ok(act2Spec.localCam[1] > 5.0, `AYA Act 2 camera must look over front wooden lip (y=${act2Spec.localCam[1]})`)
+    const { cam } = makeCam(1)
+    const beamNdc = projectAyaPoint(cam, [0.0, 5.2, -0.4])
+    const sweepCrownNdc = projectAyaPoint(cam, [0.0, 7.6, -0.4])
+    const droppedNewPanNdc = projectAyaPoint(cam, [3.3, 2.08, -0.4])
+    const raisedOldPanNdc = projectAyaPoint(cam, [-3.3, 3.72, -0.4])
+    const tierAnchors = [
+      [-4.4589, 6.71, -2.6014],
+      [-3.1091, 6.11, -3.8914],
+      [-1.2217, 5.56, -4.6297],
+      [1.2217, 5.01, -4.6297],
+      [3.1091, 4.51, -3.8914],
+      [4.4589, 4.01, -2.6014],
+    ]
+    assert.ok(beamNdc.x > 0.08 && Math.abs(beamNdc.y) < 0.4, `AYA Act 2 beamPivot centered on right (x=${beamNdc.x.toFixed(2)}, y=${beamNdc.y.toFixed(2)})`)
+    assert.ok(sweepCrownNdc.y < 0.85, `AYA Act 2 sweepCrown unclipped (ndc.y=${sweepCrownNdc.y.toFixed(2)})`)
+    assert.ok(droppedNewPanNdc.y > -0.85 && droppedNewPanNdc.x < 0.9, `AYA Act 2 dropped new_pan unclipped (x=${droppedNewPanNdc.x.toFixed(2)}, y=${droppedNewPanNdc.y.toFixed(2)})`)
+    assert.ok(raisedOldPanNdc.x > 0.0, `AYA Act 2 old_pan in right half (ndc.x=${raisedOldPanNdc.x.toFixed(2)})`)
+    for (let i = 0; i < tierAnchors.length; i++) {
+      const tNdc = projectAyaPoint(cam, tierAnchors[i])
+      assert.ok(
+        tNdc.x > 0.0 && tNdc.x < 0.92 && tNdc.y > -0.6 && tNdc.y < 0.85,
+        `AYA Act 2 Tier ${i + 1} monolith framed cleanly on right (x=${tNdc.x.toFixed(2)}, y=${tNdc.y.toFixed(2)})`
+      )
+    }
+  }
+
+  // Act 3 (right textZone): Close architectural counter-angle framing Human Sign-Off Stone on left
+  {
+    const { cam } = makeCam(2)
+    const signoffNdc = projectAyaPoint(cam, [-1.6, 0.56, 8.5])
+    const beamNdc = projectAyaPoint(cam, [0.0, 5.2, -0.4])
+    const droppedNewPanNdc = projectAyaPoint(cam, [3.3, 2.08, -0.4])
+    assert.ok(
+      signoffNdc.x < -0.12 && signoffNdc.x > -0.85 && signoffNdc.y > -0.75 && signoffNdc.y < 0.5,
+      `AYA Act 3 signoffStoneAnchor framed on left (x=${signoffNdc.x.toFixed(2)}, y=${signoffNdc.y.toFixed(2)})`
+    )
+    assert.ok(beamNdc.x < -0.12, `AYA Act 3 receding Arbiter Balance stays on left (ndc.x=${beamNdc.x.toFixed(2)})`)
+    assert.ok(droppedNewPanNdc.x < 0.05, `AYA Act 3 right textZone stays clear of new_pan (ndc.x=${droppedNewPanNdc.x.toFixed(2)})`)
+  }
 })
 
 test('computeGliderBerthPose parks Glider strictly behind camera frustum without obstructing dioramas or textZone', () => {
@@ -286,49 +362,75 @@ test('computeGliderBerthPose parks Glider strictly behind camera frustum without
   }
 })
 
-test('gameState synchronizes focusedNodeId, sanctuaryAct, projectStage, continuous scroll timeline, breakaway, and SHOT_PRESETS', () => {
+test('gameState synchronizes unlocked 0..1 native DOM scroll, activeChapterId, scrollToChapter, act hysteresis, and SHOT_PRESETS', () => {
   resetGameStateForTest()
 
-  // Initial state
+  // Initial state: unlocked continuous 0..1 native DOM scroll ready immediately on start
   assert.equal(getGameState().focusedNodeId, null)
   assert.equal(getGameState().sanctuaryAct, 0)
   assert.equal(getGameState().projectStage, 0)
+  assert.equal(getGameState().activeChapterId, 'entry-portal')
+  assert.equal(getGameState().openExplorationUnlocked, true)
+  assert.equal(getGameState().navigationPhase, 'open-exploration')
+  assert.equal(worldRef.openExplorationUnlocked, true)
   assert.equal(worldRef.timelineProgress, 0)
   assert.equal(worldRef.timelineTarget, 0)
 
-  // Pre-portal (z >= 2): forward scroll clamps cleanly at TIMELINE_ORIGINS_END
+  // Unlocked continuous 0..1 native DOM scroll traversal never clamps at TIMELINE_ORIGINS_END
   worldRef.shipPosition.set(0, 1.4, 30)
-  gameActions.nudgeThreadScroll(0.5)
-  assert.ok(Math.abs(worldRef.timelineTarget - TIMELINE_ORIGINS_END) < 1e-6)
-  assert.equal(worldRef.openExplorationUnlocked, false)
+  gameActions.setScrollTargetFromDom(0.5)
+  assert.ok(Math.abs(worldRef.timelineTarget - 0.5) < 1e-6)
+  assert.ok(worldRef.timelineTarget > TIMELINE_ORIGINS_END)
 
-  // Crossing portal (z < 2) and advancing through Origins acts unlocks Open Exploration so scroll never stalls
+  gameActions.setScrollTargetFromDom(1.25)
+  assert.equal(worldRef.timelineTarget, 1)
+  gameActions.setScrollTargetFromDom(-0.2)
+  assert.equal(worldRef.timelineTarget, 0)
+
+  gameActions.nudgeThreadScroll(0.5)
+  assert.ok(Math.abs(worldRef.timelineTarget - 0.5) < 1e-6)
+  assert.equal(worldRef.openExplorationUnlocked, true)
+
+  // scrollToChapter maps chapter IDs (including 'entry-portal'/'hub') directly onto normalized timeline targets
+  const ayaAct1T = gameActions.scrollToChapter('aya', 1)
+  assert.ok(Math.abs(ayaAct1T - getSanctuaryActTimelineCenter('aya', 1)) < 1e-6)
+  assert.ok(Math.abs(worldRef.timelineTarget - ayaAct1T) < 1e-6)
+  assert.equal(gameActions.scrollToChapter('entry-portal', 0), 0)
+  assert.equal(worldRef.timelineTarget, 0)
+  assert.equal(gameActions.scrollToChapter('hub', 0), 0)
+
+  // Advancing into Origins Act 2 syncs focusedNodeId, sanctuaryAct, activeChapterId, and leaves projectStage=0
   worldRef.shipPosition.set(0, 1.2, -18)
   const originsAct2 = getSanctuaryActTimelineCenter('origins', 1)
   const originsSync = gameActions.syncTimelineState(originsAct2)
   assert.equal(originsSync.mode, 'sanctuary')
   assert.equal(originsSync.sanctuaryId, 'origins')
   assert.equal(originsSync.sanctuaryAct, 1)
+  assert.equal(originsSync.activeChapterId, 'origins')
   assert.equal(originsSync.enteredSanctuary, true)
   assert.equal(getGameState().focusedNodeId, 'origins')
   assert.equal(getGameState().sanctuaryAct, 1)
   assert.equal(getGameState().projectStage, 0)
+  assert.equal(getGameState().activeChapterId, 'origins')
   assert.equal(worldRef.openExplorationUnlocked, true)
 
   // Scrolling past Origins Act 3 transitions cleanly to One Thread travel (focusedNodeId = null)
-  gameActions.nudgeThreadScroll(0.08)
+  gameActions.setScrollTargetFromDom(TIMELINE_ORIGINS_END + 0.02)
   assert.ok(worldRef.timelineTarget > TIMELINE_ORIGINS_END)
   const travelSync = gameActions.syncTimelineState(TIMELINE_ORIGINS_END + 0.02)
   assert.equal(travelSync.mode, 'travel')
   assert.equal(travelSync.exitedSanctuary, true)
   assert.equal(getGameState().focusedNodeId, null)
   assert.equal(getGameState().sanctuaryAct, 0)
+  assert.ok(travelSync.activeChapterId === 'origins' || travelSync.activeChapterId === 'tech')
 
-  // Project Sanctuary (ValenHack) synchronizes sanctuaryAct AND projectStage 0 | 1 | 2
+  // Project Sanctuary (ValenHack) synchronizes activeChapterId, sanctuaryAct AND projectStage 0 | 1 | 2
   const vhAct0 = getSanctuaryActTimelineCenter('valenhack', 0)
   const vhSync0 = gameActions.syncTimelineState(vhAct0)
   assert.equal(vhSync0.enteredSanctuary, true)
+  assert.equal(vhSync0.activeChapterId, 'valenhack')
   assert.equal(getGameState().focusedNodeId, 'valenhack')
+  assert.equal(getGameState().activeChapterId, 'valenhack')
   assert.equal(getGameState().sanctuaryAct, 0)
   assert.equal(getGameState().projectStage, 0)
 

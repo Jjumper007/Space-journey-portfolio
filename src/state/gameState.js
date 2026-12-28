@@ -1,20 +1,21 @@
 import { useSyncExternalStore } from 'react'
 import * as THREE from 'three'
 import {
+  AYA_ARBITER,
   DATAHELPER_GRAPH,
   ENTRY_PORTAL,
   NODES,
   RECOMMENDED_NODE_ID,
+  ROBOT_QA,
   SHOT_PRESETS,
   TOUR_STOP_ORDER,
   VALENHACK_GRAPH,
 } from '../data/portfolioData.js'
 import { buildTourSplineControlPoints } from '../paint/sanctuaryFanMath.js'
 import {
-  TIMELINE_ORIGINS_END,
   evaluateScrollTimeline,
   getSanctuaryActTimelineCenter,
-  getSanctuaryTimelineBounds,
+  resolveActiveChapterId,
   threadProgressToTimeline,
 } from './scrollTimelineMath.js'
 import {
@@ -36,6 +37,18 @@ function dampValue(current, target, rate, delta) {
   const dt = Math.min(Math.max(delta, 0), 0.1)
   const next = THREE.MathUtils.lerp(current, target, 1 - Math.exp(-dt * rate))
   return Math.abs(next - target) < 0.0001 ? target : next
+}
+
+function getDocumentMaxScroll() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return 0
+  const scrollEl =
+    typeof document.getElementById === 'function' ? document.getElementById('scroll') : null
+  const docHeight = Math.max(
+    scrollEl ? scrollEl.scrollHeight || 0 : 0,
+    document.documentElement ? document.documentElement.scrollHeight || 0 : 0,
+    document.body ? document.body.scrollHeight || 0 : 0
+  )
+  return Math.max(0, docHeight - (window.innerHeight || 0))
 }
 
 // Build smooth CatmullRomCurve3 splines only for sanctuaries with outgoing One Thread routes from Origins
@@ -153,6 +166,11 @@ export const worldRef = {
   shipEuler: new THREE.Euler(0, 0, 0, 'YXZ'),
   shipSpeed: 0,
   bankAngle: 0,
+  pitchAngle: 0,
+  flyFactor: 0,
+  lineHeadL: 0,
+  lineHeadU: 0,
+  scrollNormalized: 0,
   boosting: false,
 
   // Hybrid navigation state: 'thread' (scroll rail along One Thread) | 'free' (WASD / drag free flight)
@@ -190,9 +208,10 @@ export const worldRef = {
   motionIntensity: 0,
   turnRate: 0,
 
-  // Companion 3D Robot reaction state (triggered on Q&A click)
+  // Companion 3D Robot reaction state (triggered on Q&A click) & 60fps AYA arbiter PR selection mirror
   robotReactionTime: -10,
   robotQuestionIdx: 0,
+  selectedAyaCaseId: AYA_ARBITER.cases[0].id,
 
   // Unhued harmonic light ripple & sanctuary awakening
   pulseActive: false,
@@ -221,11 +240,13 @@ let uiState = {
   hasCrossedPortal: false,
   portalEverCrossed: false,
   recommendedNodeId: RECOMMENDED_NODE_ID,
+  activeChapterId: 'entry-portal',
   focusedNodeId: null,
-  sanctuaryAct: 0, // 0 | 1 | 2 (3-act frameless Sanctuary Page choreography across all 6 Sanctuaries)
-  projectStage: 0, // 0 | 1 | 2 (mirrored with sanctuaryAct for ValenHack / DataHelper)
+  sanctuaryAct: 0, // 0 | 1 | 2 (3-act frameless Sanctuary Page choreography across all 7 Sanctuaries)
+  projectStage: 0, // 0 | 1 | 2 (mirrored with sanctuaryAct for AYA / ValenHack / DataHelper)
   selectedRouteId: VALENHACK_GRAPH.routes[0].id,
   selectedDataModeId: DATAHELPER_GRAPH.modes[0].id,
+  selectedAyaCaseId: AYA_ARBITER.cases[0].id,
   robotQuestionIdx: 0,
   awakenedIds: [],
   nearestNodeId: null,
@@ -260,8 +281,16 @@ export function useGameState() {
   return useSyncExternalStore(subscribeGameState, getGameState, getGameState)
 }
 
+export function useGameSelector(selector) {
+  return useSyncExternalStore(
+    subscribeGameState,
+    () => selector(uiState),
+    () => selector(uiState)
+  )
+}
+
 // Per-frame update called from CameraRigEnforcement in App.jsx
-export function updatePortalAndPhaseMetrics(delta) {
+export function updatePortalAndPhaseMetrics(delta, cameraZ) {
   if (worldRef.cameraOverride) {
     resetPointerReactivity(worldRef.pointer, { suppressed: true })
     return
@@ -283,8 +312,11 @@ export function updatePortalAndPhaseMetrics(delta) {
     worldRef.introTransitionProgress = 0
   }
 
-  // 2. Reversible Portal Crossing & Event Horizon dimensional aperture metrics from shipPosition
-  const z = worldRef.shipPosition.z
+  // 2. Reversible Portal Crossing & Event Horizon dimensional aperture metrics.
+  // Fast camera jumps past the portal (cameraZ < 2) dilate immediately while reversible
+  // scrolling back to z > 2 closes the aperture cleanly.
+  const shipZ = worldRef.shipPosition.z
+  const z = Number.isFinite(cameraZ) && cameraZ < 2 ? Math.min(shipZ, cameraZ) : shipZ
   const xyRadius = Math.hypot(worldRef.shipPosition.x, worldRef.shipPosition.y)
 
   const targetCrossing =
@@ -346,7 +378,7 @@ export function updatePortalAndPhaseMetrics(delta) {
     emit()
   }
 
-  // 4. Two-phase unlock: ~1.2s after Origins reaches >= 0.55 awakening, unlock Open Exploration
+  // 4. Mark Origins awakened once threshold reached (no stall timer gating exploration)
   const originsAwakening = worldRef.nodeAwakening.origins || 0
   if (originsAwakening >= 0.55) {
     if (worldRef.originsAwakenedAt === null) {
@@ -355,17 +387,11 @@ export function updatePortalAndPhaseMetrics(delta) {
     if (!uiState.awakenedIds.includes('origins')) {
       gameActions.markNodeAwakened('origins', originsAwakening)
     }
-    if (!worldRef.openExplorationUnlocked && worldRef.time - worldRef.originsAwakenedAt >= 1.2) {
-      gameActions.unlockOpenExploration()
-    }
   }
 
-  // 5. One Thread ignition envelope (ramps 0 -> 1 over ~1.4s once Open Exploration unlocks)
-  if (worldRef.openExplorationUnlocked) {
-    worldRef.oneThreadIgnition = Math.min(1, worldRef.oneThreadIgnition + dt / 1.4)
-  } else {
-    worldRef.oneThreadIgnition = Math.max(0, worldRef.oneThreadIgnition - dt * 2.0)
-  }
+  // 5. One Thread ignition envelope directly coupled to reversible portal crossing progress
+  const targetIgnition = smoothstep(0.42, 0.92, worldRef.portalCrossingProgress)
+  worldRef.oneThreadIgnition = dampValue(worldRef.oneThreadIgnition, targetIgnition, 6.0, dt)
 }
 
 function clampAct(index) {
@@ -410,10 +436,17 @@ export const gameActions = {
     worldRef.scrollProgress = 0
     worldRef.scrollTarget = 0
     worldRef.scrollVelocity = 0
+    worldRef.scrollNormalized = 0
+    worldRef.lineHeadL = 0
+    worldRef.lineHeadU = 0
+    worldRef.flyFactor = 0
+    worldRef.pitchAngle = 0
     worldRef.sanctuaryFocusBlend = 0
     worldRef.freeFlightDwellNodeId = null
     worldRef.freeFlightDwellTime = 0
     worldRef.freeFlightDismissedNodeId = null
+    worldRef.openExplorationUnlocked = true
+    worldRef.navigationPhase = 'open-exploration'
     worldRef.startedAt = worldRef.time
     worldRef.introTransitionProgress = 0
     if (!uiState.started) {
@@ -422,12 +455,18 @@ export const gameActions = {
       worldRef.shipEuler.set(0, 0, 0, 'YXZ')
       worldRef.shipVelocity.set(0, 0, 0)
     }
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0)
+    }
     uiState = {
       ...uiState,
       started: true,
       uiHidden: false,
       audioEnabled: Boolean(withAudio),
       navMode: 'thread',
+      openExplorationUnlocked: true,
+      navigationPhase: 'open-exploration',
+      activeChapterId: 'entry-portal',
       focusedNodeId: null,
       sanctuaryAct: 0,
       projectStage: 0,
@@ -495,6 +534,35 @@ export const gameActions = {
     emit()
   },
 
+  setScrollTargetFromDom(normalizedT) {
+    if (worldRef.cameraOverride || !uiState.started) return
+    const t = THREE.MathUtils.clamp(Number.isFinite(normalizedT) ? normalizedT : 0, 0, 1)
+    worldRef.timelineTarget = t
+    worldRef.scrollTarget = evaluateScrollTimeline(t).threadProgress
+  },
+
+  scrollToProgress(normalizedT, { behavior = 'smooth' } = {}) {
+    worldRef.cameraOverride = null
+    worldRef.autopilotTargetId = null
+    const t = THREE.MathUtils.clamp(Number.isFinite(normalizedT) ? normalizedT : 0, 0, 1)
+    worldRef.timelineTarget = t
+    worldRef.scrollTarget = evaluateScrollTimeline(t).threadProgress
+    const maxScroll = getDocumentMaxScroll()
+    if (maxScroll > 0 && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: t * maxScroll, behavior })
+    }
+  },
+
+  scrollToChapter(stopId, actIndex = 0, options) {
+    const resolvedId = stopId === 'hub' ? 'entry-portal' : stopId
+    const t =
+      resolvedId === 'entry-portal'
+        ? 0
+        : getSanctuaryActTimelineCenter(resolvedId, clampAct(actIndex))
+    gameActions.scrollToProgress(t, options)
+    return t
+  },
+
   nudgeThreadScroll(deltaTimeline) {
     worldRef.cameraOverride = null
     worldRef.autopilotTargetId = null
@@ -505,37 +573,27 @@ export const gameActions = {
         : threadProgressToTimeline(findNearestSplineProgress(worldRef.shipPosition, 120))
       worldRef.timelineProgress = anchorT
       worldRef.timelineTarget = anchorT
+      worldRef.scrollNormalized = anchorT
       const anchorThread = evaluateScrollTimeline(anchorT).threadProgress
       worldRef.scrollProgress = anchorThread
       worldRef.scrollTarget = anchorThread
       gameActions.setNavMode('thread')
     }
 
-    const originsBounds = getSanctuaryTimelineBounds('origins')
-    const originsStart = originsBounds ? originsBounds.start : 0
-    const nextRaw = worldRef.timelineTarget + deltaTimeline
-
-    // Auto-unlock Open Exploration once past Entry Portal (z < 2) and advancing through Origins acts
-    // so continuous scrolling through Origins Act 1 -> Act 2 -> Act 3 -> One Thread never stalls,
-    // while pre-portal (z >= 2) clamps cleanly at TIMELINE_ORIGINS_END.
-    if (
-      !worldRef.openExplorationUnlocked &&
-      worldRef.shipPosition.z < 2 &&
-      (uiState.focusedNodeId === 'origins' ||
-        worldRef.timelineProgress >= originsStart ||
-        nextRaw >= originsStart) &&
-      deltaTimeline > 0
-    ) {
+    if (!worldRef.openExplorationUnlocked) {
       gameActions.unlockOpenExploration()
     }
 
-    const maxTimeline = worldRef.openExplorationUnlocked ? 1 : TIMELINE_ORIGINS_END
-    worldRef.timelineTarget = THREE.MathUtils.clamp(nextRaw, 0, maxTimeline)
-    worldRef.scrollTarget = evaluateScrollTimeline(worldRef.timelineTarget).threadProgress
+    const nextT = THREE.MathUtils.clamp(worldRef.timelineTarget + deltaTimeline, 0, 1)
+    gameActions.scrollToProgress(nextT, { behavior: 'auto' })
   },
 
   syncTimelineState(timelineProgress) {
-    const sample = evaluateScrollTimeline(timelineProgress)
+    const t = THREE.MathUtils.clamp(Number.isFinite(timelineProgress) ? timelineProgress : 0, 0, 1)
+    const sample = evaluateScrollTimeline(t)
+    const activeChapterId = resolveActiveChapterId(t)
+
+    worldRef.scrollNormalized = t
     worldRef.scrollProgress = sample.threadProgress
     worldRef.scrollTarget = evaluateScrollTimeline(worldRef.timelineTarget).threadProgress
 
@@ -553,24 +611,26 @@ export const gameActions = {
       const actStepDir = !enteredSanctuary && resolvedAct !== prevAct ? Math.sign(resolvedAct - prevAct) : 0
 
       gameActions.markNodeAwakened(sanctuaryId, 1)
-      if (
-        !worldRef.openExplorationUnlocked &&
-        (sanctuaryId !== 'origins' || (sanctuaryId === 'origins' && resolvedAct >= 1))
-      ) {
-        gameActions.unlockOpenExploration()
+      if (!worldRef.openExplorationUnlocked) {
+        worldRef.openExplorationUnlocked = true
+        worldRef.navigationPhase = 'open-exploration'
       }
 
       const nextProjectStage = targetNode && targetNode.kind === 'project' ? resolvedAct : 0
       if (
         uiState.focusedNodeId !== sanctuaryId ||
         uiState.sanctuaryAct !== resolvedAct ||
-        uiState.projectStage !== nextProjectStage
+        uiState.projectStage !== nextProjectStage ||
+        uiState.activeChapterId !== activeChapterId ||
+        uiState.navigationPhase !== worldRef.navigationPhase ||
+        uiState.openExplorationUnlocked !== worldRef.openExplorationUnlocked
       ) {
         uiState = {
           ...uiState,
           focusedNodeId: sanctuaryId,
           sanctuaryAct: resolvedAct,
           projectStage: nextProjectStage,
+          activeChapterId,
           navigationPhase: worldRef.navigationPhase,
           openExplorationUnlocked: worldRef.openExplorationUnlocked,
         }
@@ -581,6 +641,7 @@ export const gameActions = {
         mode: 'sanctuary',
         sanctuaryId,
         sanctuaryAct: resolvedAct,
+        activeChapterId,
         enteredSanctuary,
         exitedSanctuary: false,
         actStepDir,
@@ -588,12 +649,18 @@ export const gameActions = {
     }
 
     const exitedSanctuary = Boolean(uiState.focusedNodeId)
-    if (exitedSanctuary || uiState.sanctuaryAct !== 0 || uiState.projectStage !== 0) {
+    if (
+      exitedSanctuary ||
+      uiState.sanctuaryAct !== 0 ||
+      uiState.projectStage !== 0 ||
+      uiState.activeChapterId !== activeChapterId
+    ) {
       uiState = {
         ...uiState,
         focusedNodeId: null,
         sanctuaryAct: 0,
         projectStage: 0,
+        activeChapterId,
       }
       emit()
     }
@@ -602,6 +669,7 @@ export const gameActions = {
       mode: 'travel',
       sanctuaryId: null,
       sanctuaryAct: 0,
+      activeChapterId,
       enteredSanctuary: false,
       exitedSanctuary,
       actStepDir: 0,
@@ -613,15 +681,9 @@ export const gameActions = {
     const resolvedId = stopId === 'hub' ? 'entry-portal' : stopId
     const targetSpline = TOUR_SPLINE.stopProgressMap[resolvedId]
     if (typeof targetSpline === 'number') {
-      const targetTimeline =
-        resolvedId === 'entry-portal'
-          ? 0
-          : getSanctuaryActTimelineCenter(resolvedId, clampAct(initialAct))
-      const unlocksExploration = resolvedId !== 'entry-portal' && resolvedId !== 'origins'
-      if (unlocksExploration && !worldRef.openExplorationUnlocked) {
+      if (!worldRef.openExplorationUnlocked) {
         worldRef.openExplorationUnlocked = true
         worldRef.navigationPhase = 'open-exploration'
-        worldRef.oneThreadIgnition = Math.max(worldRef.oneThreadIgnition, 0.5)
       }
       if (uiState.focusedNodeId && uiState.focusedNodeId !== resolvedId) {
         uiState = { ...uiState, focusedNodeId: null, sanctuaryAct: 0, projectStage: 0, activeShot: null }
@@ -633,11 +695,11 @@ export const gameActions = {
           ? getSanctuaryActTimelineCenter(uiState.focusedNodeId, uiState.sanctuaryAct ?? 0)
           : threadProgressToTimeline(findNearestSplineProgress(worldRef.shipPosition, 96))
         worldRef.timelineProgress = anchorT
+        worldRef.scrollNormalized = anchorT
         worldRef.scrollProgress = evaluateScrollTimeline(anchorT).threadProgress
       }
-      worldRef.timelineTarget = targetTimeline
-      worldRef.scrollTarget = targetSpline
       worldRef.navMode = 'thread'
+      gameActions.scrollToChapter(resolvedId, initialAct)
       uiState = {
         ...uiState,
         navMode: 'thread',
@@ -661,11 +723,15 @@ export const gameActions = {
       worldRef.timelineTarget = centerT
       if (worldRef.navMode === 'thread') {
         worldRef.timelineProgress = centerT
+        worldRef.scrollNormalized = centerT
       }
       const threadT = evaluateScrollTimeline(centerT).threadProgress
       worldRef.scrollTarget = threadT
       if (worldRef.navMode === 'thread') {
         worldRef.scrollProgress = threadT
+      }
+      if (getDocumentMaxScroll() > 0) {
+        gameActions.scrollToProgress(centerT, { behavior: 'smooth' })
       }
     }
 
@@ -706,8 +772,17 @@ export const gameActions = {
     emit()
   },
 
+  selectAyaCase(caseId) {
+    if (!AYA_ARBITER.cases.some((c) => c.id === caseId)) return
+    worldRef.selectedAyaCaseId = caseId
+    if (uiState.selectedAyaCaseId === caseId) return
+    uiState = { ...uiState, selectedAyaCaseId: caseId }
+    emit()
+  },
+
   selectRobotQuestion(index) {
-    const clamped = Math.max(0, Math.min(4, index))
+    const maxIdx = Math.max(0, ROBOT_QA.length - 1)
+    const clamped = Math.max(0, Math.min(maxIdx, index))
     worldRef.robotQuestionIdx = clamped
     worldRef.robotReactionTime = worldRef.time
     uiState = { ...uiState, robotQuestionIdx: clamped }
@@ -771,14 +846,19 @@ export const gameActions = {
     const centerT = getSanctuaryActTimelineCenter(nodeId, clampedAct)
     worldRef.timelineProgress = centerT
     worldRef.timelineTarget = centerT
+    worldRef.scrollNormalized = centerT
     const stopT = TOUR_SPLINE.stopProgressMap[nodeId]
     if (typeof stopT === 'number') {
       worldRef.scrollProgress = stopT
       worldRef.scrollTarget = stopT
     }
+    if (getDocumentMaxScroll() > 0) {
+      gameActions.scrollToProgress(centerT, { behavior: 'smooth' })
+    }
     uiState = {
       ...uiState,
       focusedNodeId: nodeId,
+      activeChapterId: nodeId,
       sanctuaryAct: clampedAct,
       navigationPhase: worldRef.navigationPhase,
       openExplorationUnlocked: worldRef.openExplorationUnlocked,
@@ -869,6 +949,8 @@ export const gameActions = {
       worldRef.pulseStrength = 0
     }
 
+    worldRef.flyFactor = 0
+    worldRef.pitchAngle = 0
     worldRef.cameraOverride = {
       position: new THREE.Vector3(...preset.cameraPos),
       target: new THREE.Vector3(...preset.cameraTarget),
@@ -894,6 +976,7 @@ export const gameActions = {
       openExplorationUnlocked: Boolean(isOpen),
       hasCrossedPortal: crossing >= 0.5,
       portalEverCrossed: Boolean(isOpen || crossing >= 0.5),
+      activeChapterId: preset.focusedNodeId || (isOpen ? 'origins' : 'entry-portal'),
       focusedNodeId: preset.focusedNodeId || null,
       sanctuaryAct: preset.focusedNodeId ? resolvedAct : 0,
       projectStage:

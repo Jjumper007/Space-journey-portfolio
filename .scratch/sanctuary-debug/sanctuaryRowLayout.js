@@ -9,9 +9,10 @@ export const SANCTUARY_ROW_ORDER = Object.freeze([
   'origins',
   'tech',
   'python-ai',
-  'datahelper',
-  'valenhack',
+  'aya',
   'data-science',
+  'valenhack',
+  'datahelper',
 ])
 
 // Ideal front-facing inspection offsets per Sanctuary (relative to its row anchor)
@@ -28,17 +29,21 @@ const INSPECT_FRAMING = Object.freeze({
     cameraOffset: [0, 4.8, 27],
     targetOffset: [0, 1.5, 0],
   },
-  datahelper: {
-    cameraOffset: [2.2, 5.2, 40],
-    targetOffset: [4.2, 1.8, -2.5],
+  aya: {
+    cameraOffset: [-2.8, 6.4, 34],
+    targetOffset: [0, 2.2, 0.2],
+  },
+  'data-science': {
+    cameraOffset: [3.2, 11.2, 46],
+    targetOffset: [0, 3.6, 0],
   },
   valenhack: {
     cameraOffset: [3.8, 5.2, 40],
     targetOffset: [5.4, 2.0, -5.0],
   },
-  'data-science': {
-    cameraOffset: [3.2, 11.2, 46],
-    targetOffset: [0, 3.6, 0],
+  datahelper: {
+    cameraOffset: [2.2, 5.2, 40],
+    targetOffset: [4.2, 1.8, -2.5],
   },
 })
 

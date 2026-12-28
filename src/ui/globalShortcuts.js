@@ -1,4 +1,5 @@
 import { gameActions, getGameState } from '../state/gameState.js'
+import { CHAPTER_RAIL_STOPS } from '../state/scrollTimelineMath.js'
 import { PAINT_STYLE_IDS, paintStyleActions } from '../paint/paintStyleStore.js'
 
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT'])
@@ -84,6 +85,37 @@ export function createGlobalShortcutHandler({
         paintActions.setPaintStyle(PAINT_STYLE_IDS[digitIdx])
         return true
       }
+    }
+
+    // [: Jump to previous Chapter Rail stop
+    if (!event.shiftKey && (code === 'BracketLeft' || (!code && key === '['))) {
+      if (typeof event.preventDefault === 'function') event.preventDefault()
+      const currentId = state.activeChapterId || CHAPTER_RAIL_STOPS[0].id
+      const currentIdx = Math.max(
+        0,
+        CHAPTER_RAIL_STOPS.findIndex((stop) => stop.id === currentId)
+      )
+      const prevStop = CHAPTER_RAIL_STOPS[Math.max(0, currentIdx - 1)]
+      if (prevStop && typeof actions.scrollToChapter === 'function') {
+        actions.scrollToChapter(prevStop.id, 0)
+      }
+      return true
+    }
+
+    // ]: Jump to next Chapter Rail stop
+    if (!event.shiftKey && (code === 'BracketRight' || (!code && key === ']'))) {
+      if (typeof event.preventDefault === 'function') event.preventDefault()
+      const currentId = state.activeChapterId || CHAPTER_RAIL_STOPS[0].id
+      const currentIdx = Math.max(
+        0,
+        CHAPTER_RAIL_STOPS.findIndex((stop) => stop.id === currentId)
+      )
+      const nextStop =
+        CHAPTER_RAIL_STOPS[Math.min(CHAPTER_RAIL_STOPS.length - 1, currentIdx + 1)]
+      if (nextStop && typeof actions.scrollToChapter === 'function') {
+        actions.scrollToChapter(nextStop.id, 0)
+      }
+      return true
     }
 
     return false

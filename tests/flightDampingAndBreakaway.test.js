@@ -51,58 +51,62 @@ test('PaintedGlider damps sanctuaryFocusBlend and attenuates trails/motes while 
   assert.match(gliderSrc, /motesMat[\s\S]{0,180}berthAtten/)
 })
 
-test('FlightController wires continuous wheel + vertical touch-swipe into unified timeline without legacy project-only wheel hijack', () => {
+test('FlightController drives native DOM scroll damping and unified story spline without synthetic wheel/touch hijacking', () => {
   const flightSrc = readText('src/scene/FlightController.jsx')
 
-  // Imports frozen choreography & timeline contracts
-  assert.match(flightSrc, /computeSanctuaryActCameraPose/)
+  // Imports native scroll damping, flight curve, story timeline, and Glider berth choreography
+  assert.match(flightSrc, /dampScrollProgress/)
+  assert.match(flightSrc, /PORTFOLIO_STORY\.sampleAtNormalized/)
+  assert.match(flightSrc, /MAIN_FLIGHT_CURVE\.frameAt/)
+  assert.match(flightSrc, /MAIN_FLIGHT_CURVE\.chase/)
   assert.match(flightSrc, /computeGliderBerthPose/)
   assert.match(flightSrc, /syncTimelineState/)
   assert.match(flightSrc, /worldRef\.timelineProgress/)
   assert.match(flightSrc, /worldRef\.timelineTarget/)
+  assert.match(flightSrc, /worldRef\.lineHeadL/)
+  assert.match(flightSrc, /worldRef\.lineHeadU/)
 
-  // Legacy discrete project-only wheel branch removed in favor of continuous nudgeThreadScroll
+  // Zero synthetic wheel, touchmove, or keydown interception (native browser scroll owns vertical navigation)
   assert.equal(
     /STAGE_WHEEL_COOLDOWN_MS/.test(flightSrc),
     false,
-    'Legacy discrete project-only wheel cooldown should be replaced by continuous unified timeline scroll'
+    'Legacy discrete project-only wheel cooldown must remain removed'
   )
-  assert.match(flightSrc, /WHEEL_TIMELINE_SCALE/)
-
-  // Vertical touch-swipe listeners & damped release inertia
-  assert.match(flightSrc, /touchstart/)
-  assert.match(flightSrc, /touchmove/)
-  assert.match(flightSrc, /touchend/)
-  assert.match(flightSrc, /TOUCH_TIMELINE_SCALE/)
-  assert.match(flightSrc, /isVerticalSwipe/)
-  assert.match(flightSrc, /velocityTimeline/)
+  assert.equal(
+    /addEventListener\s*\(\s*['"]wheel['"]/.test(flightSrc),
+    false,
+    'FlightController must not attach synthetic wheel listeners'
+  )
+  assert.equal(
+    /addEventListener\s*\(\s*['"]touchmove['"]/.test(flightSrc),
+    false,
+    'FlightController must not attach synthetic touchmove listeners'
+  )
+  assert.equal(
+    /preventDefault\s*\(/.test(flightSrc),
+    false,
+    'FlightController must never call preventDefault() on native scroll or keyboard events'
+  )
 })
 
-test('FlightController enforces non-hijacking free flight, ~0.6s calm post-release dwell, instant movement/drag breakaway, and Escape calm hover', () => {
+test('FlightController blends hybrid Glider rider-to-berth Quadratic Bezier motion, hybrid camera chase, passive pointer guards, and cameraOverride bypass', () => {
   const flightSrc = readText('src/scene/FlightController.jsx')
 
-  // ~0.6s calm post-release dwell inside arrival envelope
-  assert.match(flightSrc, /FREE_FLIGHT_DWELL_SECONDS\s*=\s*0\.6/)
-  assert.match(flightSrc, /worldRef\.freeFlightDwellTime/)
-  assert.match(flightSrc, /worldRef\.freeFlightDismissedNodeId/)
-  assert.match(flightSrc, /hasActiveFreeFlightInput/)
+  // Hybrid Glider motion: Quadratic Bezier berth <-> rider curve with -2.6u dive + smooth flyBlend/sanctuaryFocusBlend
+  assert.match(flightSrc, /worldRef\.flyFactor\s*=\s*flyBlend/)
+  assert.match(flightSrc, /worldRef\.sanctuaryFocusBlend\s*=\s*1\s*-\s*flyBlend/)
+  assert.match(flightSrc, /bezierCtrl\.lerpVectors\(\s*berthPose\.position\s*,\s*scratch\.riderPos\s*,\s*0\.42\s*\)/)
+  assert.match(flightSrc, /bezierCtrl\.y\s*-=\s*2\.6/)
+  assert.match(flightSrc, /worldRef\.shipQuaternion\.slerpQuaternions\(\s*berthPose\.quaternion\s*,\s*scratch\.riderQuat\s*,\s*flyBlend\s*\)/)
 
-  // Instant breakaway from any Sanctuary Page act via movement keys, >6px pointer drag, or Escape
-  assert.match(flightSrc, /if\s*\(\s*e\.metaKey\s*\|\|\s*e\.ctrlKey\s*\|\|\s*e\.altKey\s*\)\s*return/)
-  assert.match(flightSrc, /POINTER_BREAKAWAY_DEADZONE\s*=\s*6/)
-  assert.match(flightSrc, /breakawayFromSanctuary/)
-  assert.match(flightSrc, /reason:\s*'breakaway'/)
-  assert.match(flightSrc, /data-sanctuary-interactive="true"/)
-  assert.match(flightSrc, /PageDown/)
-  assert.match(flightSrc, /PageUp/)
-  assert.match(flightSrc, /calmHover:\s*true/)
+  // Hybrid Camera Composition: Sanctuary choreography <-> flight chase lerp
+  assert.match(flightSrc, /scratch\.camPos\.lerpVectors\(\s*storyState\.pos\s*,\s*scratch\.chase\.pos\s*,\s*flyBlend\s*\)/)
+  assert.match(flightSrc, /scratch\.camLook\.lerpVectors\(\s*storyState\.look\s*,\s*scratch\.chase\.look\s*,\s*flyBlend\s*\)/)
 
-  // Pointer down must NOT blanket-block when focusedNodeId is set (so dragging > 6px can break away)
-  assert.equal(
-    /onPointerDown[\s\S]{0,220}if\s*\(\s*!state\.started\s*\|\|\s*state\.focusedNodeId/.test(flightSrc),
-    false,
-    'onPointerDown must allow canvas drag initiation while focused so >6px drag breaks away into free flight'
-  )
+  // Passive pointer reactivity + accessibility media guards
+  assert.match(flightSrc, /prefers-reduced-motion:\s*reduce/)
+  assert.match(flightSrc, /pointer:\s*coarse/)
+  assert.match(flightSrc, /addEventListener\(\s*'pointermove'\s*,\s*onPointerMove\s*,\s*\{\s*passive:\s*true\s*\}\s*\)/)
 
   // Deterministic SHOT_PRESETS / cameraOverride bypass remains strictly preserved
   assert.match(
@@ -112,31 +116,29 @@ test('FlightController enforces non-hijacking free flight, ~0.6s calm post-relea
   )
 })
 
-test('Direct Sanctuary & Companion Robot clicks guard against >6px drag releases and open Act 1 cleanly', () => {
+test('Direct Sanctuary & Companion Robot 3D clicks guard against >6px drags and navigate via scrollToChapter', () => {
   const sectorSrc = readText('src/scene/SectorNodes.jsx')
   const robotSrc = readText('src/paint/actors/PaintedCompanionRobot.jsx')
-  const flightSrc = readText('src/scene/FlightController.jsx')
 
-  // Drag-release onClick guard prevents >6px breakaway/free-flight drags from re-focusing Act 1
-  assert.match(sectorSrc, /if\s*\(\s*\(e\?\.delta\s*\?\?\s*0\)\s*>\s*6\s*\|\|\s*worldRef\.lastPointerDragMoved\s*\)\s*return/)
-  assert.match(robotSrc, /if\s*\(\s*\(e\?\.delta\s*\?\?\s*0\)\s*>\s*6\s*\|\|\s*worldRef\.lastPointerDragMoved\s*\)\s*return/)
-  assert.match(flightSrc, /worldRef\.lastPointerDragMoved\s*=\s*true/)
-  assert.match(flightSrc, /requestAnimationFrame\s*\(\s*\(\)\s*=>\s*\{[\s\S]{0,120}worldRef\.lastPointerDragMoved\s*=\s*false/)
+  // Drag-release onClick guard prevents >6px pointer drags from triggering unintended navigation
+  assert.match(sectorSrc, /if\s*\(\s*\(e\?\.delta\s*\?\?\s*0\)\s*>\s*6\s*\)\s*return/)
+  assert.match(robotSrc, /if\s*\(\s*\(e\?\.delta\s*\?\?\s*0\)\s*>\s*6\s*\)\s*return/)
 
-  assert.match(sectorSrc, /worldRef\.freeFlightDismissedNodeId\s*=\s*null/)
-  assert.match(sectorSrc, /gameActions\.focusNode\(\s*node\.id\s*,\s*0\s*\)/)
-  assert.match(robotSrc, /worldRef\.freeFlightDismissedNodeId\s*=\s*null/)
-  assert.match(robotSrc, /gameActions\.focusNode\(\s*'python-ai'\s*,\s*0\s*\)/)
+  // 3D clicks delegate to native smooth scrollToChapter so DOM scroll & 3D scene stay synchronized
+  assert.match(sectorSrc, /gameActions\.scrollToChapter\(\s*node\.id\s*,\s*0\s*\)/)
+  assert.match(robotSrc, /gameActions\.scrollToChapter\(\s*'python-ai'\s*,\s*targetAct\s*\)/)
 })
 
-test('FlightController yields Space and Enter to focused interactive UI controls, trims dead compass updates, and UiIcons retains only active icons', () => {
+test('FlightController never intercepts keyboard controls, trims dead compass updates, and UiIcons retains only active icons', () => {
   const flightSrc = readText('src/scene/FlightController.jsx')
   const iconsSrc = readText('src/ui/UiIcons.jsx')
 
-  // Focused button/tab/link Space & Enter guard (no preventDefault on Space, no ripple/dock hijack)
-  assert.match(flightSrc, /code\s*===\s*'Space'\s*\|\|\s*\(state\.focusedNodeId\s*&&\s*VERTICAL_ARROW_CODES\.has\(code\)\)/)
-  assert.match(flightSrc, /if\s*\(\s*code\s*===\s*'Space'\s*\)\s*\{\s*if\s*\(\s*activeIsSanctuaryControl\s*\)\s*return/)
-  assert.match(flightSrc, /if\s*\(\s*code\s*===\s*'Enter'\s*&&\s*activeIsSanctuaryControl\s*\)\s*return/)
+  // Keyboard navigation belongs to browser defaults + hoisted globalShortcuts, never FlightController
+  assert.equal(
+    /addEventListener\s*\(\s*['"]keydown['"]/.test(flightSrc),
+    false,
+    'FlightController must not attach keydown listeners that hijack Space/Enter/Arrow keys'
+  )
 
   // Dead HUD compass bearing calculation removed
   assert.equal(/updateCompassBearing/.test(flightSrc), false, 'Dead updateCompassBearing must be removed')

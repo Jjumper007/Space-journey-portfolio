@@ -103,7 +103,7 @@
 }
 
 .sanctuary-focal[data-zone='right'] {
-  right: calc(var(--safe-right) + clamp(28px, 5.2vw, 84px));
+  right: calc(var(--safe-right) + clamp(68px, 6.4vw, 108px));
   left: auto;
   text-align: left;
 }

@@ -79,6 +79,14 @@ DEFAULT_PALETTES = {
         "accent": "#5ab8e8",
         "secondary": "#f5e6d3",
     },
+    "aya": {
+        "sunDir": [-0.42, 0.62, -0.66],
+        "sunColor": "#b8e8ff",
+        "skyColor": "#16243d",
+        "canvasGround": "#111624",
+        "accent": "#4ce0b3",
+        "secondary": "#ffd28a",
+    },
     "datahelper": {
         "sunDir": [0.38, 0.66, -0.65],
         "sunColor": "#ffbd7c",

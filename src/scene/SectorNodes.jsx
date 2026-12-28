@@ -1,9 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { memo, useEffect, useRef, useState } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { NODES } from '../data/portfolioData.js'
-import { gameActions, useGameState, worldRef } from '../state/gameState.js'
-import { soundEngine } from '../audio/soundEngine.js'
+import { gameActions, getGameState, useGameSelector, worldRef } from '../state/gameState.js'
 import {
   getSanctuaryDioramaYaw,
   isSealedBehindEntryPortal,
@@ -14,8 +13,6 @@ import { OriginsSanctuary } from '../paint/worlds/OriginsSanctuary.jsx'
 import { TechJourneySanctuary } from '../paint/worlds/TechJourneySanctuary.jsx'
 import { DisciplineSanctuariesSlot } from './DisciplineSanctuariesSlot.jsx'
 import { ProjectSanctuaryBasesSlot } from './ProjectSanctuaryBasesSlot.jsx'
-
-const _tmpVec = new THREE.Vector3()
 
 function computePulseBoost(nodePos, radius) {
   if (!worldRef.pulseActive || worldRef.pulseStrength <= 0.01) return 0
@@ -102,18 +99,9 @@ function SectorShell({ node, children }) {
 
   const handleClick = (e) => {
     e.stopPropagation()
-    if ((e?.delta ?? 0) > 6 || worldRef.lastPointerDragMoved) return
-    worldRef.freeFlightDismissedNodeId = null
-    worldRef.freeFlightDwellTime = 0
-    worldRef.freeFlightDwellNodeId = null
-    _tmpVec.set(node.position[0], node.position[1], node.position[2])
-    const dist = worldRef.shipPosition.distanceTo(_tmpVec)
-    if (dist <= node.interactRadius * 1.25) {
-      gameActions.focusNode(node.id, 0)
-      soundEngine.dock()
-    } else {
-      gameActions.engageAutopilot(node.id)
-    }
+    if ((e?.delta ?? 0) > 6) return
+    if (!getGameState().started) return
+    gameActions.scrollToChapter(node.id, 0)
   }
 
   const handleOver = (e) => {
@@ -208,11 +196,38 @@ function SectorShell({ node, children }) {
   )
 }
 
+const SanctuaryWorldsList = memo(function SanctuaryWorldsList() {
+  return NODES.map((node) => {
+    let content = null
+    if (node.id === 'origins') {
+      content = <OriginsSanctuary node={node} stateRef={worldRef} />
+    } else if (node.id === 'tech') {
+      content = (
+        <TechJourneySanctuary
+          node={node}
+          dioramaYaw={getSanctuaryDioramaYaw(node.id)}
+          stateRef={worldRef}
+        />
+      )
+    } else if (node.id === 'python-ai' || node.id === 'data-science') {
+      content = <DisciplineSanctuariesSlot node={node} />
+    } else if (node.kind === 'project') {
+      content = <ProjectSanctuaryBasesSlot node={node} />
+    }
+
+    return (
+      <SectorShell key={node.id} node={node}>
+        {content}
+      </SectorShell>
+    )
+  })
+})
+
 // ============================================================================
 // MAIN EXPORT: Painted Sanctuaries & Atmospheric Palette Controller
 // ============================================================================
 export function SectorNodes() {
-  const { focusedNodeId } = useGameState()
+  const focusedNodeId = useGameSelector((s) => s.focusedNodeId)
 
   return (
     <group name="sector-nodes">
@@ -223,30 +238,7 @@ export function SectorNodes() {
         portalStateRef={worldRef}
       />
 
-      {NODES.map((node) => {
-        let content = null
-        if (node.id === 'origins') {
-          content = <OriginsSanctuary node={node} stateRef={worldRef} />
-        } else if (node.id === 'tech') {
-          content = (
-            <TechJourneySanctuary
-              node={node}
-              dioramaYaw={getSanctuaryDioramaYaw(node.id)}
-              stateRef={worldRef}
-            />
-          )
-        } else if (node.id === 'python-ai' || node.id === 'data-science') {
-          content = <DisciplineSanctuariesSlot node={node} />
-        } else if (node.kind === 'project') {
-          content = <ProjectSanctuaryBasesSlot node={node} />
-        }
-
-        return (
-          <SectorShell key={node.id} node={node}>
-            {content}
-          </SectorShell>
-        )
-      })}
+      <SanctuaryWorldsList />
     </group>
   )
 }

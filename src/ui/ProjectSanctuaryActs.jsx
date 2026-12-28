@@ -1,7 +1,8 @@
 import React, { useRef } from 'react'
-import { DATAHELPER_GRAPH, VALENHACK_GRAPH } from '../data/portfolioData.js'
+import { AYA_ARBITER, DATAHELPER_GRAPH, VALENHACK_GRAPH } from '../data/portfolioData.js'
 import {
   clampSanctuaryAct,
+  formatAyaCaseReadout,
   formatDataHelperModeReadout,
   getNextGraphControlIndex,
   getProjectSanctuaryAct,
@@ -33,6 +34,7 @@ export function ProjectSanctuaryActs({
   actIndex = 0,
   selectedRouteId,
   selectedDataModeId,
+  selectedAyaCaseId,
 }) {
   const controlRefs = useRef([])
   const safeAct = clampSanctuaryAct(actIndex)
@@ -66,8 +68,17 @@ export function ProjectSanctuaryActs({
 
   if (safeAct === 1) {
     const isValenHack = node.id === 'valenhack'
-    const items = isValenHack ? VALENHACK_GRAPH.routes : DATAHELPER_GRAPH.modes
-    const activeId = isValenHack ? selectedRouteId : selectedDataModeId
+    const isAya = node.id === 'aya'
+    const items = isValenHack
+      ? VALENHACK_GRAPH.routes
+      : isAya
+        ? AYA_ARBITER.cases
+        : DATAHELPER_GRAPH.modes
+    const activeId = isValenHack
+      ? selectedRouteId
+      : isAya
+        ? selectedAyaCaseId
+        : selectedDataModeId
     const foundIdx = items.findIndex((item) => item.id === activeId)
     const selectedIdx = foundIdx >= 0 ? foundIdx : 0
     const activeItem = items[selectedIdx] || items[0]
@@ -75,6 +86,8 @@ export function ProjectSanctuaryActs({
     const selectItem = (itemId) => {
       if (isValenHack) {
         gameActions.selectValenRoute(itemId)
+      } else if (isAya) {
+        gameActions.selectAyaCase(itemId)
       } else {
         gameActions.selectDataHelperMode(itemId)
       }
@@ -95,6 +108,11 @@ export function ProjectSanctuaryActs({
 
     const hopLabels = isValenHack ? getValenRouteHopLabels(activeItem) : []
     const hopCount = Math.max(0, hopLabels.length - 1)
+    const tablistLabel = isValenHack
+      ? 'ValenHack citizen routes'
+      : isAya
+        ? 'AYA Junction 2026 challenge PRs'
+        : 'DataHelper retrieval modes'
 
     return (
       <>
@@ -105,7 +123,7 @@ export function ProjectSanctuaryActs({
             className="sanctuary-prompt-list sanctuary-prompt-list--graph"
             role="tablist"
             aria-orientation="vertical"
-            aria-label={isValenHack ? 'ValenHack citizen routes' : 'DataHelper retrieval modes'}
+            aria-label={tablistLabel}
           >
             {items.map((item, idx) => {
               const isSelected = idx === selectedIdx
@@ -160,6 +178,8 @@ export function ProjectSanctuaryActs({
                     </React.Fragment>
                   ))}
                 </>
+              ) : isAya ? (
+                formatAyaCaseReadout(activeItem)
               ) : (
                 formatDataHelperModeReadout(activeItem)
               )}

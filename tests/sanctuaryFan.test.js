@@ -49,8 +49,16 @@ test('Entry Portal and Origins preserve canonical threshold and root coordinates
   assert.deepEqual(SANCTUARY_FAN_LAYOUT.origins.arrivalPosition, [0, 1.2, -20.5])
 })
 
-test('All five downstream Sanctuaries lie strictly in the expanded forward -Z fan (z < -170) with zero Sanctuaries on +Z', () => {
-  assert.equal(SANCTUARY_FAN_ORDER.length, 5)
+test('All six downstream Sanctuaries lie strictly in the expanded forward -Z fan (z < -170) with zero Sanctuaries on +Z', () => {
+  assert.deepEqual(Array.from(SANCTUARY_FAN_ORDER), [
+    'tech',
+    'python-ai',
+    'aya',
+    'data-science',
+    'valenhack',
+    'datahelper',
+  ])
+  assert.equal(SANCTUARY_FAN_ORDER.length, 6)
   assert.equal(SANCTUARY_FAN_ORDER[0], 'tech')
 
   for (const s of ALL_SANCTUARIES) {
@@ -63,39 +71,39 @@ test('All five downstream Sanctuaries lie strictly in the expanded forward -Z fa
       `Expanded downstream sanctuary ${s.id} must satisfy z < -170, got z=${s.position[2]}`
     )
     assert.ok(
-      s.distanceFromOrigins >= 220 && s.distanceFromOrigins <= 290,
-      `${s.id} expanded distance from Origins (${s.distanceFromOrigins.toFixed(1)}) should sit cleanly on the ~1.75x expanded horizon`
+      s.distanceFromOrigins >= 290 && s.distanceFromOrigins <= 325,
+      `${s.id} expanded distance from Origins (${s.distanceFromOrigins.toFixed(1)}) should sit cleanly on the 6-stop expanded horizon`
     )
   }
 })
 
-test('Downstream Sanctuaries sweep monotonically across ~±50°–54° with >= 110u pairwise clearance and zero mutual silhouette occlusion', () => {
+test('Downstream Sanctuaries sweep monotonically across ~±50°–54.5° with >= 110u pairwise clearance and zero mutual silhouette occlusion', () => {
   const observerOrigins = ORIGINS_ANCHOR.position
   const observerArrival = ORIGINS_ANCHOR.arrivalPosition
 
-  // Outer panoramic arc spans ~±50°–54° from Origins
+  // Outer panoramic arc spans ~±50°–54.5° from Origins
   const outerRight = SANCTUARY_FAN_LAYOUT.tech
-  const outerLeft = SANCTUARY_FAN_LAYOUT['data-science']
+  const outerLeft = SANCTUARY_FAN_LAYOUT.datahelper
   assert.ok(
-    outerRight.azimuthDeg >= 50 && outerRight.azimuthDeg <= 54,
-    `Technical Journey azimuth (${outerRight.azimuthDeg.toFixed(1)}°) must sit in [50°, 54°]`
+    outerRight.azimuthDeg >= 50 && outerRight.azimuthDeg <= 54.5,
+    `Technical Journey azimuth (${outerRight.azimuthDeg.toFixed(1)}°) must sit in [50°, 54.5°]`
   )
   assert.ok(
-    outerLeft.azimuthDeg <= -50 && outerLeft.azimuthDeg >= -54,
-    `Data Science azimuth (${outerLeft.azimuthDeg.toFixed(1)}°) must sit in [-54°, -50°]`
+    outerLeft.azimuthDeg <= -50 && outerLeft.azimuthDeg >= -54.5,
+    `DataHelper azimuth (${outerLeft.azimuthDeg.toFixed(1)}°) must sit in [-54.5°, -50°]`
   )
 
-  // Strict monotonic azimuth sweep across the fan (+X -> 0 -> -X)
+  // Strict monotonic azimuth sweep across the 6-stop fan (+X -> 0 -> -X)
   for (let i = 0; i < DOWNSTREAM_SANCTUARIES.length - 1; i++) {
     const curr = DOWNSTREAM_SANCTUARIES[i]
     const next = DOWNSTREAM_SANCTUARIES[i + 1]
     assert.ok(
-      curr.azimuthDeg > next.azimuthDeg + 22,
-      `Azimuth separation between ${curr.id} (${curr.azimuthDeg.toFixed(1)}°) and ${next.id} (${next.azimuthDeg.toFixed(1)}°) must exceed 22°`
+      curr.azimuthDeg > next.azimuthDeg + 20,
+      `Azimuth separation between ${curr.id} (${curr.azimuthDeg.toFixed(1)}°) and ${next.id} (${next.azimuthDeg.toFixed(1)}°) must exceed 20°`
     )
   }
 
-  // All 5 silhouettes fit cleanly inside wide 16:9 panoramic arrival view (~±48°)
+  // All 6 silhouettes fit cleanly inside wide 16:9 panoramic arrival view (~±48°)
   for (const s of DOWNSTREAM_SANCTUARIES) {
     const b = computeHorizontalBearings(observerArrival, s.position)
     assert.ok(
@@ -397,6 +405,7 @@ test('HUD minimap projection, branch paths, portal aperture gate, and determinis
   assert.ok(presets.S03.cameraPos[2] < -160, 'S03 camera must frame Data Science in expanded -Z fan')
   assert.ok(presets.S04.cameraPos[2] < -200, 'S04 camera must frame ValenHack in expanded -Z fan')
   assert.ok(presets.S05.cameraTarget[2] < -220, 'S05 panoramic vista target must scale to the expanded fan')
+  assert.ok(presets.S05.awakened.aya > 0, 'S05 panoramic vista must awaken AYA alongside the other fan sanctuaries')
 })
 
 test('portfolioData.js NODES, TOUR_STOP_ORDER, ENTRY_PORTAL, and SHOT_PRESETS stay synchronized with Sanctuary Fan math', () => {
@@ -404,7 +413,7 @@ test('portfolioData.js NODES, TOUR_STOP_ORDER, ENTRY_PORTAL, and SHOT_PRESETS st
   assert.deepEqual(ENTRY_PORTAL.startPosition, [0, 1.4, 36])
   assert.equal(RECOMMENDED_NODE_ID, 'tech')
   assert.deepEqual(TOUR_STOP_ORDER, [...TOUR_FAN_STOP_ORDER])
-  assert.equal(NODES.length, 6)
+  assert.equal(NODES.length, 7)
 
   for (const node of NODES) {
     const spec = SANCTUARY_FAN_LAYOUT[node.id]

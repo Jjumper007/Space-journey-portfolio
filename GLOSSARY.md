@@ -13,15 +13,23 @@ The dimensional threshold crossed to enter the inner painted universe at Origins
 _Avoid_: Hub, gate, start ring
 
 **Sanctuary**:
-One of the six visitable floating worlds in the portfolio, each representing a discipline chapter or flagship project.
+One of the visitable floating worlds in the portfolio, each representing a discipline chapter or flagship project.
 _Avoid_: Planet, node, sector, island, stop
+
+**Discipline Sanctuary**:
+A Sanctuary dedicated to a foundational craft or engineering chapter, presented through a sculptural diorama.
+_Avoid_: Sector, skill node, bio island
+
+**Project Sanctuary**:
+A Sanctuary dedicated to a flagship software system, combining a sculptural world with an interactive 3D demonstration of the system in action.
+_Avoid_: Project node, graph sector, app island
 
 **Origins**:
 The root Sanctuary immediately beyond the Entry Portal from which all downstream paths and sightlines radiate.
 _Avoid_: Central hub, spawn island
 
 **Sanctuary Fan**:
-The forward panoramic arc of five downstream Sanctuaries opening outward beyond Origins.
+The forward panoramic arc of downstream Sanctuaries opening outward beyond Origins.
 _Avoid_: Planet ring, outer orbit
 
 **Celestial Body**:

@@ -7,7 +7,13 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import * as esbuild from 'esbuild'
 
-import { DATAHELPER_GRAPH, NODES, VALENHACK_GRAPH } from '../src/data/portfolioData.js'
+import {
+  AYA_ARBITER,
+  DATAHELPER_GRAPH,
+  NODES,
+  TOUR_STOP_ORDER,
+  VALENHACK_GRAPH,
+} from '../src/data/portfolioData.js'
 import { gameActions, getGameState, worldRef } from '../src/state/gameState.js'
 import {
   evaluateScrollTimeline,
@@ -31,7 +37,7 @@ import { createGlobalShortcutHandler } from '../src/ui/globalShortcuts.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const PROJECT_IDS = ['valenhack', 'datahelper']
+const PROJECT_IDS = ['aya', 'valenhack', 'datahelper']
 
 function readText(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), 'utf8')
@@ -151,6 +157,9 @@ function resetState() {
   gameActions.focusNode(null)
   gameActions.selectValenRoute(VALENHACK_GRAPH.routes[0].id)
   gameActions.selectDataHelperMode(DATAHELPER_GRAPH.modes[0].id)
+  if (typeof gameActions.selectAyaCase === 'function' && AYA_ARBITER?.cases?.[0]?.id) {
+    gameActions.selectAyaCase(AYA_ARBITER.cases[0].id)
+  }
   paintStyleActions.setPaintStyle('impasto')
 }
 
@@ -203,7 +212,7 @@ test('sanctuary-page.css styles project Act 2 translucent pill graph controls, I
   assert.match(css, /@media\s*\(\s*max-width:\s*768px\s*\)[\s\S]*?\.sanctuary-readout-hops/m)
 })
 
-test('ValenHack and DataHelper synchronize Acts 0 -> 1 -> 2 1:1 with projectStage, camera left textZone, and scroll timeline', () => {
+test('AYA, ValenHack, and DataHelper synchronize Acts 0 -> 1 -> 2 1:1 with projectStage, camera textZones, and scroll timeline', () => {
   try {
     for (const id of PROJECT_IDS) {
       for (let act = 0; act <= 2; act++) {
@@ -213,7 +222,8 @@ test('ValenHack and DataHelper synchronize Acts 0 -> 1 -> 2 1:1 with projectStag
         assert.equal(s1.focusedNodeId, id)
         assert.equal(s1.sanctuaryAct, act)
         assert.equal(s1.projectStage, act, `${id} focusNode(${act}) must sync projectStage === sanctuaryAct`)
-        assert.equal(getSanctuaryActTextZone(id, act), 'left', `${id} act ${act} must frame left negative space`)
+        const expectedZone = id === 'aya' && act === 2 ? 'right' : 'left'
+        assert.equal(getSanctuaryActTextZone(id, act), expectedZone, `${id} act ${act} must frame ${expectedZone} negative space`)
 
         // Continuous scroll timeline sync
         const tCenter = getSanctuaryActTimelineCenter(id, act)
@@ -305,6 +315,7 @@ test('Act 2 drives all 4 ValenHack citizen routes and all 4 DataHelper dual-inde
     const vhAct3 = getProjectSanctuaryAct('valenhack', 2)
     assert.match(vhAct1.metrics, /941 pages/)
     assert.match(vhAct1.metrics, /3,839 links/)
+    assert.match(vhAct1.metrics, /911 procedures/)
     assert.match(`${vhAct3.body} ${vhAct3.metrics}`, /Alt\+G/)
     assert.match(`${vhAct3.body} ${vhAct3.metrics}`, /bat/i)
 
@@ -344,7 +355,7 @@ test('ProjectSanctuaryActs source enforces zero stage-tab pills, zero bottom ste
   assert.equal(/[↗→←↓↑]/.test(projSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '')), false, 'craft-floor: use authored SVG icons, never raw unicode arrows in JSX')
 })
 
-test('SSR renderToStaticMarkup passes across all 6 Sanctuaries x 3 acts x 5 Paint Styles, live route/mode switches, and H clean-canvas toggle', async () => {
+test('ProjectSanctuaryActs SSR renders across all 7 Sanctuaries x 3 acts x 5 Paint Styles, live route/mode/arbiter switches, and H clean-canvas toggle', async () => {
   const SanctuaryPage = await loadLiveSanctuaryPageComponent()
 
   try {
@@ -403,6 +414,23 @@ test('SSR renderToStaticMarkup passes across all 6 Sanctuaries x 3 acts x 5 Pain
             assert.match(html, /class="sanctuary-metric-token"/, `${node.id} act ${act} metrics must render structured tabular tokens`)
           }
 
+          if (node.id === 'aya' && act === 0) {
+            assert.match(html, /https:\/\/github\.com\/Jjumper007\/ValenTech-Junction/)
+            assert.match(html, /Junction 2026/)
+            assert.match(html, /Tieto Challenge/)
+          }
+          if (node.id === 'aya' && act === 2) {
+            assert.equal(html.includes('sanctuary-ext-link'), false, 'AYA GitHub link renders on Act 1 only')
+            assert.match(html, /evidence\.json/)
+          }
+
+          if (node.id === 'aya' && act === 1) {
+            const tabMatches = html.match(/role="tab"/g) || []
+            assert.equal(tabMatches.length, 4, 'AYA Act 2 must render 4 real Junction challenge PR tabs')
+            assert.match(html, /class="sanctuary-readout-hops"/)
+            assert.match(html, /class="sanctuary-readout-summary"/)
+          }
+
           if (node.id === 'valenhack' && act === 0) {
             assert.match(html, /https:\/\/github\.com\/Jjumper007\/ValenHack/)
             assert.match(html, /GitHub/)
@@ -426,14 +454,15 @@ test('SSR renderToStaticMarkup passes across all 6 Sanctuaries x 3 acts x 5 Pain
 
           if (node.id === 'python-ai' && act === 2) {
             const tabMatches = html.match(/role="tab"/g) || []
-            assert.equal(tabMatches.length, 5, 'Python & AI Act 3 must render 5 Companion Robot prompts')
+            assert.equal(tabMatches.length, 6, 'Python & AI Act 3 must render 6 Companion Robot prompts')
           }
 
+          const finalStopId = TOUR_STOP_ORDER[TOUR_STOP_ORDER.length - 1]
           const hasScrollCue = html.includes('class="sanctuary-scroll-cue"')
           assert.equal(
             hasScrollCue,
-            !(node.id === 'data-science' && act === 2),
-            `Scroll micro-cue visibility mismatch on ${node.id} act ${act}`
+            !(node.id === finalStopId && act === 2),
+            `Scroll micro-cue visibility mismatch on ${node.id} act ${act} (finalStop=${finalStopId})`
           )
         }
       }

@@ -8,7 +8,7 @@ const REPO_ROOT = path.resolve(__dirname, '..')
 const SRC_DIR = path.join(REPO_ROOT, '.scratch', 'sanctuary-debug', 'sanctuaries')
 const OUT_DIR = path.join(REPO_ROOT, 'public', 'sanctuaries')
 
-const SANCTUARY_IDS = ['origins', 'tech', 'python-ai', 'datahelper', 'valenhack', 'data-science']
+const SANCTUARY_IDS = ['origins', 'tech', 'python-ai', 'aya', 'datahelper', 'valenhack', 'data-science']
 
 const BRUSH_NAMES = [
   'round',
