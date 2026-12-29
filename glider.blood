@@ -1127,20 +1127,34 @@ pub fn step_glider_and_emit(
 
     // 2. Glider position & attitude: quadratic Bezier berth <-> rider with -2.6u dive control point
     let rider_quat = glider_look_at_quat(frame.rider_pos, frame.rider_pos.add(frame.rider_fwd), frame.rider_up)
-    let (berth_pos, berth_quat) = compute_glider_berth_pose(
+    let (berth_pos_raw, berth_quat) = compute_glider_berth_pose(
         frame.story_cam_pos,
         frame.story_cam_look,
         frame.text_zone_right,
         if reduced_motion { 0.0 } else { time_sec },
     )
+    let berth_pos = berth_pos_raw
+    if frame.mobile_factor > 0.001 {
+        let berth_portal_clear = std.f32.smoothstep(-20.0, -45.0, frame.story_cam_pos.z)
+        if berth_portal_clear > 0.001 {
+            let cam_fwd_raw = frame.story_cam_look.sub(frame.story_cam_pos)
+            let cam_fwd = if cam_fwd_raw.length_sq() > 1e-8 {
+                cam_fwd_raw.normalize_or_zero()
+            } else {
+                math.Vec3.NEG_Z
+            }
+            berth_pos = berth_pos.sub(cam_fwd.scale(7.5 * frame.mobile_factor * berth_portal_clear))
+        }
+    }
 
     let prev_pos = rt.position
     let e = fly_blend
     let inv_e = 1.0 - e
     let ctrl = berth_pos.lerp(frame.rider_pos, 0.42).sub(math.Vec3.new(0.0, 2.6, 0.0))
 
-    // At t == 0 (Entry Corridor start, fly_blend == 0 and no active sanctuary), keep Glider resting at ENTRY_START
-    let is_intro_rest = !is_shot && flight.timeline_progress < 0.0005 && frame.active_sanctuary_id == SANCTUARY_NONE
+    // During initial Entry Corridor launch (t < 0.035, before Origins approach; Keyframe 1..2 has fly_blend == 1.0),
+    // keep the Glider smoothly riding One Thread in front of the camera instead of berthing behind it.
+    let is_entry_launch = !is_shot && flight.timeline_progress < 0.035 && frame.active_sanctuary_id == SANCTUARY_NONE
     if is_shot {
         if fly_blend >= 0.5 {
             rt.position = frame.rider_pos
@@ -1149,9 +1163,9 @@ pub fn step_glider_and_emit(
             rt.position = berth_pos
             rt.quaternion = berth_quat
         }
-    } else if is_intro_rest {
-        rt.position = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
-        rt.quaternion = math.Quat.IDENTITY
+    } else if is_entry_launch {
+        rt.position = frame.rider_pos
+        rt.quaternion = glider_quat_slerp(math.Quat.IDENTITY, rider_quat, fly_blend)
     } else {
         rt.position = berth_pos.scale(inv_e * inv_e)
             .add(ctrl.scale(2.0 * inv_e * e))

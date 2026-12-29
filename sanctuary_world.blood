@@ -53,11 +53,14 @@ pub const SANCTUARY_LOD_RATIO_LOW_START: f32 = 0.85
 pub const SANCTUARY_LOD_RATIO_LOW_MIN: f32 = 0.50
 pub const SANCTUARY_LOD_DAB_SCALE_MAX: f32 = 1.42
 
-// Paint Front awakening sweep rates (~1.8 s full Underpainting -> wet Paint Front reveal)
-priv const AWAKEN_SWEEP_SPEED_DEFAULT: f32 = 0.55
-priv const AWAKEN_SWEEP_SPEED_ORIGINS: f32 = 0.54
-priv const AWAKEN_SWEEP_SPEED_TECH: f32 = 0.56
-priv const AWAKEN_DORMANT_DISTANT: f32 = 0.34
+// Paint Front awakening sweep rates (~2.0 s full Underpainting -> wet Paint Front reveal)
+priv const AWAKEN_SWEEP_SPEED_DEFAULT: f32 = 0.49
+priv const AWAKEN_SWEEP_SPEED_ORIGINS: f32 = 0.48
+priv const AWAKEN_SWEEP_SPEED_TECH: f32 = 0.50
+priv const AWAKEN_DORMANT_DISTANT: f32 = 0.0
+pub const AWAKEN_PROXIMITY_FAR: f32 = 58.0
+pub const AWAKEN_PROXIMITY_NEAR: f32 = 36.0
+priv const AWAKEN_TRIGGER_RADIUS_MUL: f32 = 1.02
 priv const AWAKEN_AGE_MAX: f32 = 30.0
 priv const PULSE_DECAY_RATE: f32 = 2.4
 
@@ -368,12 +371,29 @@ priv fn compute_sanctuary_layer_opacity(
     std.f32.clamp((0.10 + awaken * 0.84) * pulse_lift, 0.0, 1.25)
 }
 
+/// Normalizes camera-to-Sanctuary distance for Paint Front awakening so mobile stop pullback
+/// triggers gradual color & texture reveal at the same visual closeness as desktop.
+@budget(max_heap_allocs: 0)
+pub fn compute_sanctuary_effective_awaken_dist(cam_dist: f32, mobile_factor: f32) -> f32 {
+    let safe_dist = if std.f32.is_finite(cam_dist) && cam_dist > 0.0 {
+        cam_dist
+    } else {
+        0.0
+    }
+    let mf = if std.f32.is_finite(mobile_factor) {
+        std.f32.clamp(mobile_factor, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    safe_dist / (1.0 + 0.62 * mf)
+}
+
 /// Steps Underpainting -> wet Paint Front awakening, Harmonic Pulse boost, Point Light
 /// Slots (Data Science Slot 6 & Python & AI Companion Robot Slot 3), and emits ordered
 /// DrawBatches (Opaque -> Translucent -> Additive) for all registered Sanctuaries with
 /// Halton prefix LOD on Balanced & Low tiers.
 @budget(max_heap_allocs: 0)
-pub fn step_and_emit_sanctuary_worlds_with_robot(
+pub fn step_and_emit_sanctuary_worlds_with_robot_and_mobile(
     mut world: SanctuaryWorldState,
     sanctuaries: [SanctuaryDesc; 7],
     sanctuary_loaded_mask: u32,
@@ -382,6 +402,7 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
     camera_pos: math.Vec3,
     aperture_world_radius: f32,
     focused_sanctuary_id: u32,
+    mobile_factor: f32,
     quality_tier: u32,
     time_sec: f32,
     dt_sec: f32,
@@ -430,10 +451,12 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
             continue
         }
 
-        // Approach / focus / pulse triggers full 1.0 Paint Front awakening;
-        // distant unvisited Sanctuaries still smoothly paint up to a rich dormant underpainting level.
+        // Close approach / focus / pulse triggers full 1.0 Paint Front awakening;
+        // distant unvisited Sanctuaries stay in pure monochrome Underpainting (0.0)
+        // until the camera closes within AWAKEN_PROXIMITY_FAR.
+        let eff_dist = compute_sanctuary_effective_awaken_dist(cam_dist, mobile_factor)
         let near_trigger = sid == focused_sanctuary_id
-            || cam_dist <= spec.interact_radius * 2.6
+            || eff_dist <= spec.interact_radius * AWAKEN_TRIGGER_RADIUS_MUL
             || next_pulse > 0.25
         if near_trigger {
             world.awakened_ever[s_idx] = 1u32
@@ -441,9 +464,11 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
 
         let target_awaken: f32 = if world.awakened_ever[s_idx] != 0u32 {
             1.0
+        } else if eff_dist >= AWAKEN_PROXIMITY_FAR {
+            AWAKEN_DORMANT_DISTANT
         } else {
-            let dist_t = std.f32.smoothstep(95.0, 260.0, cam_dist)
-            std.f32.lerp(0.72, AWAKEN_DORMANT_DISTANT, dist_t)
+            let prox_t = 1.0 - std.f32.smoothstep(AWAKEN_PROXIMITY_NEAR, AWAKEN_PROXIMITY_FAR, eff_dist)
+            std.f32.lerp(AWAKEN_DORMANT_DISTANT, 0.45, prox_t)
         }
 
         let cur_awaken = world.awaken[s_idx]
@@ -693,8 +718,45 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
     }
 }
 
-/// Backward-compatible entrypoint invoking `step_and_emit_sanctuary_worlds_with_robot`
-/// with a neutral Companion Robot state.
+/// Backward-compatible entrypoint forwarding `mobile_factor = 0.0`.
+@budget(max_heap_allocs: 0)
+pub fn step_and_emit_sanctuary_worlds_with_robot(
+    mut world: SanctuaryWorldState,
+    sanctuaries: [SanctuaryDesc; 7],
+    sanctuary_loaded_mask: u32,
+    glider: GliderRuntime,
+    robot: CompanionRobotState,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    focused_sanctuary_id: u32,
+    quality_tier: u32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+    mut plan: FramePlan,
+) {
+    step_and_emit_sanctuary_worlds_with_robot_and_mobile(
+        mut world,
+        sanctuaries,
+        sanctuary_loaded_mask,
+        glider,
+        robot,
+        camera_pos,
+        aperture_world_radius,
+        focused_sanctuary_id,
+        0.0,
+        quality_tier,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+        shot_preset_id,
+        mut plan,
+    )
+}
+
+/// Backward-compatible entrypoint invoking `step_and_emit_sanctuary_worlds_with_robot_and_mobile`
+/// with a neutral Companion Robot state and `mobile_factor = 0.0`.
 @budget(max_heap_allocs: 0)
 pub fn step_and_emit_sanctuary_worlds(
     mut world: SanctuaryWorldState,

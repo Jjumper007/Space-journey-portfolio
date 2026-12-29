@@ -794,7 +794,7 @@ priv fn step_frame(
             mut plan,
         )
 
-        step_and_emit_sanctuary_worlds_with_robot(
+        step_and_emit_sanctuary_worlds_with_robot_and_mobile(
             mut engine.sanctuary_world,
             engine.sanctuaries,
             engine.sanctuary_loaded_mask,
@@ -803,6 +803,7 @@ priv fn step_frame(
             pose.position,
             pose.threshold.aperture_world_radius,
             flight_frame.active_sanctuary_id,
+            flight_frame.mobile_factor,
             active_tier,
             sim_time_sec,
             dt_sec,

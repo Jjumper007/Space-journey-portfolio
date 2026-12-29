@@ -620,3 +620,109 @@ test "ignition_frame maintains strictly zero heap allocations with all 7 Sanctua
     assert ok_frames == 90u32
     assert plan.batch_count > 0u32
 }
+
+test "Distant Sanctuaries remain in pure Underpainting until close camera approach, then awaken gradually" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dt: f32 = 1.0 / 60.0
+
+    let tech_desc = make_test_sanctuary_desc(SANCTUARY_ID_TECH, 60_000u32)
+    assert ignition_register_sanctuary(mut engine, tech_desc) == 1u32
+    let tech_spec = sanctuary_fan_spec(SANCTUARY_ID_TECH)
+    let tech_idx = SANCTUARY_ID_TECH.to_u64()
+
+    // 1. Far away (120u and 75u): stays at pure dormant Underpainting (awaken == 0.0, awaken_age == 0.0, awakened_ever == 0)
+    let cam_120 = tech_spec.position.add(tech_spec.approach_dir.scale(120.0))
+    for i in 0u32..60u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_120,
+            900.0,
+            SANCTUARY_NONE,
+            QUALITY_TIER_HIGH,
+            i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert sw_approx_eq(engine.sanctuary_world.awaken[tech_idx], 0.0, 1e-6)
+    assert sw_approx_eq(engine.sanctuary_world.awaken_age[tech_idx], 0.0, 1e-6)
+    assert engine.sanctuary_world.awakened_ever[tech_idx] == 0u32
+
+    let cam_75 = tech_spec.position.add(tech_spec.approach_dir.scale(75.0))
+    for i in 0u32..60u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_75,
+            900.0,
+            SANCTUARY_NONE,
+            QUALITY_TIER_HIGH,
+            1.0 + i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert sw_approx_eq(engine.sanctuary_world.awaken[tech_idx], 0.0, 1e-6)
+    assert sw_approx_eq(engine.sanctuary_world.awaken_age[tech_idx], 0.0, 1e-6)
+    assert engine.sanctuary_world.awakened_ever[tech_idx] == 0u32
+
+    // 2. Close approach (46u, inside (36u, 58u) proximity ramp): partial gradual Paint Front (0 < awaken < 0.5)
+    let cam_46 = tech_spec.position.add(tech_spec.approach_dir.scale(46.0))
+    for i in 0u32..60u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_46,
+            900.0,
+            SANCTUARY_NONE,
+            QUALITY_TIER_HIGH,
+            2.0 + i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert engine.sanctuary_world.awakened_ever[tech_idx] == 0u32
+    assert engine.sanctuary_world.awaken[tech_idx] > 0.05 && engine.sanctuary_world.awaken[tech_idx] < 0.45
+
+    // 3. Arrival (32u <= interact_radius * 1.02): triggers full Paint Front sweep smoothly to 1.0
+    let cam_32 = tech_spec.position.add(tech_spec.approach_dir.scale(32.0))
+    for i in 0u32..140u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_32,
+            900.0,
+            SANCTUARY_NONE,
+            QUALITY_TIER_HIGH,
+            3.0 + i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert engine.sanctuary_world.awakened_ever[tech_idx] == 1u32
+    assert sw_approx_eq(engine.sanctuary_world.awaken[tech_idx], 1.0, 1e-5)
+}

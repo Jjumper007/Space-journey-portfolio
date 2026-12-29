@@ -46,6 +46,7 @@ priv const ONE_THREAD_RADIUS: f32 = 0.085
 priv const ONE_THREAD_MIN_PX: f32 = 0.0013
 priv const ONE_THREAD_FOCUS_DIM_FOCUSED: f32 = 0.38
 priv const ONE_THREAD_SHEATH_OPACITY: f32 = 0.52
+priv const MOBILE_POST_PORTAL_MAX_Z: f32 = -14.5
 
 @repr(C) @derive(Copy)
 pub struct ThreadFrame {
@@ -170,6 +171,7 @@ pub struct UnifiedFlightState {
     pub focus_dim: f32 = 1.0
     pub current_fov_deg: f32 = 48.0
     pub portal_wing_stream_intensity: f32 = 0.0
+    pub mobile_idle_blend: f32 = 1.0
     pub pointer: PointerReactivityState = PointerReactivityState {}
     pub threshold: ThresholdMetrics = ThresholdMetrics {}
 }
@@ -194,6 +196,7 @@ pub struct UnifiedFlightFrame {
     pub active_act: u32 = 0u32
     pub ray_origin: math.Vec3 = math.Vec3.ZERO
     pub ray_dir: math.Vec3 = math.Vec3.NEG_Z
+    pub mobile_factor: f32 = 0.0
 }
 
 priv fn ot_finite(x: f32, fallback: f32) -> f32 {
@@ -811,7 +814,7 @@ pub fn init_portfolio_story(curve: OneThreadCurve, mut story: PortfolioStory) {
                 side: 0.0,
                 ahead: 18.0,
                 look_lift: 0.45,
-                hover: 0.5,
+                hover: 0.0,
                 flat: 0.92,
                 text_zone_right: 0u32,
             }
@@ -856,7 +859,7 @@ pub fn init_portfolio_story(curve: OneThreadCurve, mut story: PortfolioStory) {
                 side: 0.0,
                 ahead: 18.0,
                 look_lift: 0.45,
-                hover: 0.5,
+                hover: 0.0,
                 flat: 0.92,
                 text_zone_right: 0u32,
             }
@@ -1443,6 +1446,41 @@ pub fn compute_portal_wing_stream_intensity(pos: math.Vec3) -> f32 {
         * std.f32.smoothstep(20.0, 10.0, r_xy)
 }
 
+/// Computes normalized mobile framing factor in `[0.0, 1.0]` for narrow, portrait, or
+/// coarse-pointer phone viewports (strictly `0.0` during deterministic `?shot=` presets).
+@budget(max_heap_allocs: 0)
+pub fn compute_mobile_viewport_factor(
+    viewport_width: f32,
+    viewport_height: f32,
+    guard_flags: u32,
+    shot_preset_id: u32,
+) -> f32 {
+    if shot_preset_id != 0u32 {
+        return 0.0
+    }
+    let vw = if std.f32.is_finite(viewport_width) && viewport_width > 1.0 {
+        viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(viewport_height) && viewport_height > 1.0 {
+        viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+    let portrait_t = 1.0 - std.f32.smoothstep(0.62, 1.05, aspect)
+    let narrow_t = 1.0 - std.f32.smoothstep(600.0, 820.0, vw)
+    let min_dim = std.f32.min(vw, vh)
+    let coarse = (guard_flags & GUARD_COARSE_POINTER) != 0u32
+    let coarse_landscape_t = if coarse {
+        1.0 - std.f32.smoothstep(460.0, 620.0, min_dim)
+    } else {
+        0.0
+    }
+    std.f32.clamp(std.f32.max(portrait_t, std.f32.max(narrow_t, coarse_landscape_t)), 0.0, 1.0)
+}
+
 /// Steps the speed-limited reversible unified scroll timeline, seamless chase <-> 3-act
 /// camera choreography, post-portal 360-degree drag-look + scroll realignment, Entry Portal
 /// threshold metrics, and cursor-pluck ribbon physics with strictly zero heap allocations.
@@ -1582,11 +1620,51 @@ pub fn step_unified_flight(
         .add(frame.up.scale(vert_offset))
 
     // 6. Seamless Hybrid Camera Composition: 3-Act Sanctuary Choreography <-> Chase Framing
+    let vw = if std.f32.is_finite(input.viewport_width) && input.viewport_width > 1.0 {
+        input.viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(input.viewport_height) && input.viewport_height > 1.0 {
+        input.viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+    let mobile_factor = compute_mobile_viewport_factor(
+        input.viewport_width,
+        input.viewport_height,
+        input.guard_flags,
+        input.shot_preset_id,
+    )
+    let portrait_t = 1.0 - std.f32.smoothstep(0.62, 1.05, aspect)
+
+    let is_moving = std.f32.abs(state.timeline_velocity) > 0.0025
+        || std.f32.abs(scroll_delta) > 0.0002
+        || state.jump_active != 0u32
+    let idle_tgt: f32 = if is_moving { 0.0 } else { 1.0 }
+    if reduced_motion {
+        state.mobile_idle_blend = idle_tgt
+    } else {
+        let idle_rate: f32 = if is_moving { 5.5 } else { 3.2 }
+        state.mobile_idle_blend = ot_damp(state.mobile_idle_blend, idle_tgt, idle_rate, dt)
+    }
+
+    let sanctuary_w = 1.0 - fly_blend
+    let stop_mode = std.f32.max(sanctuary_w, state.mobile_idle_blend)
+
+    let portal_throat = std.f32.clamp(
+        std.f32.smoothstep(-4.0, 8.0, rider_pos.z) + std.f32.smoothstep(-22.0, -34.0, rider_pos.z),
+        0.0,
+        1.0,
+    )
+    let eff_back = story_s.back * (1.0 + (0.42 + 0.72 * stop_mode * portal_throat) * mobile_factor)
+    let eff_lift = story_s.lift * (1.0 + (0.18 + 0.32 * stop_mode * portal_throat) * mobile_factor)
     let chase = one_thread_chase(
         curve,
         story_s.arc_l,
-        story_s.back,
-        story_s.lift,
+        eff_back,
+        eff_lift,
         story_s.side,
         story_s.ahead,
         story_s.look_lift,
@@ -1596,10 +1674,74 @@ pub fn step_unified_flight(
         rider_pos,
     )
 
-    // Add gentle living hover sway during Sanctuary inspection
+    // Add mobile stop-mode pullback from Glider (Stop 0) & Sanctuaries (Stops 1..7)
     let story_pos = story_s.pos
     let story_look = story_s.look
-    let sanctuary_w = 1.0 - fly_blend
+    let fov_comp_deg: f32 = 0.0
+    if mobile_factor > 0.001 {
+        if story_pos.z > 20.0 {
+            // Entry Corridor / Stop 0: pull camera much further back from Glider & Entry Portal
+            story_pos = story_pos.add(math.Vec3.new(
+                0.0,
+                1.3 * mobile_factor,
+                12.0 * mobile_factor,
+            ))
+        } else {
+            let nearest_spec = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS)
+            let min_dist_sq: f32 = 1e20
+            for sid in 0u32..MAX_SANCTUARIES {
+                let sp = sanctuary_fan_spec(sid)
+                let d2 = sp.position.sub(story_s.look).length_sq()
+                if d2 < min_dist_sq {
+                    min_dist_sq = d2
+                    nearest_spec = sp
+                }
+            }
+            let min_dist = std.f32.sqrt(min_dist_sq)
+            let sanc_w = 1.0 - std.f32.smoothstep(14.0, 28.0, min_dist)
+
+            let rel_vec = story_s.pos.sub(story_s.look)
+            let rel_dist = rel_vec.length()
+            let rel_dir = if rel_dist > 1e-5 {
+                rel_vec.scale(1.0 / rel_dist)
+            } else {
+                math.Vec3.Z
+            }
+            let close_extra = 12.0 * std.f32.smoothstep(28.0, 13.0, rel_dist)
+            let desired_dist = rel_dist * (1.0 + 0.85 * mobile_factor) + close_extra * mobile_factor
+            let desired_lift = 2.2 * mobile_factor * sanc_w
+            let applied_dist = desired_dist
+            let applied_lift = desired_lift
+
+            // Never pull post-portal Sanctuary stops (Origins) back into the Entry Portal at z = 0;
+            // keep z <= MOBILE_POST_PORTAL_MAX_Z (-14.5) and compensate remaining framing via FOV.
+            if story_s.pos.z < 0.0 && rel_dir.z > 1e-4 {
+                let z_cap = std.f32.max(MOBILE_POST_PORTAL_MAX_Z, story_s.pos.z)
+                let max_safe_dist = std.f32.max(rel_dist, (z_cap - story_s.look.z) / rel_dir.z)
+                if applied_dist > max_safe_dist {
+                    applied_dist = max_safe_dist
+                    applied_lift = desired_lift * (applied_dist / std.f32.max(1.0, desired_dist))
+                    let base_mob_fov = story_s.fov_deg + 8.5 * mobile_factor * stop_mode
+                    let base_tan = std.f32.tan(base_mob_fov * 0.5 * DEG_TO_RAD)
+                    let comp_ratio = desired_dist / std.f32.max(1.0, applied_dist)
+                    let comp_fov = 2.0 * std.f32.atan(base_tan * comp_ratio) / DEG_TO_RAD
+                    fov_comp_deg = std.f32.max(0.0, comp_fov - base_mob_fov) * sanctuary_w
+                }
+            }
+
+            story_pos = story_s.look
+                .add(rel_dir.scale(applied_dist))
+                .add(math.Vec3.new(0.0, applied_lift, 0.0))
+
+            let center_w = portrait_t * mobile_factor * sanc_w * 0.55
+            story_look = math.Vec3.new(
+                std.f32.lerp(story_s.look.x, nearest_spec.position.x, center_w),
+                story_s.look.y - 2.2 * portrait_t * mobile_factor * sanc_w,
+                std.f32.lerp(story_s.look.z, nearest_spec.position.z, center_w),
+            )
+        }
+    }
+
     let cam_pos = story_pos.lerp(chase.pos, fly_blend)
     let cam_look = story_look.lerp(chase.look, fly_blend)
     let cam_up = story_s.up.lerp(chase.up, fly_blend)
@@ -1733,24 +1875,17 @@ pub fn step_unified_flight(
     }
 
     // 11. Smooth FOV damping, projection, & CSS logical px_scale
+    let max_mob_fov: f32 = if fov_comp_deg > 0.001 { 68.5 } else { 64.0 }
+    let target_fov_deg = std.f32.min(
+        max_mob_fov,
+        story_s.fov_deg + 8.5 * mobile_factor * stop_mode + fov_comp_deg,
+    )
     if reduced_motion || state.current_fov_deg <= 1.0 {
-        state.current_fov_deg = story_s.fov_deg
+        state.current_fov_deg = target_fov_deg
     } else {
-        state.current_fov_deg = ot_damp(state.current_fov_deg, story_s.fov_deg, 8.5, dt)
+        state.current_fov_deg = ot_damp(state.current_fov_deg, target_fov_deg, 8.5, dt)
     }
     let fov_y_rad = std.f32.clamp(state.current_fov_deg, 32.0, 75.0) * DEG_TO_RAD
-
-    let vw = if std.f32.is_finite(input.viewport_width) && input.viewport_width > 1.0 {
-        input.viewport_width
-    } else {
-        1280.0
-    }
-    let vh = if std.f32.is_finite(input.viewport_height) && input.viewport_height > 1.0 {
-        input.viewport_height
-    } else {
-        720.0
-    }
-    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
 
     let view_matrix = math.Mat4.look_to_rh(cam_pos, final_fwd, final_up)
     let proj_matrix = math.Mat4.perspective_rh_no(fov_y_rad, aspect, CAMERA_Z_NEAR, CAMERA_Z_FAR)
@@ -1835,6 +1970,7 @@ pub fn step_unified_flight(
         active_act: state.active_act,
         ray_origin: ray_origin,
         ray_dir: ray_dir,
+        mobile_factor: mobile_factor,
     }
 }
 

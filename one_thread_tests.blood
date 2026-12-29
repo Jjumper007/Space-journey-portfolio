@@ -521,3 +521,164 @@ test "Full round-trip Entry Corridor -> DataHelper -> Entry Corridor journey per
     assert plan.dynamic_stroke_count <= MAX_DYNAMIC_STROKES
     assert std.f32.is_finite(plan.timeline_progress)
 }
+
+test "Glider launches smoothly from Entry Corridor start without teleporting behind camera" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // Frame 0 at t == 0: Glider starts centered in front of camera at ENTRY_START (0, 1.4, 36)
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert ot_approx(engine.glider.position.x, ENTRY_START_X, 1e-4)
+    assert ot_approx(engine.glider.position.y, ENTRY_START_Y, 1e-4)
+    assert ot_approx(engine.glider.position.z, ENTRY_START_Z, 1e-4)
+    assert engine.glider.position.z < plan.camera_pos_fov[2u64] - 5.0
+
+    // Dismiss intro and step finely across 0.0 -> 0.0004 -> 0.0006 -> 0.002 -> 0.015 -> 0.04 and back to 0.0
+    let prev_pos = engine.glider.position
+    let t_sec: f32 = dt
+    for i in 0u32..80u32 {
+        let delta: f32 = if i < 40u32 { 0.001 } else { -0.001 }
+        assert ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1280.0,
+                viewport_height: 720.0,
+                scroll_delta: delta,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        t_sec += dt
+        let cam_z = plan.camera_pos_fov[2u64]
+        assert engine.glider.position.z < cam_z - 5.0
+        assert engine.glider.position.sub(prev_pos).length() < 1.5
+        prev_pos = engine.glider.position
+    }
+    assert ot_approx(engine.glider.position.z, ENTRY_START_Z, 0.05)
+}
+
+test "Mobile stop mode pulls camera much further back from Glider and all 7 Sanctuaries with zero heap allocations" {
+    let eng_desk = EngineState {}
+    let eng_mob = EngineState {}
+    reset_engine_state(mut eng_desk)
+    reset_engine_state(mut eng_mob)
+    eng_desk.initialized = 1u32
+    eng_mob.initialized = 1u32
+
+    let plan_desk = FramePlan {}
+    let plan_mob = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dyn_sl = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. Stop 0 (t == 0): mobile camera sits >= 1.9x further behind Glider than desktop
+    assert ignition_frame(
+        mut eng_desk,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan_desk,
+        mut dyn_sl,
+    ) == 1u32
+    assert ignition_frame(
+        mut eng_mob,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            viewport_width: 390.0,
+            viewport_height: 844.0,
+            guard_flags: GUARD_COARSE_POINTER | GUARD_REDUCED_MOTION,
+        },
+        mut plan_mob,
+        mut dyn_sl,
+    ) == 1u32
+
+    let desk_cam0 = math.Vec3.new(plan_desk.camera_pos_fov[0u64], plan_desk.camera_pos_fov[1u64], plan_desk.camera_pos_fov[2u64])
+    let mob_cam0 = math.Vec3.new(plan_mob.camera_pos_fov[0u64], plan_mob.camera_pos_fov[1u64], plan_mob.camera_pos_fov[2u64])
+    let desk_glider_dist = desk_cam0.sub(eng_desk.glider.position).length()
+    let mob_glider_dist = mob_cam0.sub(eng_mob.glider.position).length()
+    assert mob_glider_dist >= desk_glider_dist * 1.9
+
+    // 2. All 7 Sanctuary stops (Acts 0..2): mobile camera pulls back >= 1.75x and stays < 78.0u (graph/light safe) with 0 allocs
+    let allocs_before = std.perf.heap_allocs()
+    let checks_ok = run_zero_alloc_journey() {
+        let ok: u32 = 0u32
+        for sid in 0u32..MAX_SANCTUARIES {
+            let spec = sanctuary_fan_spec(sid)
+            for act in 0u32..3u32 {
+                let t_act = get_sanctuary_act_timeline_center(sid, act)
+                let delta_d = t_act - eng_desk.flight.timeline_target
+                let delta_m = t_act - eng_mob.flight.timeline_target
+                let _ = ignition_frame(
+                    mut eng_desk,
+                    FrameInput {
+                        time_sec: 1.0,
+                        dt_sec: dt,
+                        viewport_width: 1280.0,
+                        viewport_height: 720.0,
+                        scroll_delta: delta_d,
+                        guard_flags: GUARD_REDUCED_MOTION,
+                    },
+                    mut plan_desk,
+                    mut dyn_sl,
+                )
+                let _ = ignition_frame(
+                    mut eng_mob,
+                    FrameInput {
+                        time_sec: 1.0,
+                        dt_sec: dt,
+                        viewport_width: 390.0,
+                        viewport_height: 844.0,
+                        scroll_delta: delta_m,
+                        guard_flags: GUARD_COARSE_POINTER | GUARD_REDUCED_MOTION,
+                    },
+                    mut plan_mob,
+                    mut dyn_sl,
+                )
+
+                let pose = compute_sanctuary_act_camera_pose(sid, act, 0.0)
+                let d_cam = math.Vec3.new(plan_desk.camera_pos_fov[0u64], plan_desk.camera_pos_fov[1u64], plan_desk.camera_pos_fov[2u64])
+                let m_cam = math.Vec3.new(plan_mob.camera_pos_fov[0u64], plan_mob.camera_pos_fov[1u64], plan_mob.camera_pos_fov[2u64])
+                let d_dist = d_cam.sub(pose.target).length()
+                let m_dist = m_cam.sub(pose.target).length()
+                let m_sanc_dist = m_cam.sub(spec.position).length()
+                let d_opt = d_dist * std.f32.tan(plan_desk.camera_pos_fov[3u64] * 0.5)
+                let m_opt = m_dist * std.f32.tan(plan_mob.camera_pos_fov[3u64] * 0.5)
+                if sid == SANCTUARY_ID_ORIGINS {
+                    assert m_cam.z <= -14.0
+                    assert m_dist >= d_dist * 1.18
+                } else {
+                    assert m_dist >= d_dist * 1.75
+                }
+                assert m_opt >= d_opt * 1.85
+                assert m_sanc_dist < 78.0
+                ok += 1u32
+            }
+        }
+        ok
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert checks_ok == 21u32
+}

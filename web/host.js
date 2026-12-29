@@ -3142,7 +3142,6 @@ async function boot() {
   let pointerMaxTravelPx = 0
   let lastHoveredTargetId = 0
   const activeTouches = new Map()
-  let touchSingleMode = 'scroll' // 'scroll' in Entry Corridor, 'look' in Open Exploration
   let twoFingerPrevY = null
   let lastNavPhase = NAV_PHASE_ENTRY_CORRIDOR
 
@@ -3329,17 +3328,15 @@ async function boot() {
     pointerActive = 1
 
     if (e.pointerType === 'touch') {
-      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY })
-      canvas.setPointerCapture?.(e.pointerId)
-      if (activeTouches.size === 1) {
-        touchSingleMode = lastNavPhase === NAV_PHASE_ENTRY_CORRIDOR ? 'scroll' : 'look'
-        isDragging = touchSingleMode === 'look' ? 1 : 0
-        twoFingerPrevY = null
-      } else {
-        // 2+ fingers: switch cleanly to two-finger vertical scroll in any phase
-        isDragging = 0
-        twoFingerPrevY = getTouchCentroidY()
-      }
+      activeTouches.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        downX: e.clientX,
+        downY: e.clientY,
+        maxTravel: 0,
+      })
+      isDragging = activeMousePointerId !== null ? 1 : 0
+      twoFingerPrevY = activeTouches.size >= 2 ? getTouchCentroidY() : null
       return
     }
 
@@ -3364,25 +3361,29 @@ async function boot() {
     if (e.pointerType === 'touch') {
       const prev = activeTouches.get(e.pointerId)
       if (!prev) return
-      const dx = (e.clientX - prev.x) * invH
       const dy = (e.clientY - prev.y) * invH
       prev.x = e.clientX
       prev.y = e.clientY
+      const travel = Math.hypot(e.clientX - prev.downX, e.clientY - prev.downY)
+      if (travel > prev.maxTravel) prev.maxTravel = travel
 
-      if (activeTouches.size >= 2) {
-        const avgY = getTouchCentroidY()
-        if (twoFingerPrevY !== null) {
-          applyVirtualScrollDelta(-(avgY - twoFingerPrevY) * invH * 2.2)
+      isDragging = activeMousePointerId !== null ? 1 : 0
+
+      // Trusted touch drags scroll natively via touch-action: pan-y -> #scroll-track -> window 'scroll'
+      // (zero double-counting and no freecam drag-look on mobile); untrusted synthetic touch events
+      // still drive virtual scroll cleanly.
+      if (!e.isTrusted) {
+        if (activeTouches.size >= 2) {
+          const avgY = getTouchCentroidY()
+          if (twoFingerPrevY !== null) {
+            applyVirtualScrollDelta(-(avgY - twoFingerPrevY) * invH * 2.2)
+          }
+          twoFingerPrevY = avgY
+        } else {
+          applyVirtualScrollDelta(-dy * 1.8)
         }
-        twoFingerPrevY = avgY
-        isDragging = 0
-      } else if (touchSingleMode === 'scroll') {
-        applyVirtualScrollDelta(-dy * 1.8)
-        isDragging = 0
-      } else {
-        pendingDragX += dx
-        pendingDragY += dy
-        isDragging = 1
+      } else if (activeTouches.size >= 2) {
+        twoFingerPrevY = getTouchCentroidY()
       }
       return
     }
@@ -3391,7 +3392,7 @@ async function boot() {
       // Guard against missed pointerup outside the window
       if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
         activeMousePointerId = null
-        isDragging = activeTouches.size === 1 && touchSingleMode === 'look' ? 1 : 0
+        isDragging = 0
         return
       }
       const dx = (e.clientX - lastMouseX) * invH
@@ -3407,21 +3408,37 @@ async function boot() {
 
   const endPointer = (e) => {
     if (e.pointerType === 'touch' || activeTouches.has(e.pointerId)) {
+      const touchInfo = activeTouches.get(e.pointerId)
+      const wasSingleTouch = activeTouches.size === 1
       activeTouches.delete(e.pointerId)
       if (activeTouches.size >= 2) {
         twoFingerPrevY = getTouchCentroidY()
-        isDragging = 0
-      } else if (activeTouches.size === 1) {
-        twoFingerPrevY = null
-        touchSingleMode = lastNavPhase === NAV_PHASE_ENTRY_CORRIDOR ? 'scroll' : 'look'
-        isDragging = touchSingleMode === 'look' ? 1 : 0
       } else {
         twoFingerPrevY = null
-        if (activeMousePointerId === null) {
-          isDragging = 0
+        let didTap3d = false
+        if (
+          e.type === 'pointerup' &&
+          wasSingleTouch &&
+          touchInfo &&
+          (!editorial || editorial.getIntroDismissed())
+        ) {
+          const finalTravel = Math.max(
+            touchInfo.maxTravel,
+            Math.hypot(e.clientX - touchInfo.downX, e.clientY - touchInfo.downY)
+          )
+          if (finalTravel < POINTER_CLICK_MAX_TRAVEL_PX) {
+            pointerNdcX = (e.clientX / viewportW) * 2 - 1
+            pointerNdcY = -(e.clientY / viewportH) * 2 + 1
+            pointerActive = 1
+            enqueueAction(ACTION_POINTER_CLICK_3D, 0)
+            didTap3d = true
+          }
+        }
+        if (!didTap3d && activeTouches.size === 0 && activeMousePointerId === null) {
           pointerActive = 0
         }
       }
+      isDragging = activeMousePointerId !== null ? 1 : 0
     }
     if (e.pointerId === activeMousePointerId) {
       if (e.type === 'pointerup' && e.button === 0) {
@@ -3440,7 +3457,7 @@ async function boot() {
         }
       }
       activeMousePointerId = null
-      isDragging = activeTouches.size === 1 && touchSingleMode === 'look' ? 1 : 0
+      isDragging = 0
     }
   }
   canvas.addEventListener('pointerup', endPointer)
