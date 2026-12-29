@@ -4,13 +4,15 @@ namespace painted_ignition
 // for the Painted Ignition painterly renderer:
 // - Half-res RG8 Brush Tip gradient texture + pre-baked weave/paper slopes
 // - Dual 6x2 and 2x1 brushstroke strip meshes
+// - Arc-length parameterized One Thread spline, 900-segment plucked ribbon & 580-stroke sheath
+// - Painterly Explorer Glider with curvature banking, Sanctuary berthing, dynamic wake trails & motes, and harmonic pulse
+// - All 8 Sanctuary Palettes + 7 low-luminance painterly Silhouette Cushions
 // - Exact 6-plane frustum culling and Entry Portal iris-cone culling
 // - Streamed Sanctuary slice descriptor registration (0 static vertex duplication in WASM)
-// - Fixed pre-allocated dynamic stroke slice (512) and pass-through 3D quad array (192)
 // - Strictly zero JS imports and @budget(max_heap_allocs: 0) on ignition_frame.
 
 priv const CORRIDOR_OPACITY_CULL_EPS: f32 = 0.005
-priv const REGISTERED_BATCH_COUNT: u32 = 14u32
+priv const REGISTERED_BATCH_COUNT: u32 = 29u32
 
 @repr(C) @derive(Copy)
 pub struct EngineState {
@@ -18,7 +20,10 @@ pub struct EngineState {
     pub portal_slots: EntryPortalBatchSlots = EntryPortalBatchSlots {}
     pub corridor_solid_slot: BatchSlice = BatchSlice {}
     pub corridor_glow_slot: BatchSlice = BatchSlice {}
-    pub static_slice_firsts: [u32; 16] = [0u32; 16]
+    pub thread_sheath_slots: OneThreadSheathSlots = OneThreadSheathSlots {}
+    pub glider_slots: GliderBatchSlots = GliderBatchSlots {}
+    pub cushion_slots: SilhouetteCushionSlots = SilhouetteCushionSlots {}
+    pub static_slice_firsts: [u32; 32] = [0u32; 32]
     pub registered_batch_count: u32 = 0u32
     pub total_stroke_count: u32 = 0u32
     pub frame_index: u32 = 0u32
@@ -31,6 +36,11 @@ pub struct EngineState {
     pub sanctuary_awaken_time: [f32; 7] = [0.0; 7]
     pub camera: CameraFlightState = CameraFlightState {}
     pub paint_style: PaintStyleRuntime = PaintStyleRuntime {}
+    pub one_thread: OneThreadCurve = OneThreadCurve {}
+    pub story: PortfolioStory = PortfolioStory {}
+    pub flight: UnifiedFlightState = UnifiedFlightState {}
+    pub glider: GliderRuntime = GliderRuntime {}
+    pub atmosphere: AtmosphereState = AtmosphereState {}
     pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
 }
 
@@ -60,7 +70,10 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.portal_slots = EntryPortalBatchSlots {}
     engine.corridor_solid_slot = BatchSlice {}
     engine.corridor_glow_slot = BatchSlice {}
-    engine.static_slice_firsts = [0u32; 16]
+    engine.thread_sheath_slots = OneThreadSheathSlots {}
+    engine.glider_slots = GliderBatchSlots {}
+    engine.cushion_slots = SilhouetteCushionSlots {}
+    engine.static_slice_firsts = [0u32; 32]
     engine.registered_batch_count = 0u32
     engine.total_stroke_count = 0u32
     engine.frame_index = 0u32
@@ -73,7 +86,12 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.sanctuary_awaken_time = [0.0; 7]
     engine.camera = CameraFlightState.new()
     engine.paint_style = PaintStyleRuntime.new()
+    engine.flight = UnifiedFlightState {}
+    engine.atmosphere = AtmosphereState {}
     engine.sanctuaries = [SanctuaryDesc {}; 7]
+    init_one_thread_curve(mut engine.one_thread)
+    init_portfolio_story(engine.one_thread, mut engine.story)
+    init_glider_runtime(mut engine.glider)
 }
 
 priv fn zero_manifest_error(mut manifest: InitManifest) {
@@ -210,9 +228,31 @@ pub fn ignition_dynamic_strokes_bytes() -> u32 {
     MAX_DYNAMIC_STROKE_BYTES
 }
 
+@export("ignition_thread_ribbon_vert_floats")
+pub fn ignition_thread_ribbon_vert_floats() -> u32 {
+    ONE_THREAD_RIBBON_VERT_FLOATS
+}
+
+@export("ignition_thread_ribbon_index_count")
+pub fn ignition_thread_ribbon_index_count() -> u32 {
+    ONE_THREAD_RIBBON_INDEX_COUNT
+}
+
+@export("ignition_build_thread_ribbon")
+pub fn ignition_build_thread_ribbon(
+    engine: EngineState,
+    mut out_verts: [f32],
+    mut out_indices: [u16],
+) -> u32 {
+    if engine.one_thread.initialized == 0u32 {
+        return 0u32
+    }
+    build_one_thread_ribbon_into(engine.one_thread, mut out_verts, mut out_indices)
+}
+
 @export("ignition_registered_slice_first")
 pub fn ignition_registered_slice_first(engine: EngineState, slice_idx: u32) -> u32 {
-    if slice_idx >= engine.registered_batch_count || slice_idx >= 16u32 {
+    if slice_idx >= engine.registered_batch_count || slice_idx >= 32u32 {
         return 0u32
     }
     engine.static_slice_firsts[slice_idx.to_u64()]
@@ -260,34 +300,34 @@ pub fn ignition_init(
     generate_stroke_strip_mesh_into(mut strip_verts, mut strip_indices)
     generate_stroke_strip_lod_mesh_into(mut strip_lod_verts, mut strip_lod_indices)
 
-    // Build all 14 Entry Portal Universe Stroke Cloud buffers:
+    // Build all 29 static Stroke Cloud slices:
     //   1. Dual-Threshold Painted Sky Dome + Celestial Bodies (7 batches)
     //   2. Entry Corridor 16 marker stones + drifting wayfinding wisps (2 batches)
     //   3. Entry Portal Anchor Monoliths, Event Horizon, Plasma, Alignment Beams (5 batches)
+    //   4. One Thread Bristle Sheath: +Z corridor & -Z inner universe (2 batches)
+    //   5. Explorer Glider: hull solid, hull glow, portal streams, 3 harmonic pulse slices (6 batches)
+    //   6. Sanctuary Silhouette Cushions behind all 7 Sanctuaries (7 batches)
     let sky_bufs = build_sky_and_celestial_buffers()
     let corridor = build_entry_corridor_cloud()
     let portal = build_entry_portal_cloud()
 
-    let sky_count: u64 = sky_bufs.exterior_solid.count.to_u64()
+    let capacity_strokes: u64 = strokes.len() / STROKE_FLOATS.to_u64()
+    let base_needed: u64 = sky_bufs.exterior_solid.count.to_u64()
         + sky_bufs.exterior_additive.count.to_u64()
         + sky_bufs.corridor_wisps_additive.count.to_u64()
         + sky_bufs.inner_solid.count.to_u64()
         + sky_bufs.inner_additive.count.to_u64()
         + sky_bufs.celestial_solid.count.to_u64()
         + sky_bufs.celestial_additive.count.to_u64()
-    let corridor_count: u64 = corridor.solid_strokes.count.to_u64()
+        + corridor.solid_strokes.count.to_u64()
         + corridor.glow_strokes.count.to_u64()
-    let portal_count: u64 = portal.monolith_solid.count.to_u64()
+        + portal.monolith_solid.count.to_u64()
         + portal.vortex_solid.count.to_u64()
         + portal.vortex_additive.count.to_u64()
         + portal.rim_plasma_additive.count.to_u64()
         + portal.alignment_beams_additive.count.to_u64()
-    let total_needed: u64 = sky_count + corridor_count + portal_count
 
-    if total_needed == 0u64
-        || total_needed > MAX_STROKES.to_u64()
-        || strokes.len() < total_needed * STROKE_FLOATS.to_u64()
-    {
+    if base_needed == 0u64 || base_needed + 4000u64 > capacity_strokes || base_needed + 4000u64 > MAX_STROKES.to_u64() {
         zero_manifest_error(mut manifest)
         return 0u32
     }
@@ -296,8 +336,11 @@ pub fn ignition_init(
     let (corridor_solid_slot, c2) = pack_corridor_slice(corridor.solid_strokes, mut strokes, c1)
     let (corridor_glow_slot, c3) = pack_corridor_slice(corridor.glow_strokes, mut strokes, c2)
     let (portal_slots, c4) = register_entry_portal_into_slab(portal, mut strokes, c3)
+    let (thread_sheath_slots, c5) = pack_one_thread_sheath_into_slab(engine.one_thread, mut strokes, c4)
+    let (glider_slots, c6) = pack_glider_into_slab(mut strokes, c5)
+    let (cushion_slots, c7) = pack_silhouette_cushions_into_slab(mut strokes, c6)
 
-    if c4.to_u64() != total_needed {
+    if c7.to_u64() > capacity_strokes || c7 > MAX_STROKES || c7 <= c6 {
         zero_manifest_error(mut manifest)
         return 0u32
     }
@@ -306,6 +349,10 @@ pub fn ignition_init(
     engine.corridor_solid_slot = corridor_solid_slot
     engine.corridor_glow_slot = corridor_glow_slot
     engine.portal_slots = portal_slots
+    engine.thread_sheath_slots = thread_sheath_slots
+    engine.glider_slots = glider_slots
+    engine.cushion_slots = cushion_slots
+
     engine.static_slice_firsts[0u64] = sky_slots.exterior_solid.first_stroke
     engine.static_slice_firsts[1u64] = sky_slots.exterior_additive.first_stroke
     engine.static_slice_firsts[2u64] = sky_slots.corridor_wisps_additive.first_stroke
@@ -320,8 +367,20 @@ pub fn ignition_init(
     engine.static_slice_firsts[11u64] = portal_slots.vortex_additive.first_stroke
     engine.static_slice_firsts[12u64] = portal_slots.rim_plasma_additive.first_stroke
     engine.static_slice_firsts[13u64] = portal_slots.alignment_beams_additive.first_stroke
+    engine.static_slice_firsts[14u64] = thread_sheath_slots.corridor_sheath.first_stroke
+    engine.static_slice_firsts[15u64] = thread_sheath_slots.inner_sheath.first_stroke
+    engine.static_slice_firsts[16u64] = glider_slots.hull_solid.first_stroke
+    engine.static_slice_firsts[17u64] = glider_slots.hull_glow.first_stroke
+    engine.static_slice_firsts[18u64] = glider_slots.portal_streams.first_stroke
+    engine.static_slice_firsts[19u64] = glider_slots.pulse_primary.first_stroke
+    engine.static_slice_firsts[20u64] = glider_slots.pulse_echo.first_stroke
+    engine.static_slice_firsts[21u64] = glider_slots.pulse_motes.first_stroke
+    for sid in 0u64..7u64 {
+        engine.static_slice_firsts[22u64 + sid] = cushion_slots.slices[sid].first_stroke
+    }
+
     engine.registered_batch_count = REGISTERED_BATCH_COUNT
-    engine.total_stroke_count = c4
+    engine.total_stroke_count = c7
     engine.quality_tier = quality_tier
     engine.initial_style_id = initial_style_id
     engine.paint_style = PaintStyleRuntime.with_style(initial_style_id)
@@ -403,42 +462,6 @@ pub fn ignition_register_sanctuary(
     1u32
 }
 
-priv fn apply_threshold_atmosphere(camera_z: f32, mut plan: FramePlan) -> (math.Vec3, math.Vec3, math.Vec3) {
-    // Smooth Sanctuary Palette transition across the Entry Portal threshold:
-    //   z >= +4.0 -> entry-portal palette (warm front-lit corridor & monoliths)
-    //   z <= -8.0 -> origins palette (nocturnal cobalt inner sky & -Z celestial sun)
-    let t = std.f32.smoothstep(4.0, -8.0, camera_z)
-
-    let ep_sun_dir = math.Vec3.new(-0.42, 0.56, 0.71).normalize_or_zero()
-    let orig_sun_dir = math.Vec3.new(-0.48, 0.62, -0.62).normalize_or_zero()
-    let sun_dir = ep_sun_dir.lerp(orig_sun_dir, t).normalize_or_zero()
-
-    let sun_col = hex_to_linear_rgb(0xFF_9658u32, 0.0).lerp(hex_to_linear_rgb(0xFF_BF76u32, 0.0), t)
-    let sky_col = hex_to_linear_rgb(0x26_141Au32, 0.0).lerp(hex_to_linear_rgb(0x20_2B44u32, 0.0), t)
-    let ground_col = hex_to_linear_rgb(0x12_0A0Du32, 0.0).lerp(hex_to_linear_rgb(0x1B_1714u32, 0.0), t)
-    let fog_col = hex_to_linear_rgb(0x19_0C10u32, 0.0).lerp(hex_to_linear_rgb(0x19_1D2Bu32, 0.0), t)
-    let canvas_ground = hex_to_linear_rgb(0x14_0C0Fu32, 0.0).lerp(hex_to_linear_rgb(0x16_1822u32, 0.0), t)
-    let under_dark = hex_to_linear_rgb(0x1B_1416u32, 0.0).lerp(hex_to_linear_rgb(0x20_1E1Cu32, 0.0), t)
-    let under_light = hex_to_linear_rgb(0x4D_3A36u32, 0.0).lerp(hex_to_linear_rgb(0x66_5B4Eu32, 0.0), t)
-    let origins_ray_col = hex_to_linear_rgb(0xFF_AE62u32, 0.0)
-
-    let fog_density = std.f32.lerp(0.0024, 0.0019, t)
-    let fog_height = std.f32.lerp(42.0, 48.0, t)
-
-    plan.sun_dir_pad = [sun_dir.x, sun_dir.y, sun_dir.z, 0.0]
-    plan.sun_color_pad = [sun_col.x, sun_col.y, sun_col.z, 0.0]
-    plan.sky_color_pad = [sky_col.x, sky_col.y, sky_col.z, 1.0]
-    plan.ground_color_pad = [ground_col.x, ground_col.y, ground_col.z, 0.0]
-    plan.fog_color_density = [fog_col.x, fog_col.y, fog_col.z, fog_density]
-    plan.under_dark_fog_h = [under_dark.x, under_dark.y, under_dark.z, fog_height]
-    plan.under_light_pad = [under_light.x, under_light.y, under_light.z, 0.0]
-    plan.post_fx_extra[1u64] = 0.0
-    plan.post_fx_extra[2u64] = 0.0
-    plan.post_fx_extra[3u64] = 0.0
-
-    (orig_sun_dir, origins_ray_col, canvas_ground)
-}
-
 @budget(max_heap_allocs: 0)
 priv fn step_frame(
     mut engine: EngineState,
@@ -446,23 +469,37 @@ priv fn step_frame(
     mut plan: FramePlan,
     mut dynamic_strokes: [f32],
 ) -> u32 {
-    let _dyn_cap = dynamic_strokes.len()
     let time_sec = std.f32.max(0.0, safe_f32(input.time_sec, engine.last_time_sec))
     let dt_sec = std.f32.clamp(safe_f32(input.dt_sec, 0.0166667), 0.0, 0.1)
     let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
     let active_tier = clamp_quality_tier(input.quality_tier)
     engine.quality_tier = active_tier
 
-    // 1. Step live Paint Style preset runtime (P / 1-5) and reversible first-person camera flight
+    // 1. Step single global Paint Style (P / 1-5; never auto-switched per Sanctuary)
+    //    and unified One Thread scroll timeline + chase/3-act camera choreography + drag-look
     step_paint_style(mut engine.paint_style, input.key_action, dt_sec, reduced_motion)
-    let pose = step_camera_flight(mut engine.camera, input)
+    let flight_frame = step_unified_flight(
+        mut engine.flight,
+        engine.one_thread,
+        engine.story,
+        input,
+    )
+    let pose = flight_frame.camera_pose
 
     engine.last_time_sec = time_sec
     engine.frame_index += 1u32
 
-    // 2. Populate threshold-blended Sanctuary Palette atmosphere & Entry Portal fiery core point light
-    let (inner_sun_dir, inner_ray_col, canvas_ground) = apply_threshold_atmosphere(pose.position.z, mut plan)
+    // 2. Smoothly blend atmospheric lighting/fog/canvas across all 8 Sanctuary Palettes
+    let (atmos_sun_dir, atmos_ray_col, canvas_ground) = step_sanctuary_atmosphere(
+        mut engine.atmosphere,
+        pose.position,
+        flight_frame.active_sanctuary_id,
+        dt_sec,
+        reduced_motion,
+        mut plan,
+    )
 
+    // Clear point lights 0..7 and populate Slot 0 (Entry Portal core)
     for i in 0u64..32u64 {
         plan.point_light_pos[i] = 0.0
         plan.point_light_col[i] = 0.0
@@ -481,53 +518,67 @@ priv fn step_frame(
     plan.point_light_col[2u64] = portal_light_col.z
     plan.point_light_col[3u64] = portal_light_col.w
 
-    // 3. Project crepuscular light shafts (Entry Portal core [0,0,0] on z > 2.0 -> inner -Z Origins sun on z <= 2.0)
-    //    and write active Paint Style + Bloom + Light Shafts BEFORE write_camera_to_frame_plan
-    //    so composite_style[4] (weave_scale) scales camera-tracking weave_offset cleanly.
+    // 3. Project crepuscular light shafts and write global Paint Style + PostFX BEFORE camera weave offset
     let view_proj = pose.proj_matrix.mul(pose.view_matrix)
     let shafts = compute_light_shaft_projection(
         pose.position,
         pose.forward,
         view_proj,
-        inner_sun_dir,
-        inner_ray_col,
+        atmos_sun_dir,
+        atmos_ray_col,
         pose.threshold.iris_progress,
     )
     write_paint_style_and_post_fx_to_plan(engine.paint_style, shafts, true, true, mut plan)
 
-    // Gently blend uncovered uCanvas ground with threshold atmosphere (preserving warm cold-press paper in Watercolour)
+    // Blend uncovered uCanvas ground with blended Sanctuary Palette (preserving warm cold-press paper in Watercolour)
     let warm_paper = plan.composite_style[13u64]
     let canvas_mix = 0.55 * (1.0 - warm_paper * 0.72)
     plan.composite_style[0u64] = plan.composite_style[0u64] * (1.0 - canvas_mix) + canvas_ground.x * canvas_mix
     plan.composite_style[1u64] = plan.composite_style[1u64] * (1.0 - canvas_mix) + canvas_ground.y * canvas_mix
     plan.composite_style[2u64] = plan.composite_style[2u64] * (1.0 - canvas_mix) + canvas_ground.z * canvas_mix
 
-    // 4. Write camera matrices, px_scale, pointer uniforms, threshold metrics, navigation_phase, and weave offset
-    write_camera_to_frame_plan(engine.camera, pose, time_sec, mut plan)
+    // 4. Write camera matrices, threshold metrics, timeline progress, active sanctuary/act, and One Thread ribbon uniforms
+    write_unified_flight_to_frame_plan(
+        engine.flight,
+        engine.one_thread,
+        flight_frame,
+        time_sec,
+        mut plan,
+    )
 
-    // 5. Populate v2 header control fields (clean defaults ready for Tickets 02-10)
+    // 5. Populate remaining v2 header control fields
     plan.batch_count = 0u32
     plan.dynamic_stroke_count = 0u32
     plan.pass_through_quad_count = 0u32
-    plan.active_sanctuary_index = 0u32
-    plan.active_act = 0u32
     plan.clean_canvas_active = 0u32
     plan.hovered_target_id = 0u32
     plan.active_case_or_mode = 0u32
     plan.shot_ready = 0u32
     plan.audio_flags = 0u32
-    plan.timeline_progress = engine.camera.scroll_progress
     plan.intro_dismiss_progress = 1.0
     plan.quality_tier = active_tier
     plan.ray_step_count = if active_tier == QUALITY_TIER_HIGH { 16u32 } else { 12u32 }
     plan.reserved_hdr = [0u32; 4]
 
-    // 6. Emit ordered DrawBatch commands and apply exact 6-plane frustum + portal-cone culling
+    // 6. Emit ordered DrawBatch commands (Sky -> Cushions -> Corridor -> Portal -> One Thread Sheath -> Glider)
+    //    and apply exact 6-plane frustum + Entry Portal iris-cone culling
     if engine.initialized != 0u32 {
         write_sky_and_celestial_batches(
             engine.sky_slots,
             pose.position,
             pose.threshold.aperture_world_radius,
+            mut plan,
+        )
+
+        let wash_amt = plan.stroke_style[6u64]
+        write_silhouette_cushion_batches(
+            engine.cushion_slots,
+            mut engine.atmosphere,
+            pose.position,
+            pose.threshold.aperture_world_radius,
+            flight_frame.active_sanctuary_id,
+            wash_amt,
+            dt_sec,
             mut plan,
         )
 
@@ -561,6 +612,26 @@ priv fn step_frame(
                 corridor_glow_op,
             )
         }
+
+        write_one_thread_sheath_batches(
+            engine.thread_sheath_slots,
+            engine.flight.focus_dim,
+            pose.position.z,
+            pose.threshold.aperture_world_radius,
+            mut plan,
+        )
+
+        step_glider_and_emit(
+            mut engine.glider,
+            engine.glider_slots,
+            engine.flight,
+            flight_frame,
+            input,
+            time_sec,
+            dt_sec,
+            mut dynamic_strokes,
+            mut plan,
+        )
 
         cull_frame_plan_batches(
             view_proj,

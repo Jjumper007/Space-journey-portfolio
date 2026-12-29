@@ -1,0 +1,1906 @@
+namespace painted_ignition
+
+// Arc-length parameterized One Thread centripetal Catmull-Rom flight spline,
+// parallel-transport frames, 14-segment reversible unified scroll timeline,
+// 44-keyframe PCHIP+Catmull-Rom PortfolioStory, 900-segment plucked ribbon mesh,
+// 580-stroke bristle sheath, and seamless chase + 3-act + post-portal drag-look camera.
+
+pub const ONE_THREAD_WAYPOINT_COUNT: u32 = 20u32
+pub const ONE_THREAD_LUT_SAMPLES: u32 = 256u32
+pub const ONE_THREAD_LUT_LEN: u32 = 257u32 // ONE_THREAD_LUT_SAMPLES + 1
+
+pub const ONE_THREAD_RIBBON_SEGMENTS: u32 = 900u32
+pub const ONE_THREAD_RIBBON_VERT_COUNT: u32 = 1802u32 // 2 * (900 + 1)
+pub const ONE_THREAD_RIBBON_VERT_STRIDE_FLOATS: u32 = 9u32 // [pos(3), tan(3), side, arc_l, arc_u]
+pub const ONE_THREAD_RIBBON_VERT_FLOATS: u32 = 16_218u32 // 1802 * 9
+pub const ONE_THREAD_RIBBON_INDEX_COUNT: u32 = 5400u32 // 900 * 6
+
+pub const TIMELINE_SEGMENT_COUNT: u32 = 14u32
+pub const STORY_KEYFRAME_COUNT: u32 = 44u32
+
+// Unified scroll timeline weights (14 alternating travel + 3-act sanctuary segments)
+pub const ENTRY_CORRIDOR_WEIGHT: f32 = 1.15
+pub const TRAVEL_WEIGHT: f32 = 1.0
+pub const SANCTUARY_ACT_WEIGHT: f32 = 0.42
+pub const SANCTUARY_SPAN_WEIGHT: f32 = 1.26 // 3 * 0.42
+pub const TIMELINE_TOTAL_WEIGHT: f32 = 15.97 // 1.15 + 6 * 1.0 + 7 * 1.26
+pub const ACT_BOUNDARY_HYSTERESIS: f32 = 0.02
+
+// Speed limiter constants (threadFlightMath.js)
+pub const MAX_TIMELINE_SPEED_CORRIDOR: f32 = 0.046
+pub const MAX_TIMELINE_SPEED_TRAVEL: f32 = 0.044
+pub const MAX_TIMELINE_SPEED_SANCTUARY: f32 = 0.115
+pub const MAX_TIMELINE_SPEED_JUMP: f32 = 0.42
+pub const MAX_THREAD_WORLD_SPEED: f32 = 105.0
+
+// FrameInput action_code values for flight & Glider interaction
+pub const ACTION_NONE: u32 = 0u32
+pub const ACTION_TRIGGER_PULSE: u32 = 1u32
+pub const ACTION_JUMP_STOP: u32 = 2u32 // action_arg = tour_stop (0..7)
+pub const ACTION_JUMP_TIMELINE_MILLI: u32 = 3u32 // action_arg = 0..1000 -> t in [0, 1]
+pub const ACTION_STEP_STOP: u32 = 4u32 // action_arg = 0 (prev) | 1 (next)
+
+priv const STORY_PAR_CLOSEUP: f32 = 0.35
+priv const STORY_PAR_DEFAULT: f32 = 0.65
+priv const ONE_THREAD_RADIUS: f32 = 0.085
+priv const ONE_THREAD_MIN_PX: f32 = 0.0013
+priv const ONE_THREAD_FOCUS_DIM_FOCUSED: f32 = 0.38
+priv const ONE_THREAD_SHEATH_OPACITY: f32 = 0.52
+
+@repr(C) @derive(Copy)
+pub struct ThreadFrame {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub tangent: math.Vec3 = math.Vec3.NEG_Z
+    pub up: math.Vec3 = math.Vec3.Y
+    pub side: math.Vec3 = math.Vec3.X
+}
+
+@repr(C) @derive(Copy)
+pub struct ChasePose {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub look: math.Vec3 = math.Vec3.NEG_Z
+    pub up: math.Vec3 = math.Vec3.Y
+    pub rider: math.Vec3 = math.Vec3.ZERO
+}
+
+@repr(C) @derive(Copy)
+pub struct TimelineSample {
+    pub segment_index: u32 = 0u32
+    pub is_sanctuary: u32 = 0u32
+    pub sanctuary_id: u32 = SANCTUARY_NONE
+    pub act_index: u32 = 0u32
+    pub tour_stop: u32 = TOUR_STOP_ENTRY_PORTAL
+    pub seg_start: f32 = 0.0
+    pub seg_end: f32 = 0.07201
+    pub local_progress: f32 = 0.0
+    pub from_stop: u32 = TOUR_STOP_ENTRY_PORTAL
+    pub to_stop: u32 = TOUR_STOP_ORIGINS
+}
+
+@repr(C) @derive(Copy)
+pub struct OneThreadCurve {
+    pub waypoints: [math.Vec3; 20] = [math.Vec3.ZERO; 20]
+    pub arc_u_lut: [f32; 257] = [0.0; 257]
+    pub up_lut: [math.Vec3; 257] = [math.Vec3.Y; 257]
+    pub ctrl_arc_lengths: [f32; 20] = [0.0; 20]
+    pub stop_arc_lengths: [f32; 8] = [0.0; 8]
+    pub portal_arc_length: f32 = 36.0
+    pub total_length: f32 = 960.0
+    pub initialized: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct StoryKeyframe {
+    pub t: f32 = 0.0
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub look: math.Vec3 = math.Vec3.NEG_Z
+    pub up: math.Vec3 = math.Vec3.Y
+    pub fov_deg: f32 = 48.0
+    pub roll_rad: f32 = 0.0
+    pub fly: f32 = 0.0
+    pub par: f32 = 0.65
+    pub arc_l: f32 = 0.0
+    pub back: f32 = 10.8
+    pub lift: f32 = 2.9
+    pub side: f32 = 0.0
+    pub ahead: f32 = 15.0
+    pub look_lift: f32 = 0.45
+    pub hover: f32 = 0.6
+    pub flat: f32 = 0.85
+    pub text_zone_right: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct StorySample {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub look: math.Vec3 = math.Vec3.NEG_Z
+    pub up: math.Vec3 = math.Vec3.Y
+    pub fov_deg: f32 = 48.0
+    pub roll_rad: f32 = 0.0
+    pub fly: f32 = 0.0
+    pub par: f32 = 0.65
+    pub arc_l: f32 = 0.0
+    pub back: f32 = 10.8
+    pub lift: f32 = 2.9
+    pub side: f32 = 0.0
+    pub ahead: f32 = 15.0
+    pub look_lift: f32 = 0.45
+    pub hover: f32 = 0.6
+    pub flat: f32 = 0.85
+    pub text_zone_right: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct PortfolioStory {
+    pub keys: [StoryKeyframe; 44] = [StoryKeyframe {}; 44]
+    pub m_arc_l: [f32; 44] = [0.0; 44]
+    pub m_fly: [f32; 44] = [0.0; 44]
+    pub m_par: [f32; 44] = [0.0; 44]
+    pub m_flat: [f32; 44] = [0.0; 44]
+    pub initialized: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct OneThreadSheathSlots {
+    pub corridor_sheath: BatchSlice = BatchSlice {}
+    pub inner_sheath: BatchSlice = BatchSlice {}
+}
+
+@repr(C) @derive(Copy)
+pub struct UnifiedFlightState {
+    pub timeline_target: f32 = 0.0
+    pub timeline_progress: f32 = 0.0
+    pub timeline_velocity: f32 = 0.0
+    pub jump_active: u32 = 0u32
+    pub active_sanctuary_id: u32 = SANCTUARY_NONE
+    pub active_act: u32 = 0u32
+    pub drag_yaw: f32 = 0.0
+    pub drag_pitch: f32 = 0.0
+    pub prev_heading_yaw: f32 = 0.0
+    pub accum_yaw: f32 = 0.0
+    pub yaw_initialized: u32 = 0u32
+    pub ptr_smooth_x: f32 = 0.0
+    pub ptr_smooth_y: f32 = 0.0
+    pub rider_lat: f32 = 0.0
+    pub rider_vert: f32 = 0.6
+    pub rider_initialized: u32 = 0u32
+    pub cursor_active: f32 = 0.0
+    pub cursor_energy: f32 = 0.0
+    pub pluck_arc_l: f32 = 0.0
+    pub focus_dim: f32 = 1.0
+    pub current_fov_deg: f32 = 48.0
+    pub portal_wing_stream_intensity: f32 = 0.0
+    pub pointer: PointerReactivityState = PointerReactivityState {}
+    pub threshold: ThresholdMetrics = ThresholdMetrics {}
+}
+
+@repr(C) @derive(Copy)
+pub struct UnifiedFlightFrame {
+    pub camera_pose: CameraPose = CameraPose {}
+    pub camera_right: math.Vec3 = math.Vec3.X
+    pub story_cam_pos: math.Vec3 = math.Vec3.ZERO
+    pub story_cam_look: math.Vec3 = math.Vec3.NEG_Z
+    pub rider_pos: math.Vec3 = math.Vec3.ZERO
+    pub rider_fwd: math.Vec3 = math.Vec3.NEG_Z
+    pub rider_up: math.Vec3 = math.Vec3.Y
+    pub fly_blend: f32 = 0.0
+    pub curvature_lateral: f32 = 0.0
+    pub curvature_vertical: f32 = 0.0
+    pub lat_vel: f32 = 0.0
+    pub vert_vel: f32 = 0.0
+    pub head_arc_l: f32 = 0.0
+    pub text_zone_right: u32 = 0u32
+    pub active_sanctuary_id: u32 = SANCTUARY_NONE
+    pub active_act: u32 = 0u32
+    pub ray_origin: math.Vec3 = math.Vec3.ZERO
+    pub ray_dir: math.Vec3 = math.Vec3.NEG_Z
+}
+
+priv fn ot_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn ot_wrap_pi(angle: f32) -> f32 {
+    if !std.f32.is_finite(angle) {
+        return 0.0
+    }
+    std.f32.rem_euclid(angle + std.f32.PI, std.f32.TAU) - std.f32.PI
+}
+
+priv fn ot_snap_zero(v: f32, eps: f32) -> f32 {
+    if std.f32.abs(v) < eps { 0.0 } else { v }
+}
+
+priv fn ot_damp(cur: f32, tgt: f32, rate: f32, dt: f32) -> f32 {
+    let cdt = std.f32.clamp(ot_finite(dt, 0.0), 0.0, 0.1)
+    if cdt <= 0.0 {
+        return cur
+    }
+    let next = std.f32.lerp(cur, tgt, 1.0 - std.f32.exp(-rate * cdt))
+    if std.f32.abs(next - tgt) < 0.0001 { tgt } else { next }
+}
+
+// ============================================================================
+// Centripetal Catmull-Rom (alpha = 0.5) Exact Analytic Position & Tangent
+// ============================================================================
+
+priv fn eval_nonuniform_cubic_1d(
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    x3: f32,
+    dt0: f32,
+    dt1: f32,
+    dt2: f32,
+    t: f32,
+) -> (f32, f32) {
+    let t1 = ((x1 - x0) / dt0 - (x2 - x0) / (dt0 + dt1) + (x2 - x1) / dt1) * dt1
+    let t2 = ((x2 - x1) / dt1 - (x3 - x1) / (dt1 + dt2) + (x3 - x2) / dt2) * dt1
+    let c0 = x1
+    let c1 = t1
+    let c2 = -3.0 * x1 + 3.0 * x2 - t2 - 2.0 * t1
+    let c3 = 2.0 * x1 - 2.0 * x2 + t2 + t1
+    let t2_sq = t * t
+    let val = c0 + c1 * t + c2 * t2_sq + c3 * t2_sq * t
+    let deriv = c1 + 2.0 * c2 * t + 3.0 * c3 * t2_sq
+    (val, deriv)
+}
+
+priv fn eval_centripetal_cr_vec3(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    p3: math.Vec3,
+    t: f32,
+) -> (math.Vec3, math.Vec3) {
+    let d0 = std.f32.pow(std.f32.max(p0.sub(p1).length_sq(), 1e-8), 0.25)
+    let d1 = std.f32.pow(std.f32.max(p1.sub(p2).length_sq(), 1e-8), 0.25)
+    let d2 = std.f32.pow(std.f32.max(p2.sub(p3).length_sq(), 1e-8), 0.25)
+
+    let (vx, dx) = eval_nonuniform_cubic_1d(p0.x, p1.x, p2.x, p3.x, d0, d1, d2, t)
+    let (vy, dy) = eval_nonuniform_cubic_1d(p0.y, p1.y, p2.y, p3.y, d0, d1, d2, t)
+    let (vz, dz) = eval_nonuniform_cubic_1d(p0.z, p1.z, p2.z, p3.z, d0, d1, d2, t)
+    (math.Vec3.new(vx, vy, vz), math.Vec3.new(dx, dy, dz))
+}
+
+priv fn eval_waypoints_cr(waypoints: [math.Vec3; 20], u_raw: f32) -> (math.Vec3, math.Vec3) {
+    let u = std.f32.clamp(u_raw, 0.0, 1.0)
+    let seg_f = u * 19.0
+    let seg_i: u64 = if seg_f >= 19.0 { 18u64 } else { seg_f.to_u64() }
+    let local_t = if seg_f >= 19.0 { 1.0 } else { seg_f - seg_i.to_f32() }
+
+    let p1 = waypoints[seg_i]
+    let p2 = waypoints[seg_i + 1u64]
+    let p0 = if seg_i == 0u64 {
+        p1.add(p1.sub(p2))
+    } else {
+        waypoints[seg_i - 1u64]
+    }
+    let p3 = if seg_i + 2u64 >= 20u64 {
+        p2.add(p2.sub(p1))
+    } else {
+        waypoints[seg_i + 2u64]
+    }
+
+    let (pos, deriv) = eval_centripetal_cr_vec3(p0, p1, p2, p3, local_t)
+    let tang = if deriv.length_sq() > 1e-10 {
+        deriv.normalize_or_zero()
+    } else {
+        p2.sub(p1).normalize_or_zero()
+    }
+    (pos, tang)
+}
+
+/// Builds the exact 20 control waypoints of One Thread across Entry Corridor,
+/// Entry Portal, Origins, and the 6-stop Sanctuary Fan + 24u outgoing tangent tail.
+pub fn build_main_flight_waypoints() -> [math.Vec3; 20] {
+    let pts: [math.Vec3; 20] = [math.Vec3.ZERO; 20]
+    let orig = math.Vec3.new(0.0, 0.0, -56.0)
+
+    // Entry Corridor & Entry Portal strictly inline along X = 0
+    pts[0u64] = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
+    pts[1u64] = math.Vec3.new(0.0, 0.9, 14.0)
+    pts[2u64] = math.Vec3.new(0.0, 0.4, 0.0)
+    pts[3u64] = math.Vec3.new(0.0, 0.9, -10.5)
+    pts[4u64] = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS).arrival_position
+
+    // Origins -> Tech right-flank sweep (>= 28u clear of Origins [0, 0, -56])
+    pts[5u64] = math.Vec3.new(24.0, 1.8, -32.0)
+    pts[6u64] = math.Vec3.new(52.0, 0.5, -66.0)
+    pts[7u64] = math.Vec3.new(136.0, -6.8, -148.0)
+    pts[8u64] = sanctuary_fan_spec(SANCTUARY_ID_TECH).arrival_position
+
+    // Downstream Sanctuary Fan inner-arc legs:
+    // tech(2) -> python-ai(3) -> aya(4) -> data-science(5) -> valenhack(6) -> datahelper(7)
+    let wp_cursor: u64 = 9u64
+    for stop_i in 2u32..7u32 {
+        let sid_a = tour_stop_to_sanctuary_id(stop_i)
+        let sid_b = tour_stop_to_sanctuary_id(stop_i + 1u32)
+        let a = sanctuary_fan_spec(sid_a).arrival_position
+        let b = sanctuary_fan_spec(sid_b).arrival_position
+        let mid_x = (a.x + b.x) * 0.5
+        let mid_y = (a.y + b.y) * 0.5 + 3.2
+        let mid_z = (a.z + b.z) * 0.5
+        let pulled = math.Vec3.new(
+            orig.x + (mid_x - orig.x) * 0.9,
+            mid_y,
+            orig.z + (mid_z - orig.z) * 0.9,
+        )
+        pts[wp_cursor] = pulled
+        pts[wp_cursor + 1u64] = b
+        wp_cursor += 2u64
+    }
+
+    // Waypoint 19: 24u outgoing tangent tail past DataHelper
+    let last_spec = sanctuary_fan_spec(SANCTUARY_ID_DATAHELPER)
+    let last_pt = pts[18u64]
+    let prev_pt = pts[17u64]
+    let tail_dir = last_pt.sub(prev_pt).normalize_or_zero()
+    let toward_dot = tail_dir.dot(last_spec.approach_dir)
+    if toward_dot < 0.08 {
+        tail_dir = tail_dir.add(last_spec.approach_dir.scale(0.08 - toward_dot)).normalize_or_zero()
+    }
+    pts[19u64] = last_pt.add(tail_dir.scale(24.0))
+
+    pts
+}
+
+/// Initializes the arc-length lookup table and world-up-stabilized parallel-transport
+/// frames for One Thread (called once during ignition_init).
+pub fn init_one_thread_curve(mut curve: OneThreadCurve) {
+    curve.waypoints = build_main_flight_waypoints()
+
+    // High-resolution arc-length integration across 19 segments (3800 substeps = 200/segment)
+    let sub_per_seg: u32 = 200u32
+    let total_steps: u64 = 19u64 * sub_per_seg.to_u64()
+    let cum_l = Vec.with_capacity<f32>(total_steps + 1u64)
+    cum_l.push(0.0)
+
+    let (prev_p, _) = eval_waypoints_cr(curve.waypoints, 0.0)
+    let accum: f32 = 0.0
+    for i in 1u64..=total_steps {
+        let u = i.to_f32() / total_steps.to_f32()
+        let (p, _) = eval_waypoints_cr(curve.waypoints, u)
+        accum += p.sub(prev_p).length()
+        cum_l.push(accum)
+        prev_p = p
+    }
+    curve.total_length = accum
+
+    // Exact arc lengths at each of the 20 control waypoints
+    for k in 0u64..20u64 {
+        curve.ctrl_arc_lengths[k] = cum_l[k * sub_per_seg.to_u64()]
+    }
+
+    let stop_wp_idx: [u64; 8] = [0u64, 4u64, 8u64, 10u64, 12u64, 14u64, 16u64, 18u64]
+    for s in 0u64..8u64 {
+        curve.stop_arc_lengths[s] = curve.ctrl_arc_lengths[stop_wp_idx[s]]
+    }
+    curve.portal_arc_length = curve.ctrl_arc_lengths[2u64]
+
+    // Invert cum_l monotonically into 257 uniform arc-length samples and build parallel-transport U
+    let scan_idx: u64 = 0u64
+    let u_prev = math.Vec3.Y
+
+    for i in 0u64..ONE_THREAD_LUT_LEN.to_u64() {
+        let target_l = (i.to_f32() / ONE_THREAD_LUT_SAMPLES.to_f32()) * curve.total_length
+        while scan_idx + 1u64 < total_steps && cum_l[scan_idx + 1u64] < target_l {
+            scan_idx += 1u64
+        }
+        let l0 = cum_l[scan_idx]
+        let l1 = cum_l[scan_idx + 1u64]
+        let frac = if l1 - l0 > 1e-6 {
+            std.f32.clamp((target_l - l0) / (l1 - l0), 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let u = (scan_idx.to_f32() + frac) / total_steps.to_f32()
+        curve.arc_u_lut[i] = std.f32.clamp(u, 0.0, 1.0)
+
+        let (_, tang) = eval_waypoints_cr(curve.waypoints, curve.arc_u_lut[i])
+        let up_dot_t = math.Vec3.Y.dot(tang)
+        let horiz_up = math.Vec3.Y.sub(tang.scale(up_dot_t))
+        let h_len = horiz_up.length()
+
+        let u_cur = math.Vec3.Y
+        if i == 0u64 {
+            if h_len > 1e-6 {
+                u_cur = horiz_up.scale(1.0 / h_len)
+            }
+        } else {
+            let proj = u_prev.sub(tang.scale(u_prev.dot(tang)))
+            if proj.length_sq() > 1e-10 {
+                u_cur = proj.normalize_or_zero()
+            } else if h_len > 1e-6 {
+                u_cur = horiz_up.scale(1.0 / h_len)
+            }
+            let stab_w = 0.045 * std.f32.smoothstep(0.12, 0.55, h_len)
+            if h_len > 1e-6 && stab_w > 0.0 {
+                let h_dir = horiz_up.scale(1.0 / h_len)
+                u_cur = u_cur.lerp(h_dir, stab_w)
+            }
+        }
+
+        u_cur = u_cur.sub(tang.scale(u_cur.dot(tang))).normalize_or_zero()
+        if u_cur.length_sq() < 0.5 {
+            u_cur = math.Vec3.Y
+        }
+        curve.up_lut[i] = u_cur
+        u_prev = u_cur
+    }
+
+    curve.initialized = 1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_thread_u_from_l(curve: OneThreadCurve, arc_l: f32) -> f32 {
+    if curve.total_length <= 1e-6 {
+        return 0.0
+    }
+    let cl = std.f32.clamp(ot_finite(arc_l, 0.0), 0.0, curve.total_length)
+    let f = (cl / curve.total_length) * ONE_THREAD_LUT_SAMPLES.to_f32()
+    let i0: u64 = if f >= ONE_THREAD_LUT_SAMPLES.to_f32() {
+        ONE_THREAD_LUT_SAMPLES.to_u64()
+    } else {
+        f.to_u64()
+    }
+    let i1: u64 = if i0 < ONE_THREAD_LUT_SAMPLES.to_u64() { i0 + 1u64 } else { i0 }
+    let a = f - i0.to_f32()
+    std.f32.lerp(curve.arc_u_lut[i0], curve.arc_u_lut[i1], a)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_thread_point_at(curve: OneThreadCurve, arc_l: f32) -> math.Vec3 {
+    let u = one_thread_u_from_l(curve, arc_l)
+    let (pos, _) = eval_waypoints_cr(curve.waypoints, u)
+    pos
+}
+
+/// Evaluates an exact orthonormal parallel-transport `{pos, tangent, up, side}` frame at arc-length `arc_l`.
+@budget(max_heap_allocs: 0)
+pub fn one_thread_frame_at(curve: OneThreadCurve, arc_l: f32) -> ThreadFrame {
+    let cl = std.f32.clamp(ot_finite(arc_l, 0.0), 0.0, curve.total_length)
+    let f = if curve.total_length > 1e-6 {
+        (cl / curve.total_length) * ONE_THREAD_LUT_SAMPLES.to_f32()
+    } else {
+        0.0
+    }
+    let i0: u64 = if f >= ONE_THREAD_LUT_SAMPLES.to_f32() {
+        ONE_THREAD_LUT_SAMPLES.to_u64()
+    } else {
+        f.to_u64()
+    }
+    let i1: u64 = if i0 < ONE_THREAD_LUT_SAMPLES.to_u64() { i0 + 1u64 } else { i0 }
+    let a = f - i0.to_f32()
+    let u = std.f32.lerp(curve.arc_u_lut[i0], curve.arc_u_lut[i1], a)
+    let (pos, tang) = eval_waypoints_cr(curve.waypoints, u)
+
+    let raw_up = curve.up_lut[i0].lerp(curve.up_lut[i1], a)
+    let ortho_up = raw_up.sub(tang.scale(raw_up.dot(tang))).normalize_or_zero()
+    let up = if ortho_up.length_sq() > 0.5 { ortho_up } else { math.Vec3.Y }
+    let side = tang.cross(up).normalize_or_zero()
+
+    ThreadFrame {
+        pos: pos,
+        tangent: tang,
+        up: up,
+        side: side,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_thread_smooth_forward(curve: OneThreadCurve, arc_l: f32, span: f32) -> math.Vec3 {
+    let a = one_thread_point_at(curve, arc_l + span)
+    let b = one_thread_point_at(curve, arc_l - span * 0.6)
+    let d = a.sub(b)
+    if d.length_sq() > 1e-8 {
+        return d.normalize_or_zero()
+    }
+    one_thread_frame_at(curve, arc_l).tangent
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_thread_curvature_at(curve: OneThreadCurve, arc_l: f32, span: f32) -> (f32, f32) {
+    let fwd_plus = one_thread_smooth_forward(curve, arc_l + span, 4.5)
+    let fwd_minus = one_thread_smooth_forward(curve, arc_l - span, 4.5)
+    let dt = fwd_plus.sub(fwd_minus)
+    let frame = one_thread_frame_at(curve, arc_l)
+    (dt.dot(frame.side), dt.dot(frame.up))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_thread_chase(
+    curve: OneThreadCurve,
+    arc_l: f32,
+    back: f32,
+    lift: f32,
+    side: f32,
+    ahead: f32,
+    look_lift: f32,
+    hover: f32,
+    flat: f32,
+    use_rider_override: bool,
+    rider_override: math.Vec3,
+) -> ChasePose {
+    let frame = one_thread_frame_at(curve, arc_l)
+    let fwd = one_thread_smooth_forward(curve, arc_l, 4.5)
+    let rider = frame.pos.add(frame.up.scale(hover))
+    let anchor = if use_rider_override { rider_override } else { rider }
+    let up = frame.up
+
+    let cflat = std.f32.clamp(flat, 0.0, 1.0)
+    if cflat > 0.0 {
+        let horiz = math.Vec3.new(fwd.x, 0.0, fwd.z)
+        if horiz.length_sq() > 1e-8 {
+            fwd = fwd.lerp(horiz.normalize_or_zero(), cflat).normalize_or_zero()
+        }
+        up = up.lerp(math.Vec3.Y, cflat).normalize_or_zero()
+    }
+
+    let cam_pos = anchor
+        .sub(fwd.scale(back))
+        .add(up.scale(lift))
+        .add(frame.side.scale(side))
+    let cam_look = anchor
+        .add(fwd.scale(ahead))
+        .add(up.scale(look_lift))
+
+    ChasePose {
+        pos: cam_pos,
+        look: cam_look,
+        up: up,
+        rider: rider,
+    }
+}
+
+// ============================================================================
+// 14-Segment Unified Scroll Timeline (Monotonic, Reversible, 3-Act Hysteresis)
+// ============================================================================
+
+priv fn segment_weight(seg_idx: u32) -> f32 {
+    if seg_idx == 0u32 {
+        ENTRY_CORRIDOR_WEIGHT
+    } else if (seg_idx & 1u32) == 1u32 {
+        SANCTUARY_SPAN_WEIGHT
+    } else {
+        TRAVEL_WEIGHT
+    }
+}
+
+/// Returns `(seg_start, seg_end)` in normalized `[0, 1]` timeline coordinates for segment `0..13`.
+pub fn timeline_segment_bounds(seg_idx: u32) -> (f32, f32) {
+    let clamped: u32 = if seg_idx >= TIMELINE_SEGMENT_COUNT {
+        TIMELINE_SEGMENT_COUNT - 1u32
+    } else {
+        seg_idx
+    }
+    let acc: f32 = 0.0
+    for i in 0u32..clamped {
+        acc += segment_weight(i)
+    }
+    let start = acc / TIMELINE_TOTAL_WEIGHT
+    let end = if clamped == TIMELINE_SEGMENT_COUNT - 1u32 {
+        1.0
+    } else {
+        (acc + segment_weight(clamped)) / TIMELINE_TOTAL_WEIGHT
+    }
+    (start, end)
+}
+
+/// Returns the canonical normalized timeline center for canonical `sanctuary_id (0..6)` and `act (0..2)`.
+pub fn get_sanctuary_act_timeline_center(sanctuary_id: u32, act_index: u32) -> f32 {
+    let stop = sanctuary_id_to_tour_stop(sanctuary_id)
+    if stop == TOUR_STOP_ENTRY_PORTAL {
+        return 0.0
+    }
+    let seg_idx = (stop - 1u32) * 2u32 + 1u32
+    let (s0, s1) = timeline_segment_bounds(seg_idx)
+    let act: u32 = if act_index > 2u32 { 2u32 } else { act_index }
+    let local_center = (act.to_f32() + 0.5) / 3.0
+    std.f32.lerp(s0, s1, local_center)
+}
+
+/// Returns the Chapter Rail jump target for tour stop `0..7` (`0` = Entry Portal, `1..7` = Sanctuaries Act 0).
+pub fn get_tour_stop_timeline_center(tour_stop: u32) -> f32 {
+    if tour_stop == TOUR_STOP_ENTRY_PORTAL || tour_stop >= TOUR_STOP_COUNT {
+        return 0.0
+    }
+    let sid = tour_stop_to_sanctuary_id(tour_stop)
+    get_sanctuary_act_timeline_center(sid, 0u32)
+}
+
+/// Resolves normalized `t in [0, 1]` to its active segment, canonical sanctuary ID (or SANCTUARY_NONE),
+/// and 3-act index `0..2` with hysteresis around 1/3 and 2/3 boundaries.
+@budget(max_heap_allocs: 0)
+pub fn resolve_timeline_segment(
+    t_raw: f32,
+    prev_sanctuary_id: u32,
+    prev_act: u32,
+) -> TimelineSample {
+    let t = std.f32.clamp(ot_finite(t_raw, 0.0), 0.0, 1.0)
+    let acc: f32 = 0.0
+    let chosen_seg: u32 = TIMELINE_SEGMENT_COUNT - 1u32
+    let chosen_start: f32 = 0.0
+    let chosen_end: f32 = 1.0
+
+    for seg in 0u32..TIMELINE_SEGMENT_COUNT {
+        let w = segment_weight(seg)
+        let s0 = acc / TIMELINE_TOTAL_WEIGHT
+        let s1 = if seg == TIMELINE_SEGMENT_COUNT - 1u32 {
+            1.0
+        } else {
+            (acc + w) / TIMELINE_TOTAL_WEIGHT
+        }
+        if t < s1 || seg == TIMELINE_SEGMENT_COUNT - 1u32 {
+            chosen_seg = seg
+            chosen_start = s0
+            chosen_end = s1
+            break
+        }
+        acc += w
+    }
+
+    let span = std.f32.max(1e-6, chosen_end - chosen_start)
+    let local_p = std.f32.clamp((t - chosen_start) / span, 0.0, 1.0)
+
+    if (chosen_seg & 1u32) == 1u32 {
+        let tour_stop = (chosen_seg - 1u32) / 2u32 + 1u32
+        let sid = tour_stop_to_sanctuary_id(tour_stop)
+        let b1: f32 = 1.0 / 3.0
+        let b2: f32 = 2.0 / 3.0
+        let act: u32 = if prev_sanctuary_id == sid && prev_act <= 2u32 {
+            if prev_act == 0u32 {
+                if local_p >= b2 + ACT_BOUNDARY_HYSTERESIS {
+                    2u32
+                } else if local_p >= b1 + ACT_BOUNDARY_HYSTERESIS {
+                    1u32
+                } else {
+                    0u32
+                }
+            } else if prev_act == 1u32 {
+                if local_p < b1 - ACT_BOUNDARY_HYSTERESIS {
+                    0u32
+                } else if local_p >= b2 + ACT_BOUNDARY_HYSTERESIS {
+                    2u32
+                } else {
+                    1u32
+                }
+            } else {
+                if local_p < b1 - ACT_BOUNDARY_HYSTERESIS {
+                    0u32
+                } else if local_p < b2 - ACT_BOUNDARY_HYSTERESIS {
+                    1u32
+                } else {
+                    2u32
+                }
+            }
+        } else if local_p < b1 {
+            0u32
+        } else if local_p < b2 {
+            1u32
+        } else {
+            2u32
+        }
+
+        return TimelineSample {
+            segment_index: chosen_seg,
+            is_sanctuary: 1u32,
+            sanctuary_id: sid,
+            act_index: act,
+            tour_stop: tour_stop,
+            seg_start: chosen_start,
+            seg_end: chosen_end,
+            local_progress: local_p,
+            from_stop: tour_stop,
+            to_stop: tour_stop,
+        }
+    }
+
+    let from_stop = chosen_seg / 2u32
+    let to_stop = from_stop + 1u32
+    TimelineSample {
+        segment_index: chosen_seg,
+        is_sanctuary: 0u32,
+        sanctuary_id: SANCTUARY_NONE,
+        act_index: 0u32,
+        tour_stop: from_stop,
+        seg_start: chosen_start,
+        seg_end: chosen_end,
+        local_progress: local_p,
+        from_stop: from_stop,
+        to_stop: to_stop,
+    }
+}
+
+// ============================================================================
+// 44-Keyframe PortfolioStory (Centripetal CR pos/look + Fritsch-Carlson PCHIP)
+// ============================================================================
+
+priv fn compute_pchip_slopes(vals: [f32; 44]) -> [f32; 44] {
+    let m: [f32; 44] = [0.0; 44]
+    let d: [f32; 43] = [0.0; 43]
+    for k in 0u64..43u64 {
+        d[k] = vals[k + 1u64] - vals[k]
+    }
+    for k in 1u64..43u64 {
+        let dp = d[k - 1u64]
+        let dn = d[k]
+        if dp == 0.0 || dn == 0.0 || (dp > 0.0) != (dn > 0.0) {
+            m[k] = 0.0
+        } else {
+            m[k] = (2.0 * dp * dn) / (dp + dn)
+        }
+    }
+    m[0u64] = if d[0u64] != 0.0 && d[1u64] != 0.0 && (d[0u64] > 0.0) != (d[1u64] > 0.0) {
+        0.0
+    } else {
+        d[0u64]
+    }
+    m[43u64] = if d[42u64] != 0.0 && d[41u64] != 0.0 && (d[42u64] > 0.0) != (d[41u64] > 0.0) {
+        0.0
+    } else {
+        d[42u64]
+    }
+    m
+}
+
+priv fn eval_uniform_cr_scalar(v0: f32, v1: f32, v2: f32, v3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * (
+        2.0 * v1
+        + (-v0 + v2) * t
+        + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * t2
+        + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * t3
+    )
+}
+
+priv fn sanctuary_roll_rad(sanctuary_id: u32, act: u32) -> f32 {
+    let spec = sanctuary_fan_spec(sanctuary_id)
+    if spec.is_project != 0u32 {
+        return 0.0
+    }
+    if sanctuary_id == SANCTUARY_ID_PYTHON_AI && act == 2u32 {
+        return 0.0
+    }
+    if act == 1u32 {
+        return 0.6 * DEG_TO_RAD
+    }
+    if act == 2u32 {
+        return -0.6 * DEG_TO_RAD
+    }
+    0.0
+}
+
+priv fn sanctuary_par(sanctuary_id: u32, act: u32) -> f32 {
+    if (sanctuary_id == SANCTUARY_ID_PYTHON_AI && act == 2u32)
+        || (sanctuary_id == SANCTUARY_ID_AYA && (act == 1u32 || act == 2u32))
+        || (sanctuary_id == SANCTUARY_ID_VALENHACK && act == 1u32)
+        || (sanctuary_id == SANCTUARY_ID_DATAHELPER && act == 1u32)
+    {
+        STORY_PAR_CLOSEUP
+    } else {
+        STORY_PAR_DEFAULT
+    }
+}
+
+/// Builds the canonical 44-keyframe PortfolioStory aligned 1:1 with the 14 timeline segments.
+pub fn init_portfolio_story(curve: OneThreadCurve, mut story: PortfolioStory) {
+    let k: u64 = 0u64
+    let l_portal = curve.portal_arc_length
+    let l_origins = curve.stop_arc_lengths[TOUR_STOP_ORIGINS.to_u64()]
+    let travel_leg_counter: u32 = 0u32
+
+    for seg in 0u32..TIMELINE_SEGMENT_COUNT {
+        let (s0, s1) = timeline_segment_bounds(seg)
+
+        if seg == 0u32 {
+            // 4 Entry Corridor keyframes
+            story.keys[k] = StoryKeyframe {
+                t: 0.0,
+                pos: math.Vec3.new(INTRO_CAMERA_X, INTRO_CAMERA_Y, INTRO_CAMERA_Z),
+                look: math.Vec3.new(INTRO_TARGET_X, INTRO_TARGET_Y, INTRO_TARGET_Z),
+                up: math.Vec3.Y,
+                fov_deg: 48.0,
+                roll_rad: 0.0,
+                fly: 0.0,
+                par: 0.75,
+                arc_l: 0.0,
+                back: 11.5,
+                lift: 3.0,
+                side: 0.0,
+                ahead: 18.0,
+                look_lift: 0.45,
+                hover: 0.5,
+                flat: 0.92,
+                text_zone_right: 0u32,
+            }
+            k += 1u64
+
+            let l1 = l_portal * 0.25
+            let c1 = one_thread_chase(curve, l1, 10.8, 2.8, 0.0, 18.0, 0.45, 0.5, 0.95, false, math.Vec3.ZERO)
+            story.keys[k] = StoryKeyframe {
+                t: std.f32.lerp(s0, s1, 0.14),
+                pos: c1.pos,
+                look: c1.look,
+                up: c1.up,
+                fov_deg: 49.0,
+                roll_rad: 0.0,
+                fly: 1.0,
+                par: 0.70,
+                arc_l: l1,
+                back: 10.8,
+                lift: 2.8,
+                side: 0.0,
+                ahead: 18.0,
+                look_lift: 0.45,
+                hover: 0.5,
+                flat: 0.95,
+                text_zone_right: 0u32,
+            }
+            k += 1u64
+
+            let c2 = one_thread_chase(curve, l_portal, 9.8, 2.5, 0.0, 18.0, 0.45, 0.5, 0.92, false, math.Vec3.ZERO)
+            story.keys[k] = StoryKeyframe {
+                t: std.f32.lerp(s0, s1, 0.56),
+                pos: c2.pos,
+                look: c2.look,
+                up: c2.up,
+                fov_deg: 52.0,
+                roll_rad: 0.0,
+                fly: 1.0,
+                par: 0.65,
+                arc_l: l_portal,
+                back: 9.8,
+                lift: 2.5,
+                side: 0.0,
+                ahead: 18.0,
+                look_lift: 0.45,
+                hover: 0.5,
+                flat: 0.92,
+                text_zone_right: 0u32,
+            }
+            k += 1u64
+
+            let l3 = std.f32.lerp(l_portal, l_origins, 0.78)
+            let c3 = one_thread_chase(curve, l3, 10.2, 2.7, 0.0, 16.0, 0.40, 0.55, 0.88, false, math.Vec3.ZERO)
+            story.keys[k] = StoryKeyframe {
+                t: std.f32.lerp(s0, s1, 0.88),
+                pos: c3.pos,
+                look: c3.look,
+                up: c3.up,
+                fov_deg: 48.0,
+                roll_rad: 0.0,
+                fly: 0.75,
+                par: 0.65,
+                arc_l: l3,
+                back: 10.2,
+                lift: 2.7,
+                side: 0.0,
+                ahead: 16.0,
+                look_lift: 0.40,
+                hover: 0.55,
+                flat: 0.88,
+                text_zone_right: 0u32,
+            }
+            k += 1u64
+        } else if (seg & 1u32) == 0u32 {
+            // 3 keyframes per downstream travel leg (6 legs * 3 = 18 keyframes)
+            let from_stop = seg / 2u32
+            let to_stop = from_stop + 1u32
+            let l_from = curve.stop_arc_lengths[from_stop.to_u64()]
+            let l_to = curve.stop_arc_lengths[to_stop.to_u64()]
+            let side_sign: f32 = if (travel_leg_counter & 1u32) == 0u32 { 1.0 } else { -1.0 }
+            travel_leg_counter += 1u32
+
+            let leg_u: [f32; 3] = [0.16, 0.50, 0.84]
+            let leg_fly: [f32; 3] = [0.88, 1.0, 0.88]
+            let leg_side: [f32; 3] = [0.8 * side_sign, 1.6 * side_sign, 0.8 * side_sign]
+            let leg_fov: [f32; 3] = [51.5, 53.0, 51.5]
+            let leg_roll: [f32; 3] = [0.6 * side_sign * DEG_TO_RAD, 1.2 * side_sign * DEG_TO_RAD, 0.6 * side_sign * DEG_TO_RAD]
+
+            for j in 0u64..3u64 {
+                let l_val = std.f32.lerp(l_from, l_to, leg_u[j])
+                let ch = one_thread_chase(curve, l_val, 10.8, 2.9, leg_side[j], 15.0, 0.45, 0.6, 0.85, false, math.Vec3.ZERO)
+                story.keys[k] = StoryKeyframe {
+                    t: std.f32.lerp(s0, s1, leg_u[j]),
+                    pos: ch.pos,
+                    look: ch.look,
+                    up: ch.up,
+                    fov_deg: leg_fov[j],
+                    roll_rad: leg_roll[j],
+                    fly: leg_fly[j],
+                    par: 0.60,
+                    arc_l: l_val,
+                    back: 10.8,
+                    lift: 2.9,
+                    side: leg_side[j],
+                    ahead: 15.0,
+                    look_lift: 0.45,
+                    hover: 0.6,
+                    flat: 0.85,
+                    text_zone_right: 0u32,
+                }
+                k += 1u64
+            }
+        } else {
+            // 3 keyframes per Sanctuary (7 * 3 = 21 keyframes) + 1 final terminal hold at t = 1.0
+            let tour_stop = (seg - 1u32) / 2u32 + 1u32
+            let sid = tour_stop_to_sanctuary_id(tour_stop)
+            let stop_l = curve.stop_arc_lengths[tour_stop.to_u64()]
+            let last_pose = SanctuaryActPose {}
+
+            for act in 0u32..3u32 {
+                let pose = compute_sanctuary_act_camera_pose(sid, act, 0.0)
+                last_pose = pose
+                story.keys[k] = StoryKeyframe {
+                    t: get_sanctuary_act_timeline_center(sid, act),
+                    pos: pose.position,
+                    look: pose.target,
+                    up: math.Vec3.Y,
+                    fov_deg: pose.fov_deg,
+                    roll_rad: sanctuary_roll_rad(sid, act),
+                    fly: 0.0,
+                    par: sanctuary_par(sid, act),
+                    arc_l: stop_l,
+                    back: 10.8,
+                    lift: 2.9,
+                    side: 0.0,
+                    ahead: 15.0,
+                    look_lift: 0.45,
+                    hover: 0.6,
+                    flat: 0.85,
+                    text_zone_right: pose.text_zone_right,
+                }
+                k += 1u64
+            }
+
+            if seg == TIMELINE_SEGMENT_COUNT - 1u32 {
+                let view_back = last_pose.position.sub(last_pose.target).normalize_or_zero()
+                story.keys[k] = StoryKeyframe {
+                    t: 1.0,
+                    pos: last_pose.position.add(view_back.scale(0.18)),
+                    look: last_pose.target.add(math.Vec3.new(0.0, 0.06, 0.0)),
+                    up: math.Vec3.Y,
+                    fov_deg: last_pose.fov_deg + 0.6,
+                    roll_rad: 0.0,
+                    fly: 0.0,
+                    par: 0.65,
+                    arc_l: stop_l,
+                    back: 10.8,
+                    lift: 2.9,
+                    side: 0.0,
+                    ahead: 15.0,
+                    look_lift: 0.45,
+                    hover: 0.6,
+                    flat: 0.85,
+                    text_zone_right: last_pose.text_zone_right,
+                }
+                k += 1u64
+            }
+        }
+    }
+
+    // Ensure non-zero chord between consecutive pos/look points so centripetal CR never divides by zero
+    for i in 1u64..44u64 {
+        let dir = story.keys[i].pos.sub(story.keys[i].look).normalize_or_zero()
+        let nudge = if dir.length_sq() > 0.5 { dir } else { math.Vec3.Y }
+        if story.keys[i].pos.sub(story.keys[i - 1u64].pos).length() < 0.001 {
+            story.keys[i].pos = story.keys[i].pos.add(nudge.scale(0.005))
+        }
+        if story.keys[i].look.sub(story.keys[i - 1u64].look).length() < 0.001 {
+            story.keys[i].look = story.keys[i].look.add(nudge.scale(0.005))
+        }
+    }
+
+    let l_arr: [f32; 44] = [0.0; 44]
+    let fly_arr: [f32; 44] = [0.0; 44]
+    let par_arr: [f32; 44] = [0.0; 44]
+    let flat_arr: [f32; 44] = [0.0; 44]
+    for i in 0u64..44u64 {
+        l_arr[i] = story.keys[i].arc_l
+        fly_arr[i] = story.keys[i].fly
+        par_arr[i] = story.keys[i].par
+        flat_arr[i] = story.keys[i].flat
+    }
+    story.m_arc_l = compute_pchip_slopes(l_arr)
+    story.m_fly = compute_pchip_slopes(fly_arr)
+    story.m_par = compute_pchip_slopes(par_arr)
+    story.m_flat = compute_pchip_slopes(flat_arr)
+    story.initialized = 1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sample_portfolio_story(story: PortfolioStory, t_raw: f32) -> StorySample {
+    let t = std.f32.clamp(ot_finite(t_raw, 0.0), 0.0, 1.0)
+    let lo: u64 = 0u64
+    let hi: u64 = 43u64
+    if t <= story.keys[0u64].t {
+        lo = 0u64
+        hi = 0u64
+    } else if t >= story.keys[43u64].t {
+        lo = 43u64
+        hi = 43u64
+    } else {
+        while lo + 1u64 < hi {
+            let mid = (lo + hi) >> 1u64
+            if story.keys[mid].t <= t {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+    }
+
+    let idx = lo
+    let frac = if hi <= lo {
+        0.0
+    } else {
+        let span = story.keys[hi].t - story.keys[lo].t
+        if span > 1e-9 { std.f32.clamp((t - story.keys[lo].t) / span, 0.0, 1.0) } else { 0.0 }
+    }
+
+    let i1 = idx
+    let i2: u64 = if idx < 43u64 { idx + 1u64 } else { 43u64 }
+    let i0: u64 = if idx > 0u64 { idx - 1u64 } else { 0u64 }
+    let i3: u64 = if i2 < 43u64 { i2 + 1u64 } else { 43u64 }
+
+    let k0 = story.keys[i0]
+    let k1 = story.keys[i1]
+    let k2 = story.keys[i2]
+    let k3 = story.keys[i3]
+
+    // Centripetal Catmull-Rom for pos and look (ghost endpoints at i1 == 0 or i1 == 42)
+    let pos_p0 = if i1 == 0u64 { k1.pos.add(k1.pos.sub(k2.pos)) } else { k0.pos }
+    let pos_p3 = if i2 >= 43u64 { k2.pos.add(k2.pos.sub(k1.pos)) } else { k3.pos }
+    let (pos, _) = if i1 == i2 {
+        (k1.pos, math.Vec3.ZERO)
+    } else {
+        eval_centripetal_cr_vec3(pos_p0, k1.pos, k2.pos, pos_p3, frac)
+    }
+
+    let look_p0 = if i1 == 0u64 { k1.look.add(k1.look.sub(k2.look)) } else { k0.look }
+    let look_p3 = if i2 >= 43u64 { k2.look.add(k2.look.sub(k1.look)) } else { k3.look }
+    let (look, _) = if i1 == i2 {
+        (k1.look, math.Vec3.ZERO)
+    } else {
+        eval_centripetal_cr_vec3(look_p0, k1.look, k2.look, look_p3, frac)
+    }
+
+    let up_raw = math.Vec3.new(
+        eval_uniform_cr_scalar(k0.up.x, k1.up.x, k2.up.x, k3.up.x, frac),
+        eval_uniform_cr_scalar(k0.up.y, k1.up.y, k2.up.y, k3.up.y, frac),
+        eval_uniform_cr_scalar(k0.up.z, k1.up.z, k2.up.z, k3.up.z, frac),
+    )
+    let up = if up_raw.length_sq() > 1e-8 { up_raw.normalize_or_zero() } else { math.Vec3.Y }
+
+    // Direct 2-point cubic Hermite (PCHIP) evaluation using precomputed slopes
+    let t1 = frac
+    let t2 = t1 * t1
+    let t3 = t2 * t1
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t1
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+
+    let arc_l = if i1 == i2 {
+        k1.arc_l
+    } else {
+        h00 * k1.arc_l + h10 * story.m_arc_l[i1] + h01 * k2.arc_l + h11 * story.m_arc_l[i2]
+    }
+    let fly = std.f32.clamp(
+        if i1 == i2 { k1.fly } else { h00 * k1.fly + h10 * story.m_fly[i1] + h01 * k2.fly + h11 * story.m_fly[i2] },
+        0.0,
+        1.0,
+    )
+    let par = std.f32.clamp(
+        if i1 == i2 { k1.par } else { h00 * k1.par + h10 * story.m_par[i1] + h01 * k2.par + h11 * story.m_par[i2] },
+        0.0,
+        1.0,
+    )
+    let flat = std.f32.clamp(
+        if i1 == i2 { k1.flat } else { h00 * k1.flat + h10 * story.m_flat[i1] + h01 * k2.flat + h11 * story.m_flat[i2] },
+        0.0,
+        1.0,
+    )
+
+    let nearest_k = if frac < 0.5 { k1 } else { k2 }
+
+    StorySample {
+        pos: pos,
+        look: look,
+        up: up,
+        fov_deg: eval_uniform_cr_scalar(k0.fov_deg, k1.fov_deg, k2.fov_deg, k3.fov_deg, frac),
+        roll_rad: eval_uniform_cr_scalar(k0.roll_rad, k1.roll_rad, k2.roll_rad, k3.roll_rad, frac),
+        fly: fly,
+        par: par,
+        arc_l: std.f32.max(0.0, arc_l),
+        back: eval_uniform_cr_scalar(k0.back, k1.back, k2.back, k3.back, frac),
+        lift: eval_uniform_cr_scalar(k0.lift, k1.lift, k2.lift, k3.lift, frac),
+        side: eval_uniform_cr_scalar(k0.side, k1.side, k2.side, k3.side, frac),
+        ahead: eval_uniform_cr_scalar(k0.ahead, k1.ahead, k2.ahead, k3.ahead, frac),
+        look_lift: eval_uniform_cr_scalar(k0.look_lift, k1.look_lift, k2.look_lift, k3.look_lift, frac),
+        hover: eval_uniform_cr_scalar(k0.hover, k1.hover, k2.hover, k3.hover, frac),
+        flat: flat,
+        text_zone_right: nearest_k.text_zone_right,
+    }
+}
+
+// ============================================================================
+// One Thread 900-Segment Luminous Ribbon Mesh + 580-Stroke Bristle Sheath
+// ============================================================================
+
+/// Writes the 900-segment (1802 verts * 9 floats = 16,218 f32, 5400 u16 indices) continuous
+/// One Thread luminous ribbon mesh along `curve`. Vertex layout (36 bytes):
+/// `[pos.x, pos.y, pos.z, tan.x, tan.y, tan.z, side_sign, arc_len, arc_u]`.
+pub fn build_one_thread_ribbon_into(
+    curve: OneThreadCurve,
+    mut out_verts: [f32],
+    mut out_indices: [u16],
+) -> u32 {
+    if out_verts.len() < ONE_THREAD_RIBBON_VERT_FLOATS.to_u64()
+        || out_indices.len() < ONE_THREAD_RIBBON_INDEX_COUNT.to_u64()
+    {
+        return 0u32
+    }
+
+    let segs = ONE_THREAD_RIBBON_SEGMENTS
+    let total_l = curve.total_length
+    for i in 0u32..=segs {
+        let u = i.to_f32() / segs.to_f32()
+        let arc_l = u * total_l
+        let frame = one_thread_frame_at(curve, arc_l)
+
+        let v_left: u64 = (i * 2u32).to_u64() * 9u64
+        let v_right: u64 = v_left + 9u64
+
+        out_verts[v_left] = frame.pos.x
+        out_verts[v_left + 1u64] = frame.pos.y
+        out_verts[v_left + 2u64] = frame.pos.z
+        out_verts[v_left + 3u64] = frame.tangent.x
+        out_verts[v_left + 4u64] = frame.tangent.y
+        out_verts[v_left + 5u64] = frame.tangent.z
+        out_verts[v_left + 6u64] = -1.0
+        out_verts[v_left + 7u64] = arc_l
+        out_verts[v_left + 8u64] = u
+
+        out_verts[v_right] = frame.pos.x
+        out_verts[v_right + 1u64] = frame.pos.y
+        out_verts[v_right + 2u64] = frame.pos.z
+        out_verts[v_right + 3u64] = frame.tangent.x
+        out_verts[v_right + 4u64] = frame.tangent.y
+        out_verts[v_right + 5u64] = frame.tangent.z
+        out_verts[v_right + 6u64] = 1.0
+        out_verts[v_right + 7u64] = arc_l
+        out_verts[v_right + 8u64] = u
+    }
+
+    let ii: u64 = 0u64
+    for i in 0u32..segs {
+        let v0: u16 = (i * 2u32).to_u16()
+        let v1: u16 = v0 + 1u16
+        let v2: u16 = v0 + 2u16
+        let v3: u16 = v0 + 3u16
+        out_indices[ii] = v0
+        out_indices[ii + 1u64] = v2
+        out_indices[ii + 2u64] = v1
+        out_indices[ii + 3u64] = v1
+        out_indices[ii + 4u64] = v2
+        out_indices[ii + 5u64] = v3
+        ii += 6u64
+    }
+    1u32
+}
+
+priv fn scatter_thread_sheath_band(
+    mut buf: StrokeBuffer,
+    curve: OneThreadCurve,
+    start_l: f32,
+    end_l: f32,
+    count: u32,
+    seed: u32,
+    palette: [u32],
+    brush_a: u32,
+    brush_b: u32,
+    length_scale: f32,
+    width: f32,
+    jitter_r: f32,
+    emit: f32,
+    body: u32,
+    portal_clip: bool,
+    bend_amp: f32,
+    sway: f32,
+) {
+    let span = std.f32.max(0.5, end_l - start_l)
+    let base_len = (span / count.to_f32()) * length_scale
+    let rng = SeededRng.new(seed)
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+        nofog: false,
+        motion: STROKE_MOTION_SWIRL,
+        body: body,
+        portal_clip: portal_clip,
+    }
+
+    for i in 0u32..count {
+        let u = (i.to_f32() + 0.2 + next_f32(mut rng) * 0.6) / count.to_f32()
+        let arc_l = start_l + u * span
+        let part_u = if curve.total_length > 1e-4 { arc_l / curve.total_length } else { u }
+        let frame = one_thread_frame_at(curve, arc_l)
+
+        let j_ang = next_f32(mut rng) * std.f32.TAU
+        let j_rad = next_f32(mut rng) * jitter_r
+        let (sj, cj) = std.f32.sin_cos(j_ang)
+        let pos = frame.pos
+            .add(frame.side.scale(cj * j_rad))
+            .add(frame.up.scale(sj * j_rad))
+
+        let hex_idx = (next_f32(mut rng) * palette.len().to_f32()).to_u64()
+        let clamped_idx = if hex_idx >= palette.len() { palette.len() - 1u64 } else { hex_idx }
+        let col = hex_to_linear_rgb(palette[clamped_idx], 0.0)
+        let brush = if (i & 1u32) == 0u32 { brush_a } else { brush_b }
+
+        add_stroke(mut buf, StrokeSpec {
+            pos: pos,
+            part_id: part_u,
+            dir: frame.tangent,
+            len: base_len * range(mut rng, 0.85, 1.2),
+            normal: frame.up,
+            wid: width * range(mut rng, 0.8, 1.25),
+            color: col,
+            emit: emit,
+            seed: next_f32(mut rng),
+            brush: brush,
+            pressure: 0.0,
+            flags: flags,
+            delay: 0.02,
+            grow: 0.12,
+            ao: 1.0,
+            layer_pass: 1.0,
+            bend: (next_f32(mut rng) - 0.5) * 2.0 * bend_amp,
+            lift: 0.0,
+            sway: sway,
+            aux: 0.0,
+            kappa_along: 0.0,
+            kappa_across: 0.0,
+            sun_vis: 1.0,
+        })
+    }
+}
+
+/// Builds the 580-stroke companion painterly bristle sheath split into
+/// `+Z` Entry Corridor (54 strokes, unclipped) and `-Z` inner universe (526 strokes, portal-clipped).
+pub fn build_one_thread_sheath_buffers(curve: OneThreadCurve) -> (StrokeBuffer, StrokeBuffer) {
+    let corridor_buf = StrokeBuffer.with_capacity(64u32)
+    let inner_buf = StrokeBuffer.with_capacity(544u32)
+    let portal_l = curve.portal_arc_length
+    let total_l = curve.total_length
+
+    let corr_pal_gold: [u32; 4] = [0xFF_9C48u32, 0xFF_D27Du32, 0xFF_F0C9u32, 0xFF_8038u32]
+    let corr_pal_soft: [u32; 3] = [0xE0_4E1Eu32, 0xFF_9640u32, 0xFF_D88Au32]
+    scatter_thread_sheath_band(
+        mut corridor_buf, curve, 0.0, portal_l, 36u32, 8201u32,
+        corr_pal_gold, BRUSH_LINER, BRUSH_LINER,
+        1.75, 0.22, 0.05, 1.15, STROKE_BODY_GOLD_LEAF, false, 0.06, 0.22,
+    )
+    scatter_thread_sheath_band(
+        mut corridor_buf, curve, 0.0, portal_l, 18u32, 8219u32,
+        corr_pal_soft, BRUSH_LINER, BRUSH_DRY_FLAT,
+        2.05, 0.44, 0.14, 0.48, STROKE_BODY_STANDARD, false, 0.10, 0.18,
+    )
+
+    let inner_pal_gold: [u32; 5] = [0xFF_B056u32, 0xFF_D98Au32, 0xFF_F2CFu32, 0xFF_8E44u32, 0xF7_C572u32]
+    let inner_pal_soft: [u32; 4] = [0xD9_4A1Cu32, 0xFF_903Cu32, 0xFF_D17Au32, 0xF2_B866u32]
+    scatter_thread_sheath_band(
+        mut inner_buf, curve, portal_l, total_l, 380u32, 8303u32,
+        inner_pal_gold, BRUSH_LINER, BRUSH_LINER,
+        1.85, 0.28, 0.08, 1.10, STROKE_BODY_GOLD_LEAF, true, 0.07, 0.24,
+    )
+    scatter_thread_sheath_band(
+        mut inner_buf, curve, portal_l, total_l, 146u32, 8351u32,
+        inner_pal_soft, BRUSH_LINER, BRUSH_DRY_FLAT,
+        2.15, 0.62, 0.22, 0.46, STROKE_BODY_STANDARD, true, 0.11, 0.20,
+    )
+
+    (corridor_buf, inner_buf)
+}
+
+pub fn pack_one_thread_sheath_into_slab(
+    curve: OneThreadCurve,
+    mut dst_strokes: [f32],
+    start_cursor: u32,
+) -> (OneThreadSheathSlots, u32) {
+    let (corr_buf, inner_buf) = build_one_thread_sheath_buffers(curve)
+    let c1 = copy_into_slab(corr_buf, mut dst_strokes, start_cursor)
+    let bs_corr = bounding_sphere(corr_buf)
+    let corr_slice = BatchSlice {
+        first_stroke: start_cursor,
+        stroke_count: c1,
+        bounding_sphere: [bs_corr.center.x, bs_corr.center.y, bs_corr.center.z, bs_corr.radius],
+    }
+
+    let c2 = copy_into_slab(inner_buf, mut dst_strokes, start_cursor + c1)
+    let bs_inner = bounding_sphere(inner_buf)
+    let inner_slice = BatchSlice {
+        first_stroke: start_cursor + c1,
+        stroke_count: c2,
+        bounding_sphere: [bs_inner.center.x, bs_inner.center.y, bs_inner.center.z, bs_inner.radius],
+    }
+
+    (
+        OneThreadSheathSlots {
+            corridor_sheath: corr_slice,
+            inner_sheath: inner_slice,
+        },
+        start_cursor + c1 + c2,
+    )
+}
+
+/// Emits One Thread's `+Z` and `-Z` additive bristle sheath DrawBatches into `FramePlan`.
+@budget(max_heap_allocs: 0)
+pub fn write_one_thread_sheath_batches(
+    slots: OneThreadSheathSlots,
+    focus_dim: f32,
+    camera_z: f32,
+    aperture_world_radius: f32,
+    mut plan: FramePlan,
+) {
+    let opacity = ONE_THREAD_SHEATH_OPACITY * std.f32.clamp(focus_dim, 0.0, 1.0)
+    if opacity <= 0.005 {
+        return
+    }
+    let identity = mat4_to_cols_array(math.Mat4.IDENTITY)
+
+    // +Z Entry Corridor sheath (always unclipped)
+    if slots.corridor_sheath.stroke_count > 0u32 && plan.batch_count < MAX_DRAW_BATCHES {
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: slots.corridor_sheath.first_stroke,
+            stroke_count: slots.corridor_sheath.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: BATCH_FLAG_DEPTH_TEST,
+            model_matrix: identity,
+            opacity: opacity,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: slots.corridor_sheath.bounding_sphere,
+        }
+        plan.batch_count += 1u32
+    }
+
+    // -Z Inner Universe sheath (clipped to Entry Portal aperture when camera_z > 0.25)
+    if !is_sealed_behind_entry_portal(camera_z, aperture_world_radius)
+        && slots.inner_sheath.stroke_count > 0u32
+        && plan.batch_count < MAX_DRAW_BATCHES
+    {
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: slots.inner_sheath.first_stroke,
+            stroke_count: slots.inner_sheath.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            model_matrix: identity,
+            opacity: opacity,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: slots.inner_sheath.bounding_sphere,
+        }
+        plan.batch_count += 1u32
+    }
+}
+
+// ============================================================================
+// Unified Reversible Scroll Timeline + Chase / 3-Act Camera + Drag-Look + Pluck
+// ============================================================================
+
+/// Finds the closest arc-length along One Thread to a world-space pointer ray (zero-alloc).
+@budget(max_heap_allocs: 0)
+priv fn find_nearest_ray_arc_l(
+    curve: OneThreadCurve,
+    ray_origin: math.Vec3,
+    ray_dir: math.Vec3,
+) -> f32 {
+    let best_l: f32 = 0.0
+    let best_d2: f32 = 1e20
+    // Stride 4 across 257 LUT entries = 65 checks (fast, zero-alloc, ~15u resolution)
+    let step: u64 = 4u64
+    let i: u64 = 0u64
+    while i <= ONE_THREAD_LUT_SAMPLES.to_u64() {
+        let u = curve.arc_u_lut[i]
+        let (p, _) = eval_waypoints_cr(curve.waypoints, u)
+        let rel = p.sub(ray_origin)
+        let along = std.f32.max(0.0, rel.dot(ray_dir))
+        if along < 240.0 {
+            let closest = ray_origin.add(ray_dir.scale(along))
+            let d2 = p.sub(closest).length_sq()
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_l = (i.to_f32() / ONE_THREAD_LUT_SAMPLES.to_f32()) * curve.total_length
+            }
+        }
+        i += step
+    }
+    best_l
+}
+
+/// Computes Entry Portal wing-stream intensity from effective threshold position.
+pub fn compute_portal_wing_stream_intensity(pos: math.Vec3) -> f32 {
+    let z = ot_finite(pos.z, 36.0)
+    let r_xy = std.f32.hypot(ot_finite(pos.x, 0.0), ot_finite(pos.y, 0.0))
+    std.f32.smoothstep(24.0, 0.0, z)
+        * std.f32.smoothstep(-19.5, -6.0, z)
+        * std.f32.smoothstep(20.0, 10.0, r_xy)
+}
+
+/// Steps the speed-limited reversible unified scroll timeline, seamless chase <-> 3-act
+/// camera choreography, post-portal 360-degree drag-look + scroll realignment, Entry Portal
+/// threshold metrics, and cursor-pluck ribbon physics with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn step_unified_flight(
+    mut state: UnifiedFlightState,
+    curve: OneThreadCurve,
+    story: PortfolioStory,
+    input: FrameInput,
+) -> UnifiedFlightFrame {
+    let dt = std.f32.clamp(ot_finite(input.dt_sec, 0.0166667), 0.0, 0.1)
+    let time_sec = std.f32.max(0.0, ot_finite(input.time_sec, 0.0))
+    let scroll_delta = ot_finite(input.scroll_delta, 0.0)
+    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+
+    // 1. Handle direct Chapter Rail / timeline jump actions or continuous scroll deltas
+    if input.action_code == ACTION_JUMP_STOP {
+        state.timeline_target = get_tour_stop_timeline_center(input.action_arg)
+        state.jump_active = 1u32
+    } else if input.action_code == ACTION_JUMP_TIMELINE_MILLI {
+        let clamped_milli: u32 = if input.action_arg > 1000u32 { 1000u32 } else { input.action_arg }
+        state.timeline_target = clamped_milli.to_f32() * 0.001
+        state.jump_active = 1u32
+    } else if input.action_code == ACTION_STEP_STOP {
+        let cur_seg = resolve_timeline_segment(state.timeline_target, state.active_sanctuary_id, state.active_act)
+        let cur_stop = cur_seg.tour_stop
+        let next_stop = if input.action_arg == 0u32 {
+            if cur_stop > 0u32 { cur_stop - 1u32 } else { 0u32 }
+        } else {
+            if cur_stop + 1u32 < TOUR_STOP_COUNT { cur_stop + 1u32 } else { TOUR_STOP_COUNT - 1u32 }
+        }
+        state.timeline_target = get_tour_stop_timeline_center(next_stop)
+        state.jump_active = 1u32
+    }
+
+    if std.f32.abs(scroll_delta) > 0.0 {
+        state.timeline_target = std.f32.clamp(state.timeline_target + scroll_delta, 0.0, 1.0)
+        state.jump_active = 0u32
+    }
+
+    // 2. Speed-limited smooth timeline stepping (reversible, zero overshoot)
+    let cur_seg = resolve_timeline_segment(state.timeline_progress, state.active_sanctuary_id, state.active_act)
+    let pending_dist = std.f32.abs(state.timeline_target - state.timeline_progress)
+    let base_max_speed: f32 = if state.jump_active != 0u32 {
+        MAX_TIMELINE_SPEED_JUMP
+    } else if cur_seg.is_sanctuary != 0u32 {
+        MAX_TIMELINE_SPEED_SANCTUARY
+    } else if cur_seg.segment_index == 0u32 {
+        MAX_TIMELINE_SPEED_CORRIDOR
+    } else {
+        let seg_span = std.f32.max(1e-4, cur_seg.seg_end - cur_seg.seg_start)
+        let l_from = curve.stop_arc_lengths[cur_seg.from_stop.to_u64()]
+        let l_to = curve.stop_arc_lengths[cur_seg.to_stop.to_u64()]
+        let leg_len = std.f32.max(1.0, std.f32.abs(l_to - l_from))
+        let world_cap = MAX_THREAD_WORLD_SPEED / std.f32.max(1.0, leg_len / seg_span)
+        std.f32.min(MAX_TIMELINE_SPEED_TRAVEL, world_cap)
+    }
+    // Allow large scrollbar drags (> 0.06 normalized span) to glide briskly without stalling
+    let scrollbar_boost = std.f32.smoothstep(0.06, 0.18, pending_dist)
+    let max_speed = std.f32.lerp(base_max_speed, MAX_TIMELINE_SPEED_JUMP, scrollbar_boost)
+
+    if reduced_motion {
+        state.timeline_progress = state.timeline_target
+        state.timeline_velocity = 0.0
+        state.jump_active = 0u32
+    } else {
+        let diff = state.timeline_target - state.timeline_progress
+        if std.f32.abs(diff) < 0.00003 {
+            state.timeline_progress = state.timeline_target
+            state.timeline_velocity = 0.0
+            state.jump_active = 0u32
+        } else if dt > 0.0 {
+            let cap_dt = std.f32.min(dt, 0.05)
+            let desired_vel = std.f32.clamp(diff * 5.4, -max_speed, max_speed)
+            let same_dir = state.timeline_velocity * desired_vel > 0.0
+            let accel = same_dir && std.f32.abs(desired_vel) > std.f32.abs(state.timeline_velocity)
+            let resp_rate = if accel { 11.5 } else { 17.25 }
+            let blend = 1.0 - std.f32.exp(-resp_rate * cap_dt)
+            let next_vel = std.f32.clamp(
+                std.f32.lerp(std.f32.clamp(state.timeline_velocity, -max_speed, max_speed), desired_vel, blend),
+                -max_speed,
+                max_speed,
+            )
+            let step = std.f32.clamp(next_vel * cap_dt, -max_speed * cap_dt, max_speed * cap_dt)
+            if (diff > 0.0 && step > diff) || (diff < 0.0 && step < diff) {
+                step = diff
+                next_vel = step / cap_dt
+            }
+            state.timeline_progress = std.f32.clamp(state.timeline_progress + step, 0.0, 1.0)
+            state.timeline_velocity = next_vel
+        }
+    }
+
+    let seg = resolve_timeline_segment(state.timeline_progress, state.active_sanctuary_id, state.active_act)
+    state.active_sanctuary_id = seg.sanctuary_id
+    state.active_act = seg.act_index
+
+    // 3. Sample 44-keyframe PortfolioStory + One Thread parallel-transport frame & curvature
+    let story_s = sample_portfolio_story(story, state.timeline_progress)
+    let fly_blend = std.f32.smoothstep(0.0, 1.0, story_s.fly)
+    let frame = one_thread_frame_at(curve, story_s.arc_l)
+    let fwd = one_thread_smooth_forward(curve, story_s.arc_l, 5.5)
+    let (curv_lat, curv_vert) = one_thread_curvature_at(curve, story_s.arc_l, 5.5)
+
+    // 4. Pointer reactivity & damped parallax offsets
+    step_pointer_reactivity(mut state.pointer, input, dt)
+    let target_ptr_x = if state.pointer.suppressed != 0u32 { 0.0 } else { state.pointer.ndc_x * state.pointer.influence }
+    let target_ptr_y = if state.pointer.suppressed != 0u32 { 0.0 } else { state.pointer.ndc_y * state.pointer.influence }
+    let ptr_alpha = if dt > 0.0 { 1.0 - std.f32.exp(-5.0 * dt) } else { 1.0 }
+    state.ptr_smooth_x = std.f32.lerp(state.ptr_smooth_x, target_ptr_x, ptr_alpha)
+    state.ptr_smooth_y = std.f32.lerp(state.ptr_smooth_y, target_ptr_y, ptr_alpha)
+
+    // 5. Glider rider position along One Thread (with gentle flight sway & pointer weave)
+    let wave_scale: f32 = if reduced_motion { 0.0 } else { 1.0 }
+    let lat_offset = ((std.f32.sin(time_sec * 0.72) * 0.24 + std.f32.sin(time_sec * 1.63 + 1.0) * 0.07) * wave_scale
+        + state.ptr_smooth_x * 0.85) * fly_blend
+    let vert_offset = story_s.hover
+        + (std.f32.sin(time_sec * 1.1) * 0.12 * wave_scale + state.ptr_smooth_y * 0.45) * fly_blend
+
+    let lat_vel: f32 = 0.0
+    let vert_vel: f32 = 0.0
+    if state.rider_initialized != 0u32 && dt > 1e-5 {
+        lat_vel = std.f32.clamp((lat_offset - state.rider_lat) / dt, -12.0, 12.0)
+        vert_vel = std.f32.clamp((vert_offset - state.rider_vert) / dt, -12.0, 12.0)
+    }
+    state.rider_lat = lat_offset
+    state.rider_vert = vert_offset
+    state.rider_initialized = 1u32
+
+    let rider_pos = frame.pos
+        .add(frame.side.scale(lat_offset))
+        .add(frame.up.scale(vert_offset))
+
+    // 6. Seamless Hybrid Camera Composition: 3-Act Sanctuary Choreography <-> Chase Framing
+    let chase = one_thread_chase(
+        curve,
+        story_s.arc_l,
+        story_s.back,
+        story_s.lift,
+        story_s.side,
+        story_s.ahead,
+        story_s.look_lift,
+        story_s.hover,
+        story_s.flat,
+        true,
+        rider_pos,
+    )
+
+    // Add gentle living hover sway during Sanctuary inspection
+    let story_pos = story_s.pos
+    let story_look = story_s.look
+    let sanctuary_w = 1.0 - fly_blend
+    let cam_pos = story_pos.lerp(chase.pos, fly_blend)
+    let cam_look = story_look.lerp(chase.look, fly_blend)
+    let cam_up = story_s.up.lerp(chase.up, fly_blend)
+    if cam_up.length_sq() > 1e-8 {
+        cam_up = cam_up.normalize_or_zero()
+    } else {
+        cam_up = math.Vec3.Y
+    }
+
+    let base_fwd = cam_look.sub(cam_pos)
+    if base_fwd.length_sq() > 1e-8 {
+        base_fwd = base_fwd.normalize_or_zero()
+    } else {
+        base_fwd = math.Vec3.NEG_Z
+    }
+    let base_right = base_fwd.cross(cam_up)
+    if base_right.length_sq() > 1e-8 {
+        base_right = base_right.normalize_or_zero()
+    } else {
+        base_right = math.Vec3.X
+    }
+    let base_ortho_up = base_right.cross(base_fwd).normalize_or_zero()
+
+    if sanctuary_w > 0.01 && !reduced_motion {
+        let bx = std.f32.sin(time_sec * 0.24) * 0.14 * sanctuary_w
+        let by = std.f32.sin(time_sec * 0.31 + 0.9) * 0.11 * sanctuary_w
+        cam_pos = cam_pos.add(base_right.scale(bx)).add(base_ortho_up.scale(by))
+    }
+
+    if story_s.par > 1e-4 && (std.f32.abs(state.ptr_smooth_x) > 1e-5 || std.f32.abs(state.ptr_smooth_y) > 1e-5) {
+        cam_pos = cam_pos
+            .add(base_right.scale(state.ptr_smooth_x * story_s.par * 0.62))
+            .add(base_ortho_up.scale(state.ptr_smooth_y * story_s.par * 0.34))
+    }
+
+    // 7. Reversible Entry Portal threshold metrics using min(glider.z, cam.z)
+    let threshold_pos = if rider_pos.z < cam_pos.z { rider_pos } else { cam_pos }
+    step_threshold_metrics(mut state.threshold, threshold_pos, dt)
+    state.portal_wing_stream_intensity = ot_damp(
+        state.portal_wing_stream_intensity,
+        compute_portal_wing_stream_intensity(threshold_pos),
+        9.0,
+        dt,
+    )
+
+    // 8. Post-Portal 360-degree Drag-Look + Smooth Realignment on Scroll
+    let is_post_portal = state.threshold.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+    let drag_blend = if is_post_portal { 1.0 } else { emergence_look_blend(cam_pos.z) }
+    let max_drag_pitch = std.f32.lerp(CORRIDOR_PARALLAX_MAX_PITCH_RAD, DRAG_MAX_PITCH_RAD, drag_blend)
+    let max_drag_yaw = std.f32.lerp(CORRIDOR_PARALLAX_MAX_YAW_RAD, std.f32.PI, drag_blend)
+
+    if input.is_dragging != 0u32 {
+        let dx = ot_finite(input.drag_delta_x, 0.0)
+        let dy = ot_finite(input.drag_delta_y, 0.0)
+        let drag_scale = std.f32.lerp(0.25, 1.0, drag_blend)
+        let next_yaw = ot_wrap_pi(state.drag_yaw - dx * DRAG_SENSITIVITY_YAW * drag_scale)
+        if drag_blend >= 0.95 {
+            state.drag_yaw = next_yaw
+        } else {
+            state.drag_yaw = std.f32.clamp(next_yaw, -max_drag_yaw, max_drag_yaw)
+        }
+        state.drag_pitch = std.f32.clamp(
+            state.drag_pitch + dy * DRAG_SENSITIVITY_PITCH * drag_scale,
+            -max_drag_pitch,
+            max_drag_pitch,
+        )
+    } else {
+        let scroll_activity = std.f32.abs(scroll_delta) + std.f32.abs(state.timeline_velocity) * dt * 2.0
+        if scroll_activity > 0.0005 {
+            let base_rate = if reduced_motion { 10.0 } else { 3.5 }
+            let scroll_boost = if reduced_motion { 24.0 } else { 10.0 }
+            let alpha = 1.0 - std.f32.exp(-(base_rate * dt + scroll_boost * scroll_activity))
+            state.drag_yaw = ot_snap_zero(std.f32.lerp(state.drag_yaw, 0.0, alpha), 0.0001)
+            state.drag_pitch = ot_snap_zero(std.f32.lerp(state.drag_pitch, 0.0, alpha), 0.0001)
+        }
+        if drag_blend <= 0.001 {
+            if reduced_motion {
+                state.drag_yaw = 0.0
+                state.drag_pitch = 0.0
+            } else {
+                state.drag_yaw = ot_damp(state.drag_yaw, 0.0, 6.0, dt)
+                state.drag_pitch = ot_damp(state.drag_pitch, 0.0, 6.0, dt)
+            }
+        }
+        if drag_blend < 0.95 {
+            state.drag_yaw = std.f32.clamp(state.drag_yaw, -max_drag_yaw, max_drag_yaw)
+            state.drag_pitch = std.f32.clamp(state.drag_pitch, -max_drag_pitch, max_drag_pitch)
+        }
+    }
+
+    // 9. Compose final camera orientation (base choreography + subtle pointer parallax + drag-look + roll)
+    let pointer_max_yaw = 1.8 * DEG_TO_RAD
+    let pointer_max_pitch = 1.1 * DEG_TO_RAD
+    let ptr_inf = state.pointer.influence
+    let ptr_yaw = -state.pointer.ndc_x * ptr_inf * pointer_max_yaw
+    let ptr_pitch = state.pointer.ndc_y * ptr_inf * pointer_max_pitch
+
+    let recomputed_fwd = cam_look.sub(cam_pos).normalize_or_zero()
+    if recomputed_fwd.length_sq() < 0.5 {
+        recomputed_fwd = math.Vec3.NEG_Z
+    }
+    let base_yaw = std.f32.atan2(-recomputed_fwd.x, -recomputed_fwd.z)
+    let base_pitch = std.f32.asin(std.f32.clamp(recomputed_fwd.y, -0.999, 0.999))
+
+    let total_yaw = ot_wrap_pi(base_yaw + ptr_yaw + state.drag_yaw)
+    let total_pitch = std.f32.clamp(base_pitch + ptr_pitch + state.drag_pitch, -MAX_TOTAL_PITCH_RAD, MAX_TOTAL_PITCH_RAD)
+    let (sy, cy) = std.f32.sin_cos(total_yaw)
+    let (sp, cp) = std.f32.sin_cos(total_pitch)
+    let final_fwd = math.Vec3.new(-sy * cp, sp, -cy * cp).normalize_or_zero()
+    let final_right = final_fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let final_up = final_right.cross(final_fwd).normalize_or_zero()
+
+    let drag_mag = std.f32.abs(state.drag_yaw) + std.f32.abs(state.drag_pitch)
+    let roll_att = std.f32.clamp(1.0 - drag_mag * 2.0, 0.0, 1.0)
+    let eff_roll = story_s.roll_rad * roll_att
+    if std.f32.abs(eff_roll) > 1e-5 {
+        let roll_q = math.Quat.from_axis_angle(final_fwd, eff_roll)
+        final_up = roll_q.mul_vec3(final_up).normalize_or_zero()
+        final_right = final_fwd.cross(final_up).normalize_or_zero()
+    }
+
+    // 10. Unwrapped yaw accumulator for canvas weave parallax
+    let heading_yaw = std.f32.atan2(final_fwd.x, -final_fwd.z)
+    if state.yaw_initialized == 0u32 {
+        state.prev_heading_yaw = heading_yaw
+        state.accum_yaw = heading_yaw
+        state.yaw_initialized = 1u32
+    } else {
+        state.accum_yaw += ot_wrap_pi(heading_yaw - state.prev_heading_yaw)
+        state.prev_heading_yaw = heading_yaw
+    }
+
+    // 11. Smooth FOV damping, projection, & CSS logical px_scale
+    if reduced_motion || state.current_fov_deg <= 1.0 {
+        state.current_fov_deg = story_s.fov_deg
+    } else {
+        state.current_fov_deg = ot_damp(state.current_fov_deg, story_s.fov_deg, 8.5, dt)
+    }
+    let fov_y_rad = std.f32.clamp(state.current_fov_deg, 32.0, 75.0) * DEG_TO_RAD
+
+    let vw = if std.f32.is_finite(input.viewport_width) && input.viewport_width > 1.0 {
+        input.viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(input.viewport_height) && input.viewport_height > 1.0 {
+        input.viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+
+    let view_matrix = math.Mat4.look_to_rh(cam_pos, final_fwd, final_up)
+    let proj_matrix = math.Mat4.perspective_rh_no(fov_y_rad, aspect, CAMERA_Z_NEAR, CAMERA_Z_FAR)
+
+    let p5 = if std.f32.is_finite(proj_matrix.y_axis.y) && proj_matrix.y_axis.y > 0.0 {
+        proj_matrix.y_axis.y
+    } else {
+        1.732
+    }
+    let px_scale = 0.5 * vh * p5
+    let focal_scale = 0.5 * 1080.0 * p5
+    let weave_offset_x = (state.accum_yaw * focal_scale) / 512.0
+    let weave_offset_y = (-total_pitch * focal_scale) / 512.0
+
+    // 12. One Thread focus dimming & cursor-pluck ray + vibration energy
+    let target_dim = if state.active_sanctuary_id < MAX_SANCTUARIES {
+        ONE_THREAD_FOCUS_DIM_FOCUSED
+    } else {
+        1.0
+    }
+    state.focus_dim = if reduced_motion {
+        target_dim
+    } else {
+        ot_damp(state.focus_dim, target_dim, 5.0, dt)
+    }
+
+    let ray_origin = cam_pos
+    let ray_dir = final_fwd
+    if state.pointer.suppressed != 0u32 {
+        state.cursor_active = 0.0
+        state.cursor_energy = 0.0
+    } else {
+        let inf = std.f32.clamp(state.pointer.influence, 0.0, 1.0)
+        let vel_mag = std.f32.hypot(state.pointer.vel_x, state.pointer.vel_y)
+        let target_energy = std.f32.clamp(vel_mag * 0.55, 0.0, 1.0) * inf
+        state.cursor_active = ot_damp(state.cursor_active, inf, 8.0, dt)
+        let e_rate = if target_energy > state.cursor_energy { 14.0 } else { 4.2 }
+        state.cursor_energy = ot_damp(state.cursor_energy, target_energy, e_rate, dt)
+
+        let tan_half_y = std.f32.tan(fov_y_rad * 0.5)
+        let tan_half_x = tan_half_y * aspect
+        let raw_ray = final_fwd
+            .add(final_right.scale(state.pointer.ndc_x * tan_half_x))
+            .add(final_up.scale(state.pointer.ndc_y * tan_half_y))
+        if raw_ray.length_sq() > 1e-8 {
+            ray_dir = raw_ray.normalize_or_zero()
+        }
+        if state.cursor_active > 0.01 {
+            state.pluck_arc_l = find_nearest_ray_arc_l(curve, ray_origin, ray_dir)
+        }
+    }
+
+    let cam_pose = CameraPose {
+        position: cam_pos,
+        forward: final_fwd,
+        up: final_up,
+        view_matrix: view_matrix,
+        proj_matrix: proj_matrix,
+        fov_y_rad: fov_y_rad,
+        px_scale: px_scale,
+        weave_offset_x: weave_offset_x,
+        weave_offset_y: weave_offset_y,
+        threshold: state.threshold,
+    }
+
+    UnifiedFlightFrame {
+        camera_pose: cam_pose,
+        camera_right: final_right,
+        story_cam_pos: story_pos,
+        story_cam_look: story_look,
+        rider_pos: rider_pos,
+        rider_fwd: fwd,
+        rider_up: frame.up,
+        fly_blend: fly_blend,
+        curvature_lateral: curv_lat,
+        curvature_vertical: curv_vert,
+        lat_vel: lat_vel,
+        vert_vel: vert_vel,
+        head_arc_l: story_s.arc_l,
+        text_zone_right: story_s.text_zone_right,
+        active_sanctuary_id: state.active_sanctuary_id,
+        active_act: state.active_act,
+        ray_origin: ray_origin,
+        ray_dir: ray_dir,
+    }
+}
+
+/// Writes unified camera pose, pointer/threshold uniforms, and One Thread ribbon uniforms
+/// (`plan.thread_uniforms[0..15]`) into `FramePlan` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn write_unified_flight_to_frame_plan(
+    state: UnifiedFlightState,
+    curve: OneThreadCurve,
+    frame: UnifiedFlightFrame,
+    time_sec: f32,
+    mut plan: FramePlan,
+) {
+    let pose = frame.camera_pose
+    plan.view_matrix = mat4_to_cols_array(pose.view_matrix)
+    plan.proj_matrix = mat4_to_cols_array(pose.proj_matrix)
+    plan.camera_pos_fov = [pose.position.x, pose.position.y, pose.position.z, pose.fov_y_rad]
+    plan.timing_px = [
+        ot_finite(time_sec, 0.0),
+        pose.px_scale,
+        pose.threshold.aperture_world_radius,
+        pose.position.z,
+    ]
+    plan.pointer_uniforms = [
+        state.pointer.ndc_x,
+        state.pointer.ndc_y,
+        state.pointer.vel_x,
+        state.pointer.vel_y,
+    ]
+    plan.pointer_threshold = [
+        state.pointer.influence,
+        pose.threshold.crossing_progress,
+        pose.threshold.iris_progress,
+        pose.threshold.beam_openness,
+    ]
+    plan.sun_dir_pad[3u64] = pose.threshold.exit_wake
+    plan.navigation_phase = pose.threshold.navigation_phase
+    plan.timeline_progress = state.timeline_progress
+    plan.active_sanctuary_index = frame.active_sanctuary_id
+    plan.active_act = frame.active_act
+
+    let weave_scale = if std.f32.is_finite(plan.composite_style[4u64]) && plan.composite_style[4u64] > 0.0 {
+        plan.composite_style[4u64]
+    } else {
+        1.0
+    }
+    plan.composite_style[14u64] = pose.weave_offset_x * weave_scale
+    plan.composite_style[15u64] = pose.weave_offset_y * weave_scale
+
+    let clip_active: f32 = if pose.position.z > 0.25 && pose.threshold.aperture_world_radius < 400.0 {
+        1.0
+    } else {
+        0.0
+    }
+
+    plan.thread_uniforms = [
+        frame.ray_origin.x,
+        frame.ray_origin.y,
+        frame.ray_origin.z,
+        state.cursor_active,
+        frame.ray_dir.x,
+        frame.ray_dir.y,
+        frame.ray_dir.z,
+        state.cursor_energy,
+        frame.head_arc_l,
+        curve.total_length,
+        state.focus_dim,
+        1.0, // uOpacity
+        clip_active,
+        ONE_THREAD_RADIUS,
+        ONE_THREAD_MIN_PX,
+        state.pluck_arc_l,
+    ]
+}

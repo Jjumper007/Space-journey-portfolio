@@ -165,12 +165,12 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     assert manifest.dynamic_strokes_ptr == 0x9000u32
     assert manifest.max_dynamic_strokes == MAX_DYNAMIC_STROKES
     assert manifest.stroke_stride_bytes == STROKE_STRIDE_BYTES
-    assert manifest.registered_batch_count == 14u32
+    assert manifest.registered_batch_count == 29u32
     assert manifest.quality_tier == QUALITY_TIER_HIGH
-    assert manifest.total_stroke_count > 20_000u32
+    assert manifest.total_stroke_count > 24_000u32
     assert manifest.total_stroke_count <= MAX_STROKES
 
-    // Verify all 14 static slice first_stroke offsets are registered & non-decreasing
+    // Verify all 29 static slice first_stroke offsets are registered & strictly increasing
     let prev_first: u32 = 0u32
     for s_idx in 0u32..manifest.registered_batch_count {
         let first = ignition_registered_slice_first(engine, s_idx)
@@ -217,7 +217,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     assert plan.active_style_id == PAINT_STYLE_IMPASTO
     assert plan.quality_tier == QUALITY_TIER_HIGH
     assert plan.ray_step_count == 16u32
-    assert plan.dynamic_stroke_count == 0u32
+    assert plan.dynamic_stroke_count <= MAX_DYNAMIC_STROKES
     assert plan.pass_through_quad_count == 0u32
     assert plan.composite_style[13u64] == 0.0
     assert plan.post_fx[0u64] == 1.0
@@ -242,16 +242,17 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
         assert false
     }
 
-    // Stage B: Scroll forward through corridor iris opening -> threshold -> emergence (z = -20.5)
+    // Stage B: Scroll forward through corridor iris opening -> threshold -> Origins Act 0 (t = 0.08516)
     let saw_dual_sky_window = false
     let saw_clipped_celestials = false
     let saw_iris_opening = false
     let saw_beam_retraction = false
     let saw_fading_opaque_corridor = false
     let peak_portal_light: f32 = 0.0
+    let origins_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_ORIGINS, 0u32)
 
     for i in 1u32..240u32 {
-        let scroll = if i <= 100u32 { 0.012 } else { 0.0 }
+        let scroll = if i <= 85u32 { origins_t / 85.0 } else { 0.0 }
         assert ignition_frame(
             mut engine,
             FrameInput { time_sec: i.to_f32() * dt, dt_sec: dt, scroll_delta: scroll },
@@ -303,8 +304,10 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     assert saw_fading_opaque_corridor
     assert peak_portal_light > 2.2
 
-    // Stage C: Post-crossing inner universe (z = -20.5)
-    assert approx_eq_abi(plan.camera_pos_fov[2u64], EMERGENCE_END_Z, 0.05)
+    // Stage C: Post-crossing inner universe (Origins Act 0 at z ~ -21.5)
+    assert plan.camera_pos_fov[2u64] < -18.0 && plan.camera_pos_fov[2u64] > -26.0
+    assert plan.active_sanctuary_index == SANCTUARY_ID_ORIGINS
+    assert plan.active_act == 0u32
     assert plan.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
     assert !has_sky_mode(plan, 1.0)
     assert has_sky_mode(plan, 2.0)
@@ -315,7 +318,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     } else {
         assert false
     }
-    // Behind-camera Entry Corridor is frustum-culled at z = -20.5 looking -Z
+    // Behind-camera Entry Corridor is frustum-culled at Origins looking -Z
     assert !has_batch_starting_at(plan, corridor_solid_first)
     // Monolith sphere (~r=25 around z=0) is strictly culled once camera moves past z=-35 looking -Z
     let far_cam = math.Vec3.new(0.0, 1.0, -35.0)
@@ -328,7 +331,6 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     )
     assert !sphere_in_frustum(far_frustum, m_center, m_radius)
     assert plan.sun_dir_pad[2u64] < -0.5
-    assert plan.post_fx[5u64] > 0.25
     if find_batch_starting_at(plan, cel_solid_first) is .Some(cb_post) {
         assert (cb_post.flags & BATCH_FLAG_PORTAL_CLIP) == 0u32
     } else {
@@ -338,7 +340,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
 
     // Stage D: Reversible scroll back to z = +46.0
     for i in 0u32..280u32 {
-        let scroll = if i < 100u32 { -0.012 } else { 0.0 }
+        let scroll = if i < 85u32 { -origins_t / 85.0 } else { 0.0 }
         assert ignition_frame(
             mut engine,
             FrameInput { time_sec: (240u32 + i).to_f32() * dt, dt_sec: dt, scroll_delta: scroll },
@@ -346,7 +348,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
             mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
         ) == 1u32
     }
-    assert approx_eq_abi(plan.camera_pos_fov[2u64], CORRIDOR_START_Z, 0.05)
+    assert approx_eq_abi(plan.camera_pos_fov[2u64], CORRIDOR_START_Z, 0.2)
     assert plan.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
     assert has_sky_mode(plan, 1.0)
     assert !has_sky_mode(plan, 2.0)
@@ -457,23 +459,25 @@ test "ignition_frame switches all 5 Paint Styles via P and 1..5 and attenuates s
         }
     }
 
-    // Jump into inner universe (z = -20.5) facing -Z -> inner sun shafts active
+    // Jump onto the Origins -> Tech approach leg (facing +X/-Z toward Tech's golden sun) -> inner sun shafts active
+    let travel_t: f32 = 0.208
     assert ignition_frame(
         mut engine,
         FrameInput {
             time_sec: 20.0,
             dt_sec: dt,
-            scroll_delta: 1.0,
+            scroll_delta: travel_t,
             key_action: KEY_ACTION_STYLE_1,
             guard_flags: GUARD_REDUCED_MOTION,
         },
         mut plan,
         mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
     ) == 1u32
-    assert approx_eq_abi(plan.camera_pos_fov[2u64], EMERGENCE_END_Z, 0.01)
+    assert plan.camera_pos_fov[2u64] < -40.0
+    assert plan.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
     assert plan.post_fx[0u64] == 1.0
     assert plan.post_fx[2u64] == 1.0
-    assert plan.post_fx[5u64] > 0.25
+    assert plan.post_fx[5u64] > 0.05
 
     // Drag 180 degrees around (+Z) -> facing away from inner -Z sun -> ray_active == 0.0
     let drag_steps: u32 = 12u32

@@ -188,7 +188,7 @@ pub fn step_threshold_metrics(mut m: ThresholdMetrics, pos: math.Vec3, dt: f32) 
     }
 }
 
-priv fn step_pointer_reactivity(mut ptr: PointerReactivityState, input: FrameInput, dt: f32) {
+pub fn step_pointer_reactivity(mut ptr: PointerReactivityState, input: FrameInput, dt: f32) {
     let coarse = (input.guard_flags & GUARD_COARSE_POINTER) != 0u32
     let reduced = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
     let is_suppressed = input.is_dragging != 0u32 || coarse || reduced
