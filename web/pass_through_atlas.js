@@ -817,11 +817,16 @@ export function createPassThroughAtlas(gl, { extAniso = null, maxAniso = 1, anis
       warmLoads.push(document.fonts.load('500 64px "IBM Plex Mono"').catch(() => null))
       warmLoads.push(document.fonts.load('600 48px "Schibsted Grotesk"').catch(() => null))
     }
+    const yieldMacro = () => new Promise((resolve) => setTimeout(resolve, 0))
     Promise.all([document.fonts.ready, ...warmLoads])
-      .then(() => {
+      .then(async () => {
         if (disposed) return
         drawTechCodeTokens(ctx)
+        await yieldMacro()
+        if (disposed) return
         drawSpatialGraphBottomHalf(ctx)
+        await yieldMacro()
+        if (disposed) return
         uploadFull()
         fontsReadyUploaded = true
       })

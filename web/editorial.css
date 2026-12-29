@@ -1380,6 +1380,10 @@ a:focus-visible,
     transform var(--dur-ui) var(--ease-out-expo);
 }
 
+.audio-toggle[hidden] {
+  display: none;
+}
+
 .audio-toggle:hover,
 .audio-toggle:focus-visible {
   opacity: 1;

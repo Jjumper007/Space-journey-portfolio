@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: Lossless GPU Pipeline Optimizations and Scalable v2 Frame ABI
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Blood implements the arc-length parameterized `One Thread` flight spline with parallel-transport frames and the monotonic, reversible unified scroll timeline alternating travel segments with 3-act inspection segments across `Origins`, `Tech`, `Python & AI`, `AYA`, `DataHelper`, `ValenHack`, and `Data Science`.
 - [x] `One Thread` renders both its `Stroke Cloud` bristle sheath and its 900-segment continuous luminous ribbon mesh in WebGL2, vibrating like a plucked string with traveling wave crests when the visitor sweeps the pointer across it and clipping cleanly to the `Entry Portal` iris prior to crossing.

@@ -470,7 +470,8 @@ void main() {
   vProg = prog;
   vWet = wet;
   vFogAmt = fogAmt;
-  vAlphaMul = threadVis * uOpacity * (isDome ? 1.0 : smoothstep(0.03, 0.14, nearThin));
+  float longRibbonNearFade = (!isDome && facing == 0 && len > 2.2) ? smoothstep(5.5, 13.5, dist) : 1.0;
+  vAlphaMul = threadVis * uOpacity * (isDome ? 1.0 : smoothstep(0.03, 0.14, nearThin)) * longRibbonNearFade;
   vPointerWake = pointerWake;
   vScreenBodyK = bodyK;
   vSunVis = sunVis;
@@ -914,7 +915,7 @@ void main() {
   float wake = smoothstep(uHeadL + 18.0, uHeadL - 6.0, vArcL);
   float presence = mix(0.48, 1.0, wake);
 
-  float nearFade = mix(0.28, 1.0, smoothstep(0.8, 6.5, distance(uCameraPos, vWorld)));
+  float nearFade = smoothstep(5.0, 13.0, distance(uCameraPos, vWorld));
   float endFade = smoothstep(1.0, 0.992, vArcU);
 
   vec3 aheadCol = vec3(0.96, 0.55, 0.28);
@@ -2591,6 +2592,10 @@ async function boot() {
   gl.useProgram(strokeProg.prog)
   gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
 
+  if (bootData.bootMode === 'worker') {
+    await yieldToMain()
+  }
+
   // 4. Zero-copy GPU uploads (yield between heavy uploads so main-thread tasks stay < 50 ms)
   const extAniso =
     gl.getExtension('EXT_texture_filter_anisotropic') ||
@@ -2674,6 +2679,10 @@ async function boot() {
   gl.generateMipmap(gl.TEXTURE_2D)
 
   const blackTex = createBlackPixelTexture(gl)
+
+  if (bootData.bootMode === 'worker') {
+    await yieldToMain()
+  }
 
   // 2048x2048 Canvas2D Pass-Through Typography Atlas (top half: 32 Tech CODE_TOKENS; bottom half: Ticket 08 hook)
   const passThroughAtlas = createPassThroughAtlas(gl, {

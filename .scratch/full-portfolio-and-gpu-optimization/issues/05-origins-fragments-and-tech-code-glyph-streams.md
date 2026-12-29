@@ -4,7 +4,7 @@
 
 **Blocked by:** 04: Pre-Interleaved Sanctuary Asset Packer, Progressive Worker Streaming, and Prefix LOD
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The WebGL2 host adds the lightweight instanced `PassThroughQuad` MRT program writing `gAux.b = -1.0` (bypassing impasto slope embossing, charcoal contours, bloom extraction, and crepuscular rays per ADR-0001) backed by local `.woff2` *Schibsted Grotesk* and *IBM Plex Mono* fonts copied into the web assets and rasterized into a crisp Canvas2D glyph/label atlas, driven declaratively from Blood's fixed `PassThroughQuad` array in `FramePlan`.
 - [x] In `Origins`, Blood computes per-frame model matrices for all 8 levitating mineral fragment layers (`fragment_0..7`), gentle orbital rotation for the `orbit` ribbon layer, waterfall shimmer, and the warm core point light modulated by `Paint Front` awakening, distance fade, and harmonic pulse boost.

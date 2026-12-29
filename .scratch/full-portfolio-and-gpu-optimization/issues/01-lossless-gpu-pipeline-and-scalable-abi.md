@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The `@repr(C)` initialization manifest and declarative `FramePlan` ABI are upgraded cleanly to `v2`—preserving a single global `Paint Style` per frame, zero JavaScript imports, and `@budget(max_heap_allocs: 0)` in `ignition_frame`—with expanded `DrawBatch` capacity (`>= 128`), strip-LOD selector (`6x2` vs `2x1`), fixed pre-allocated capacities for dynamic strokes (`512`) and pass-through 3D quads (`192`), and an exported `Sanctuary` slice-registration entrypoint.
 - [x] Blood generates a half-resolution `RG8` `Brush Tip` height-gradient texture alongside the `Brush Tip` atlas and packs pre-computed linen and cold-press paper slope derivatives into the procedural canvas-weave texture; the `Stroke Cloud` fragment shader uses 1 gradient lookup for foreground relief and 0 extra relief lookups on `Painted Sky Dome` strokes, while the canvas composite shader performs 0 neighbor weave fetches in `Watercolour` or on uncovered canvas and samples the 4 cardinal auxiliary-buffer neighbors only once for both impasto slope lighting and charcoal silhouette contours.

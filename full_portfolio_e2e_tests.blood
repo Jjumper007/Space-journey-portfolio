@@ -1,0 +1,1011 @@
+namespace painted_ignition
+
+// Wave 6A / Ticket 10 Full-Portfolio End-to-End Integration & Zero-Allocation Test Suite:
+// Exercises the ENTIRE integrated Blood engine with ALL 7 Sanctuaries registered,
+// Intro Cover dismissal with sound, full tour journey from Entry Corridor across Entry Portal
+// through Origins, Tech (105 glyphs), Python & AI (Companion Robot 3D click + Q&A reaction),
+// AYA (all 4 cases + 3D pan/monolith click), Data Science, ValenHack (20-node graph + 23 quads
+// + 3D node click + 4 routes), and DataHelper (20-node KG+SQL graph + 23 quads + 3D node click
+// + 4 modes), all 5 Paint Styles, all 3 quality tiers (High/Balanced/Low), all 13 ?shot= presets,
+// and procedural audio envelopes/one-shots — strictly asserting @budget(max_heap_allocs: 0)
+// and std.perf.heap_allocs() delta == 0 across steady-state frames.
+
+priv fn e2e_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn e2e_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+priv fn e2e_mat4_from_cols(c: [f32; 16]) -> math.Mat4 {
+    math.Mat4 {
+        x_axis: math.Vec4.new(c[0u64], c[1u64], c[2u64], c[3u64]),
+        y_axis: math.Vec4.new(c[4u64], c[5u64], c[6u64], c[7u64]),
+        z_axis: math.Vec4.new(c[8u64], c[9u64], c[10u64], c[11u64]),
+        w_axis: math.Vec4.new(c[12u64], c[13u64], c[14u64], c[15u64]),
+    }
+}
+
+priv fn e2e_project_to_ndc(plan: FramePlan, world_pt: math.Vec3) -> (f32, f32) {
+    let view = e2e_mat4_from_cols(plan.view_matrix)
+    let proj = e2e_mat4_from_cols(plan.proj_matrix)
+    let vp = proj.mul(view)
+    let clip = vp.mul_vec4(math.Vec4.new(world_pt.x, world_pt.y, world_pt.z, 1.0))
+    if !std.f32.is_finite(clip.w) || std.f32.abs(clip.w) < 1e-6 {
+        return (0.0, 0.0)
+    }
+    (clip.x / clip.w, clip.y / clip.w)
+}
+
+priv fn e2e_make_origins_desc(base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_ORIGINS,
+        layer_count: 11u32,
+        total_strokes: 36_200u32,
+    }
+    let roles: [u32; 11] = [
+        ROLE_STATIC_ENV, ROLE_WATER, ROLE_ORIGINS_ORBIT,
+        ROLE_ORIGINS_FRAGMENT_0, ROLE_ORIGINS_FRAGMENT_0 + 1u32,
+        ROLE_ORIGINS_FRAGMENT_0 + 2u32, ROLE_ORIGINS_FRAGMENT_0 + 3u32,
+        ROLE_ORIGINS_FRAGMENT_0 + 4u32, ROLE_ORIGINS_FRAGMENT_0 + 5u32,
+        ROLE_ORIGINS_FRAGMENT_0 + 6u32, ROLE_ORIGINS_FRAGMENT_7,
+    ]
+    let counts: [u32; 11] = [
+        34_394u32, 320u32, 286u32,
+        150u32, 150u32, 150u32, 150u32, 150u32, 150u32, 150u32, 150u32,
+    ]
+    let cursor = base
+    for i in 0u64..11u64 {
+        let is_solid = i == 0u64 || i >= 3u64
+        let flags: u32 = (if is_solid { 7u32 } else { 5u32 })
+            | (if i == 0u64 { LAYER_FLAG_LOD_ELIGIBLE } else { 0u32 })
+        desc.layers[i] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: counts[i],
+            blend_mode: if is_solid { BLEND_OPAQUE } else { BLEND_ADDITIVE },
+            flags: flags,
+            layer_role: roles[i],
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+        cursor += counts[i]
+    }
+    for f in 0u64..8u64 {
+        let ang = f.to_f32() * 0.785398
+        desc.pivots[f * 4u64 + 0u64] = std.f32.cos(ang) * 4.5
+        desc.pivots[f * 4u64 + 1u64] = 2.0 + (f % 3u64).to_f32() * 0.8
+        desc.pivots[f * 4u64 + 2u64] = std.f32.sin(ang) * 4.5
+    }
+    desc
+}
+
+priv fn e2e_make_tech_desc(base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_TECH,
+        layer_count: 4u32,
+        total_strokes: 36_800u32,
+    }
+    let roles: [u32; 4] = [ROLE_STATIC_ENV, ROLE_TECH_WASH, ROLE_TECH_MATH, ROLE_TECH_CODE]
+    let counts: [u32; 4] = [33_095u32, 905u32, 1_400u32, 1_400u32]
+    let cursor = base
+    for i in 0u64..4u64 {
+        let is_wash = i == 1u64
+        desc.layers[i] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: counts[i],
+            blend_mode: if is_wash { BLEND_TRANSLUCENT } else { BLEND_OPAQUE },
+            flags: (if is_wash { 5u32 } else { 7u32 })
+                | (if i == 0u64 { LAYER_FLAG_LOD_ELIGIBLE } else { 0u32 }),
+            layer_role: roles[i],
+            bounding_sphere: [0.0, 2.0, 0.0, 18.0],
+        }
+        cursor += counts[i]
+    }
+    desc
+}
+
+priv fn e2e_make_python_ai_desc(base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_PYTHON_AI,
+        layer_count: 12u32,
+        total_strokes: 35_771u32,
+        group_offset: [0.0, -3.55, 0.0, 0.0],
+    }
+    desc.pivots[0u64] = 1.48
+    desc.pivots[1u64] = 0.95
+    let counts: [u32; 12] = [
+        21_361u32, 2_682u32, 320u32,
+        5_858u32, 23u32, 3_185u32, 30u32,
+        1_120u32, 1_120u32, 24u32, 24u32, 24u32,
+    ]
+    let blends: [u32; 12] = [
+        0u32, 0u32, 2u32, 0u32, 2u32, 0u32, 2u32, 0u32, 0u32, 2u32, 2u32, 2u32,
+    ]
+    let roles: [u32; 12] = [
+        ROLE_STATIC_ENV, ROLE_WATER, ROLE_PY_POOL_GLINT,
+        ROLE_ROBOT_HEAD_SOLID, ROLE_ROBOT_HEAD_GLOW,
+        ROLE_ROBOT_TORSO_SOLID, ROLE_ROBOT_TORSO_GLOW,
+        ROLE_ROBOT_LEFT_ARM, ROLE_ROBOT_RIGHT_ARM,
+        ROLE_ROBOT_HOVER_WAVE_0, ROLE_ROBOT_HOVER_WAVE_1, ROLE_ROBOT_HOVER_WAVE_2,
+    ]
+    let cursor = base
+    for i in 0u64..12u64 {
+        let lod_bit: u32 = if i <= 1u64 { LAYER_FLAG_LOD_ELIGIBLE } else { 0u32 }
+        desc.layers[i] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: counts[i],
+            blend_mode: blends[i],
+            flags: (if blends[i] == BLEND_OPAQUE { 7u32 } else { 5u32 }) | lod_bit,
+            layer_role: roles[i],
+            bounding_sphere: [0.0, 0.0, 0.0, 12.0],
+        }
+        cursor += counts[i]
+    }
+    desc
+}
+
+priv fn e2e_make_aya_desc(base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_AYA,
+        layer_count: 14u32,
+        total_strokes: 32_218u32,
+    }
+    desc.pivots[0u64] = 0.0
+    desc.pivots[1u64] = 5.2
+    desc.pivots[2u64] = -0.4
+    desc.pivots[3u64] = 3.4
+    desc.pivots[4u64] = -3.4
+    desc.pivots[5u64] = 2.9
+    desc.pivots[6u64] = -0.4
+    desc.pivots[7u64] = 2.3
+    desc.pivots[8u64] = 3.4
+    desc.pivots[9u64] = 2.9
+    desc.pivots[10u64] = -0.4
+    desc.pivots[12u64] = 0.0
+    desc.pivots[13u64] = 7.6
+    desc.pivots[14u64] = -0.4
+    desc.pivots[16u64] = -1.6
+    desc.pivots[17u64] = 0.56
+    desc.pivots[18u64] = 8.5
+
+    let tiers: [math.Vec3; 6] = [
+        math.Vec3.new(-4.4589, 6.71, -2.6014),
+        math.Vec3.new(-3.1091, 6.11, -3.8914),
+        math.Vec3.new(-1.2217, 5.56, -4.6297),
+        math.Vec3.new(1.2217, 5.01, -4.6297),
+        math.Vec3.new(3.1091, 4.51, -3.8914),
+        math.Vec3.new(4.4589, 4.01, -2.6014),
+    ]
+    for i in 0u64..6u64 {
+        desc.pivots[20u64 + i * 4u64 + 0u64] = tiers[i].x
+        desc.pivots[20u64 + i * 4u64 + 1u64] = tiers[i].y
+        desc.pivots[20u64 + i * 4u64 + 2u64] = tiers[i].z
+    }
+
+    let counts: [u32; 14] = [
+        26_308u32, 1_372u32, 277u32, 779u32, 857u32, 1_044u32, 1_044u32, 249u32,
+        43u32, 45u32, 47u32, 49u32, 51u32, 53u32,
+    ]
+    let blends: [u32; 14] = [
+        0u32, 1u32, 2u32, 0u32, 0u32, 0u32, 0u32, 2u32,
+        2u32, 2u32, 2u32, 2u32, 2u32, 2u32,
+    ]
+    let roles: [u32; 14] = [
+        ROLE_STATIC_ENV, ROLE_WATER, ROLE_GLOW,
+        ROLE_AYA_SIGNOFF_STONE, ROLE_AYA_BEAM, ROLE_AYA_OLD_PAN, ROLE_AYA_NEW_PAN,
+        ROLE_AYA_SWEEP_STREAM,
+        ROLE_AYA_TIER_GLOW_1, ROLE_AYA_TIER_GLOW_1 + 1u32, ROLE_AYA_TIER_GLOW_1 + 2u32,
+        ROLE_AYA_TIER_GLOW_1 + 3u32, ROLE_AYA_TIER_GLOW_1 + 4u32, ROLE_AYA_TIER_GLOW_6,
+    ]
+    let cursor = base
+    for i in 0u64..14u64 {
+        let lod_bit: u32 = if i <= 1u64 { LAYER_FLAG_LOD_ELIGIBLE } else { 0u32 }
+        desc.layers[i] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: counts[i],
+            blend_mode: blends[i],
+            flags: (if blends[i] == BLEND_OPAQUE { 7u32 } else { 5u32 }) | lod_bit,
+            layer_role: roles[i],
+            bounding_sphere: [0.0, 4.0, 0.0, 12.0],
+        }
+        cursor += counts[i]
+    }
+    desc
+}
+
+priv fn e2e_make_project_pair_desc(sid: u32, base: u32, opaque_n: u32, trans_n: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: sid,
+        layer_count: 2u32,
+        total_strokes: opaque_n + trans_n,
+    }
+    desc.layers[0u64] = SanctuaryLayerDesc {
+        first_stroke: base,
+        stroke_count: opaque_n,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+        layer_role: ROLE_STATIC_ENV,
+        bounding_sphere: [0.0, 2.0, 0.0, 16.0],
+    }
+    desc.layers[1u64] = SanctuaryLayerDesc {
+        first_stroke: base + opaque_n,
+        stroke_count: trans_n,
+        blend_mode: BLEND_TRANSLUCENT,
+        flags: 5u32 | LAYER_FLAG_LOD_ELIGIBLE,
+        layer_role: ROLE_WATER,
+        bounding_sphere: [0.0, 2.0, 0.0, 16.0],
+    }
+    desc
+}
+
+priv fn e2e_make_data_science_desc(base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_DATA_SCIENCE,
+        layer_count: 4u32,
+        total_strokes: 39_185u32,
+    }
+    let counts: [u32; 4] = [35_961u32, 2_524u32, 420u32, 280u32]
+    let blends: [u32; 4] = [BLEND_OPAQUE, BLEND_OPAQUE, BLEND_ADDITIVE, BLEND_ADDITIVE]
+    let roles: [u32; 4] = [ROLE_STATIC_ENV, ROLE_STATIC_ENV, ROLE_DS_WIND, ROLE_DS_PACKETS]
+    let cursor = base
+    for i in 0u64..4u64 {
+        let lod_bit: u32 = if i <= 1u64 { LAYER_FLAG_LOD_ELIGIBLE } else { 0u32 }
+        desc.layers[i] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: counts[i],
+            blend_mode: blends[i],
+            flags: (if blends[i] == BLEND_OPAQUE { 7u32 } else { 5u32 }) | lod_bit,
+            layer_role: roles[i],
+            bounding_sphere: [0.0, 3.0, 0.0, 16.0],
+        }
+        cursor += counts[i]
+    }
+    desc
+}
+
+priv fn e2e_assert_plan_finite(plan: FramePlan) {
+    assert plan.batch_count > 0u32 && plan.batch_count <= MAX_DRAW_BATCHES
+    assert plan.dynamic_stroke_count <= MAX_DYNAMIC_STROKES
+    assert plan.pass_through_quad_count <= MAX_PASS_THROUGH_QUADS
+    for i in 0u64..16u64 {
+        assert std.f32.is_finite(plan.view_matrix[i])
+        assert std.f32.is_finite(plan.proj_matrix[i])
+    }
+    for i in 0u64..8u64 {
+        assert std.f32.is_finite(plan.audio_envelopes[i])
+    }
+    for i in 0u32..plan.batch_count {
+        let b = plan.batches[i.to_u64()]
+        assert b.stroke_count > 0u32
+        assert std.f32.is_finite(b.opacity)
+        assert std.f32.is_finite(b.awaken)
+        assert std.f32.is_finite(b.bounding_sphere[3u64])
+    }
+    for i in 0u32..plan.pass_through_quad_count {
+        let q = plan.pass_through_quads[i.to_u64()]
+        for k in 0u64..4u64 {
+            assert std.f32.is_finite(q.center_width[k])
+            assert std.f32.is_finite(q.right_height[k])
+            assert std.f32.is_finite(q.up_opacity[k])
+            assert std.f32.is_finite(q.uv_rect_flags[k])
+        }
+        assert q.center_width[3u64] >= 0.0
+        assert q.right_height[3u64] >= 0.0
+    }
+}
+
+test "Full-portfolio E2E: all 7 Sanctuaries, full tour, 3D picking, 5 styles, 3 tiers, 13 shots, and audio with 0 steady-state heap allocs" {
+    let eng = EngineState {}
+    let man = InitManifest {}
+    let plan = FramePlan {}
+
+    let atlas = Vec.filled<u8>(ATLAS_BYTE_LEN.to_u64(), 0u8)
+    let grad = Vec.filled<u8>(GRAD_BYTE_LEN.to_u64(), 0u8)
+    let weave = Vec.filled<u8>(WEAVE_BYTE_LEN.to_u64(), 0u8)
+    let verts = Vec.filled<f32>(STRIP_VERTICES_FLOAT_LEN.to_u64(), 0.0)
+    let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 0u16)
+    let lod_verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), 0.0)
+    let lod_indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 0u16)
+    let strokes = Vec.filled<f32>(64_000u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    assert ignition_init(
+        mut eng,
+        mut man,
+        mut atlas.slice_mut(0u64, atlas.len()),
+        mut grad.slice_mut(0u64, grad.len()),
+        mut weave.slice_mut(0u64, weave.len()),
+        mut verts.slice_mut(0u64, verts.len()),
+        mut indices.slice_mut(0u64, indices.len()),
+        mut lod_verts.slice_mut(0u64, lod_verts.len()),
+        mut lod_indices.slice_mut(0u64, lod_indices.len()),
+        mut strokes.slice_mut(0u64, strokes.len()),
+        BufferPointers {
+            quality_tier: QUALITY_TIER_HIGH,
+            initial_style_id: PAINT_STYLE_IMPASTO,
+        },
+    ) == 1u32
+    assert man.magic == ABI_MAGIC
+    assert man.version == ABI_VERSION
+    assert man.registered_batch_count == 53u32
+
+    // Pre-build all 7 realistic Sanctuary descriptors (offset past static slab)
+    let s0 = e2e_make_origins_desc(100_000u32)
+    let s1 = e2e_make_tech_desc(140_000u32)
+    let s2 = e2e_make_python_ai_desc(180_000u32)
+    let s3 = e2e_make_aya_desc(220_000u32)
+    let s4 = e2e_make_project_pair_desc(SANCTUARY_ID_DATAHELPER, 260_000u32, 34_905u32, 1_472u32)
+    let s5 = e2e_make_project_pair_desc(SANCTUARY_ID_VALENHACK, 300_000u32, 32_815u32, 2_498u32)
+    let s6 = e2e_make_data_science_desc(340_000u32)
+
+    let dt: f32 = 1.0 / 60.0
+    let allocs_before = std.perf.heap_allocs()
+    let total_frames = e2e_run_zero_alloc(|| {
+        let frames: u32 = 0u32
+        let t_sec: f32 = 0.0
+        let dyn_sl = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+
+        // 1. Register all 7 Sanctuaries zero-alloc
+        assert ignition_register_sanctuary(mut eng, s0) == 1u32
+        assert ignition_register_sanctuary(mut eng, s1) == 1u32
+        assert ignition_register_sanctuary(mut eng, s2) == 1u32
+        assert ignition_register_sanctuary(mut eng, s3) == 1u32
+        assert ignition_register_sanctuary(mut eng, s4) == 1u32
+        assert ignition_register_sanctuary(mut eng, s5) == 1u32
+        assert ignition_register_sanctuary(mut eng, s6) == 1u32
+        assert eng.sanctuary_loaded_mask == SHOT_ALL_SANCTUARIES_MASK
+
+        // 2. Entry Corridor with Intro Cover active (muted before dismissal)
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: t_sec, dt_sec: dt, viewport_width: 1920.0, viewport_height: 1080.0 },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.reserved_hdr[3u64] == 0u32
+        assert plan.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+        assert e2e_approx(plan.audio_envelopes[0u64], 0.0, 1e-6)
+        e2e_assert_plan_finite(plan)
+
+        // 3. Dismiss Intro Cover with sound enabled (action_arg = 1)
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_DISMISS_INTRO,
+                action_arg: 1u32,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.reserved_hdr[3u64] == 1u32
+        assert plan.reserved_hdr[1u64] == 1u32
+        assert e2e_approx(plan.audio_envelopes[0u64], AUDIO_MASTER_GAIN_ACTIVE, 1e-5)
+
+        // Trigger harmonic pulse ripple -> AUDIO_FLAG_PULSE
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_TRIGGER_PULSE,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert (plan.audio_flags & AUDIO_FLAG_PULSE) != 0u32
+
+        // 4. Cross Entry Portal to Origins (stop 1) -> verify portal crossing, awakening, dock, and light Slot 1
+        let saw_portal_fwd = false
+        let saw_awaken = false
+        let saw_dock = false
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_STOP,
+                action_arg: TOUR_STOP_ORIGINS,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..70u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput { time_sec: t_sec, dt_sec: dt, viewport_width: 1920.0, viewport_height: 1080.0 },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            if (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_FWD) != 0u32 {
+                saw_portal_fwd = true
+            }
+            if (plan.audio_flags & AUDIO_FLAG_AWAKEN) != 0u32 {
+                saw_awaken = true
+            }
+            if (plan.audio_flags & AUDIO_FLAG_DOCK) != 0u32 {
+                saw_dock = true
+            }
+        }
+        assert saw_portal_fwd
+        assert saw_awaken
+        assert saw_dock
+        assert plan.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+        assert plan.active_sanctuary_index == SANCTUARY_ID_ORIGINS
+        assert plan.point_light_col[ORIGINS_LIGHT_SLOT_INDEX * 4u64 + 3u64] > 0.05
+        e2e_assert_plan_finite(plan)
+
+        // 5. Jump to Tech (Act 1) -> verify 105 PassThroughQuad syntax glyphs + Tech point lights
+        let tech_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_TECH, 0u32)
+        let tech_milli = (tech_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: tech_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_TECH
+        assert plan.pass_through_quad_count == TECH_GLYPH_COUNT
+        assert plan.point_light_col[TECH_SUN_LIGHT_SLOT_INDEX * 4u64 + 3u64] > 0.05
+        e2e_assert_plan_finite(plan)
+
+        // 6. Jump to Python & AI Act 3 -> Companion Robot 3D hover/click + Q&A reaction + AUDIO_FLAG_ROBOT_CHIME
+        let py_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_PYTHON_AI, 2u32)
+        let py_milli = (py_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: py_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_PYTHON_AI
+        let (robot_center, _) = compute_companion_robot_hitbox(eng.companion_robot, s2, t_sec, true)
+        let (rx, ry) = e2e_project_to_ndc(plan, robot_center)
+        let prev_reactions = eng.editorial.robot_reaction_count
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                pointer_active: 1u32,
+                pointer_ndc_x: rx,
+                pointer_ndc_y: ry,
+                action_code: ACTION_POINTER_CLICK_3D,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.hovered_target_id == HOVER_TARGET_COMPANION_ROBOT
+        assert eng.editorial.robot_reaction_count == prev_reactions + 1u32
+        assert (plan.audio_flags & AUDIO_FLAG_ROBOT_CHIME) != 0u32
+
+        // Companion Robot Q&A selector triggers a second reaction chime
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_SELECT_ROBOT_QA,
+                action_arg: 3u32,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert eng.editorial.robot_qa_idx == 3u32
+        assert eng.editorial.robot_reaction_count == prev_reactions + 2u32
+        assert (plan.audio_flags & AUDIO_FLAG_ROBOT_CHIME) != 0u32
+        e2e_assert_plan_finite(plan)
+
+        // 7. Jump to AYA Act 2 -> exercise all 4 cases + 3D pan click
+        let aya_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_AYA, 1u32)
+        let aya_milli = (aya_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: aya_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_AYA
+        for c in 0u32..AYA_CASE_COUNT {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    action_code: ACTION_SELECT_CASE_OR_MODE,
+                    action_arg: (SANCTUARY_ID_AYA << 8u32) | c,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert (plan.active_case_or_mode & 0x3u32) == c
+        }
+        // Project AYA NEW pan center and click it -> Case 3 equilibrium (or cycles from 3 to 0 via pan click)
+        let aya_spec = sanctuary_fan_spec(SANCTUARY_ID_AYA)
+        let aya_pivots = extract_aya_pivots(s3)
+        let (old_local, _) = compute_aya_pan_local_positions(aya_pivots, eng.aya_arbiter.effective_tilt_rad)
+        let cy = std.f32.cos(aya_spec.diorama_yaw)
+        let sy = std.f32.sin(aya_spec.diorama_yaw)
+        let old_world = math.Vec3.new(
+            aya_spec.position.x + old_local.x * cy + old_local.z * sy,
+            aya_spec.position.y + old_local.y,
+            aya_spec.position.z - old_local.x * sy + old_local.z * cy,
+        )
+        let (ax, ay) = e2e_project_to_ndc(plan, old_world)
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                pointer_active: 1u32,
+                pointer_ndc_x: ax,
+                pointer_ndc_y: ay,
+                action_code: ACTION_POINTER_CLICK_3D,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.hovered_target_id == HOVER_TARGET_AYA_OLD_PAN
+        assert (plan.active_case_or_mode & 0x3u32) == AYA_CASE_2297
+        e2e_assert_plan_finite(plan)
+
+        // 8. Jump to ValenHack Act 2 -> 23 PassThroughQuads, 4 routes, and 3D node click
+        let vh_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_VALENHACK, 1u32)
+        let vh_milli = (vh_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: vh_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_VALENHACK
+        assert plan.pass_through_quad_count == VALENHACK_NODE_COUNT + VALENHACK_CARD_COUNT
+        for r in 0u32..VALENHACK_ROUTE_COUNT {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    action_code: ACTION_SELECT_CASE_OR_MODE,
+                    action_arg: (SANCTUARY_ID_VALENHACK << 8u32) | r,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert ((plan.active_case_or_mode >> 4u32) & 0x3u32) == r
+        }
+        let vh_node_w = compute_graph_node_world_pos(
+            false,
+            3u32,
+            eng.spatial_graphs.vh_stage_w,
+            t_sec,
+            true,
+        )
+        let (vx, vy) = e2e_project_to_ndc(plan, vh_node_w)
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                pointer_active: 1u32,
+                pointer_ndc_x: vx,
+                pointer_ndc_y: vy,
+                action_code: ACTION_POINTER_CLICK_3D,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.hovered_target_id >= HOVER_TARGET_VH_NODE_BASE
+            && plan.hovered_target_id < HOVER_TARGET_VH_NODE_BASE + VALENHACK_NODE_COUNT
+        e2e_assert_plan_finite(plan)
+
+        // 9. Jump to DataHelper Act 2 -> 23 PassThroughQuads, 4 modes, and 3D node click
+        let dh_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_DATAHELPER, 1u32)
+        let dh_milli = (dh_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: dh_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_DATAHELPER
+        assert plan.pass_through_quad_count == DATAHELPER_NODE_COUNT + DATAHELPER_CARD_COUNT
+        for m in 0u32..DATAHELPER_MODE_COUNT {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    action_code: ACTION_SELECT_CASE_OR_MODE,
+                    action_arg: (SANCTUARY_ID_DATAHELPER << 8u32) | m,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert ((plan.active_case_or_mode >> 2u32) & 0x3u32) == m
+        }
+        let dh_node_w = compute_graph_node_world_pos(
+            true,
+            2u32,
+            eng.spatial_graphs.dh_stage_w,
+            t_sec,
+            true,
+        )
+        let (dx, dy) = e2e_project_to_ndc(plan, dh_node_w)
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                pointer_active: 1u32,
+                pointer_ndc_x: dx,
+                pointer_ndc_y: dy,
+                action_code: ACTION_POINTER_CLICK_3D,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.hovered_target_id >= HOVER_TARGET_DH_NODE_BASE
+            && plan.hovered_target_id < HOVER_TARGET_DH_NODE_BASE + DATAHELPER_NODE_COUNT
+        e2e_assert_plan_finite(plan)
+
+        // 10. Jump to Data Science Act 1 -> verify alpenglow Point Light Slot 6
+        let ds_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_DATA_SCIENCE, 0u32)
+        let ds_milli = (ds_t * 1000.0 + 0.5).to_u32()
+        assert ignition_frame(
+            mut eng,
+            FrameInput {
+                time_sec: t_sec,
+                dt_sec: dt,
+                viewport_width: 1920.0,
+                viewport_height: 1080.0,
+                action_code: ACTION_JUMP_TIMELINE_MILLI,
+                action_arg: ds_milli,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        for _ in 0u32..40u32 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+        }
+        assert plan.active_sanctuary_index == SANCTUARY_ID_DATA_SCIENCE
+        assert plan.point_light_col[DS_LIGHT_SLOT_INDEX * 4u64 + 3u64] > 0.05
+        e2e_assert_plan_finite(plan)
+
+        // 11. Cycle all 5 global Paint Styles + Clean Canvas + Audio mute/unmute
+        let style_keys: [u32; 5] = [
+            KEY_ACTION_STYLE_1,
+            KEY_ACTION_STYLE_2,
+            KEY_ACTION_STYLE_3,
+            KEY_ACTION_STYLE_4,
+            KEY_ACTION_STYLE_5,
+        ]
+        for s in 0u64..5u64 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    key_action: style_keys[s],
+                    guard_flags: GUARD_REDUCED_MOTION,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert plan.active_style_id == s.to_u32()
+            e2e_assert_plan_finite(plan)
+        }
+
+        // Toggle Clean Canvas (H) and Audio (M) on/off
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: t_sec, dt_sec: dt, action_code: ACTION_TOGGLE_CLEAN_CANVAS },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.clean_canvas_active == 1u32
+
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: t_sec, dt_sec: dt, action_code: ACTION_TOGGLE_AUDIO },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.reserved_hdr[1u64] == 0u32
+        assert e2e_approx(plan.audio_envelopes[0u64], 0.0, 1e-6)
+
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: t_sec, dt_sec: dt, action_code: ACTION_TOGGLE_AUDIO },
+            mut plan,
+            mut dyn_sl,
+        ) == 1u32
+        frames += 1u32
+        t_sec += dt
+        assert plan.reserved_hdr[1u64] == 1u32
+        assert e2e_approx(plan.audio_envelopes[0u64], AUDIO_MASTER_GAIN_ACTIVE, 1e-5)
+
+        // 12. Exercise all 3 quality tiers (High / Balanced / Low) on S05 panoramic vista (all 7 loaded)
+        let tiers: [u32; 3] = [QUALITY_TIER_HIGH, QUALITY_TIER_BALANCED, QUALITY_TIER_LOW]
+        let tier_strokes: [u32; 3] = [0u32; 3]
+        for ti in 0u64..3u64 {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    quality_tier: tiers[ti],
+                    shot_preset_id: SHOT_PRESET_S05,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert plan.shot_ready == 1u32
+            assert plan.quality_tier == tiers[ti]
+            let expected_rays: u32 = if tiers[ti] == QUALITY_TIER_HIGH { 16u32 } else { 12u32 }
+            assert plan.ray_step_count == expected_rays
+            let sum: u32 = 0u32
+            for bi in 0u32..plan.batch_count {
+                sum += plan.batches[bi.to_u64()].stroke_count
+            }
+            tier_strokes[ti] = sum
+            e2e_assert_plan_finite(plan)
+        }
+        // Prefix LOD reduces distant Sanctuary stroke load monotonically: High > Balanced > Low
+        assert tier_strokes[0u64] > tier_strokes[1u64]
+        assert tier_strokes[1u64] > tier_strokes[2u64]
+
+        // 13. Exercise ALL 13 canonical ?shot= presets (S01..S05 + all 7 Sanctuaries + AYA Equilibrium)
+        for pid in 1u32..=SHOT_PRESET_COUNT {
+            assert ignition_frame(
+                mut eng,
+                FrameInput {
+                    time_sec: t_sec,
+                    dt_sec: dt,
+                    viewport_width: 1920.0,
+                    viewport_height: 1080.0,
+                    quality_tier: QUALITY_TIER_HIGH,
+                    shot_preset_id: pid,
+                },
+                mut plan,
+                mut dyn_sl,
+            ) == 1u32
+            frames += 1u32
+            t_sec += dt
+            assert plan.shot_ready == 1u32
+            assert plan.clean_canvas_active == 1u32
+            assert plan.audio_flags == 0u32
+            if pid == SHOT_PRESET_TECH || pid == SHOT_PRESET_S01 {
+                assert plan.pass_through_quad_count == TECH_GLYPH_COUNT
+            } else if pid == SHOT_PRESET_DATAHELPER {
+                assert plan.pass_through_quad_count == DATAHELPER_NODE_COUNT + DATAHELPER_CARD_COUNT
+            } else if pid == SHOT_PRESET_VALENHACK || pid == SHOT_PRESET_S04 {
+                assert plan.pass_through_quad_count == VALENHACK_NODE_COUNT + VALENHACK_CARD_COUNT
+            }
+            e2e_assert_plan_finite(plan)
+        }
+
+        frames
+    })
+    let allocs_after = std.perf.heap_allocs()
+
+    assert total_frames > 300u32
+    assert allocs_after == allocs_before
+}
