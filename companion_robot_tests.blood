@@ -274,7 +274,7 @@ test "Companion Robot 1.6s reaction choreography drives hop, head double-nod, ri
     let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 0u16)
     let lod_verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), 0.0)
     let lod_indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 0u16)
-    let strokes = Vec.filled<f32>(36_000u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let strokes = Vec.filled<f32>(64_000u64 * STROKE_FLOATS.to_u64(), 0.0)
     let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
 
     assert ignition_init(
@@ -290,7 +290,7 @@ test "Companion Robot 1.6s reaction choreography drives hop, head double-nod, ri
         mut strokes.slice_mut(0u64, strokes.len()),
         BufferPointers { quality_tier: QUALITY_TIER_LOW },
     ) == 1u32
-    assert manifest.registered_batch_count == 31u32
+    assert manifest.registered_batch_count == 53u32
     assert engine.robot_ripple_slots.robot_under_ripple.stroke_count == ROBOT_UNDER_RIPPLE_STROKES
     assert engine.robot_ripple_slots.python_pool_ripple.stroke_count == PYTHON_POOL_RIPPLE_STROKES
 
