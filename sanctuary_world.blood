@@ -235,24 +235,14 @@ pub fn compute_sanctuary_layer_model_matrix(
     let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
     let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
 
-    // 1. Origins floating fragment layers (roles 10..17): translated by pivots[frag*4 .. +2]
-    if sanctuary_id == SANCTUARY_ID_ORIGINS
-        && layer_role >= ROLE_ORIGINS_FRAGMENT_0
-        && layer_role <= ROLE_ORIGINS_FRAGMENT_7
-    {
-        let fi = (layer_role - ROLE_ORIGINS_FRAGMENT_0).to_u64()
-        let p_base = fi * 4u64
-        let local_off = math.Vec3.new(
-            desc.pivots[p_base + 0u64],
-            desc.pivots[p_base + 1u64],
-            desc.pivots[p_base + 2u64],
-        )
-        let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_off)
-        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
-            math.Vec3.ONE,
-            base_rot,
-            world_pos,
-        ))
+    // 1. Origins levitating mineral fragments (roles 10..17), orbital ribbon, & waterfall shimmer
+    if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        return compute_origins_layer_model_matrix(desc, layer_role, time_sec, reduced_motion)
+    }
+
+    // 1b. Tech floating math sculptures & code terminal slates
+    if sanctuary_id == SANCTUARY_ID_TECH {
+        return compute_tech_layer_model_matrix(desc, layer_role, time_sec, reduced_motion)
     }
 
     // 2. Python & AI Companion Robot neutral sub-layer assembly (roles 31..39):
@@ -361,18 +351,23 @@ priv fn compute_sanctuary_layer_opacity(
     layer_role: u32,
     awaken: f32,
     pulse_boost: f32,
+    cam_dist: f32,
     time_sec: f32,
     reduced_motion: bool,
 ) -> f32 {
+    if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        return compute_origins_layer_opacity(layer_blend, layer_role, awaken, pulse_boost)
+    }
+    if sanctuary_id == SANCTUARY_ID_TECH {
+        return compute_tech_layer_opacity(layer_blend, layer_role, awaken, pulse_boost, cam_dist)
+    }
+
     if layer_blend == BLEND_OPAQUE {
         return 1.0
     }
 
     let pulse_lift = 1.0 + pulse_boost * 0.65
     if layer_blend == BLEND_TRANSLUCENT {
-        if sanctuary_id == SANCTUARY_ID_TECH && layer_role == ROLE_TECH_WASH {
-            return std.f32.clamp(0.28 + awaken * 0.54, 0.0, 1.0)
-        }
         return std.f32.clamp(0.36 + awaken * 0.54, 0.0, 1.0)
     }
 
@@ -489,6 +484,33 @@ pub fn step_and_emit_sanctuary_worlds(
         }
     }
 
+    // 2a. Origins Point Light Slot 1 (warm core light)
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_ORIGINS)) != 0u32 {
+        let orig_idx = SANCTUARY_ID_ORIGINS.to_u64()
+        emit_origins_point_light(
+            sanctuaries[orig_idx],
+            cam_dists[orig_idx],
+            world.awaken[orig_idx],
+            world.pulse_boost[orig_idx],
+            mut plan,
+        )
+    }
+
+    // 2b. Tech Point Lights (Slots 2 & 7) + 105 Pass-Through Code-Glyph Stream Cards
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_TECH)) != 0u32 {
+        let tech_idx = SANCTUARY_ID_TECH.to_u64()
+        emit_tech_point_lights_and_glyphs(
+            sanctuaries[tech_idx],
+            glider,
+            cam_dists[tech_idx],
+            world.awaken[tech_idx],
+            world.pulse_boost[tech_idx],
+            time_sec,
+            reduced_motion,
+            mut plan,
+        )
+    }
+
     // 2. Data Science Point Light Slot 6 (alpenglow thermal light at local [-4.5, 5.4, -2.3])
     if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_DATA_SCIENCE)) != 0u32 {
         let ds_idx = SANCTUARY_ID_DATA_SCIENCE.to_u64()
@@ -563,6 +585,7 @@ pub fn step_and_emit_sanctuary_worlds(
                     layer.layer_role,
                     awaken_val,
                     pulse_val,
+                    cam_dist,
                     time_sec,
                     reduced_motion,
                 )

@@ -2,6 +2,7 @@
 // Zero external dependencies; zero-copy @repr(C) linear-memory ABI matching abi_types.blood.
 
 import { EDITORIAL_ACTIONS, createEditorialProjector } from './editorial.js'
+import { createPassThroughAtlas } from './pass_through_atlas.js'
 
 const ABI_MAGIC = 0x5049474e
 const ABI_VERSION = 2
@@ -87,6 +88,7 @@ const PLAN_BATCH_COUNT_WORD = 180
 const PLAN_ACTIVE_STYLE_ID_WORD = 181
 const PLAN_NAV_PHASE_WORD = 182
 const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
+const PLAN_PASS_THROUGH_QUAD_COUNT_WORD = 184
 const PLAN_ACTIVE_SANCTUARY_WORD = 185
 const PLAN_ACTIVE_ACT_WORD = 186
 const PLAN_CLEAN_CANVAS_WORD = 187
@@ -98,6 +100,10 @@ const PLAN_THREAD_UNIFORMS_WORD = 204
 const PLAN_RESERVED_HDR_WORD = 220
 const PLAN_BATCHES_START_WORD = 224
 const DRAW_BATCH_WORDS = 32
+const MAX_PASS_THROUGH_QUADS = 192
+const PASS_THROUGH_QUAD_WORDS = 16
+const PASS_THROUGH_QUAD_STRIDE_BYTES = 64
+const PLAN_PASS_THROUGH_QUADS_START_WORD = 5344
 
 const CLEAR_ZERO = new Float32Array([0, 0, 0, 0])
 const CLEAR_DEPTH_ONE = new Float32Array([1])
@@ -918,6 +924,91 @@ void main() {
 
   gColor = vec4(col * alpha, 0.0);
   gAux = vec4(0.0);
+}
+`
+
+const PASS_THROUGH_QUAD_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aCorner;
+layout(location = 2) in vec4 aCenterWidth;
+layout(location = 3) in vec4 aRightHeight;
+layout(location = 4) in vec4 aUpOpacity;
+layout(location = 5) in vec4 aUvRectFlags;
+
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+
+out vec2 vUv;
+out vec3 vWorldPos;
+out vec3 vTint;
+out float vOpacity;
+
+void main() {
+  float fullW = aCenterWidth.w;
+  float fullH = aRightHeight.w;
+  vec3 worldPos = aCenterWidth.xyz
+    + aRightHeight.xyz * (aCorner.x * fullW)
+    + aUpOpacity.xyz * (aCorner.y * fullH);
+
+  float packed = aUvRectFlags.w;
+  float tintFloor = floor(packed);
+  int tintId = int(tintFloor + 0.5);
+  float dv = packed - tintFloor;
+
+  vec2 localUv = vec2(aCorner.x + 0.5, 0.5 - aCorner.y);
+  vUv = vec2(aUvRectFlags.x + localUv.x * aUvRectFlags.z, aUvRectFlags.y + localUv.y * dv);
+
+  if (tintId <= 0) {
+    vTint = vec3(1.0);
+  } else {
+    float r4 = float((tintId >> 8) & 15);
+    float g4 = float((tintId >> 4) & 15);
+    float b4 = float(tintId & 15);
+    vTint = vec3(r4, g4, b4) / 15.0;
+  }
+
+  vWorldPos = worldPos;
+  vOpacity = aUpOpacity.w;
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+}
+`
+
+const PASS_THROUGH_QUAD_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D uAtlas;
+uniform vec3 cameraPosition;
+uniform float uPortalApertureRadius;
+uniform float uPortalCamZ;
+
+in vec2 vUv;
+in vec3 vWorldPos;
+in vec3 vTint;
+in float vOpacity;
+
+layout(location = 0) out vec4 gColor;
+layout(location = 1) out highp vec4 gAux;
+
+void main() {
+  if (vOpacity <= 0.004) discard;
+
+  // Entry Portal -Z dimensional iris clipping
+  if (uPortalCamZ > 0.25 && vWorldPos.z < 0.0) {
+    if (uPortalApertureRadius <= 0.05) discard;
+    float denom = max(0.0001, uPortalCamZ - vWorldPos.z);
+    float tPlane = uPortalCamZ / denom;
+    vec2 hitXY = mix(cameraPosition.xy, vWorldPos.xy, tPlane);
+    if (length(hitXY) > uPortalApertureRadius) discard;
+  }
+
+  vec4 tex = texture(uAtlas, vUv);
+  float alpha = tex.a * vOpacity;
+  if (alpha < 0.04) discard;
+
+  vec3 texLin = pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
+  gColor = vec4(texLin * vTint, alpha);
+  gAux = vec4(0.0, 0.0, -3.0, smoothstep(0.08, 0.42, alpha));
 }
 `
 
@@ -2275,6 +2366,19 @@ async function boot() {
     'uOpacity',
     'uGoldBoost',
   ])
+  const pendingPassThroughProg = startProgramLink(
+    gl,
+    PASS_THROUGH_QUAD_VERT,
+    PASS_THROUGH_QUAD_FRAG,
+    [
+      'viewMatrix',
+      'projectionMatrix',
+      'uAtlas',
+      'cameraPosition',
+      'uPortalApertureRadius',
+      'uPortalCamZ',
+    ]
+  )
   const pendingExtractProg = startProgramLink(gl, FULLSCREEN_VERT, BLOOM_EXTRACT_FRAG, [
     'tColor',
     'tAux',
@@ -2324,6 +2428,7 @@ async function boot() {
   // Finalize linked programs (already compiled in background during Worker init)
   const strokeProg = finishProgramLink(gl, pendingStrokeProg)
   const ribbonProg = finishProgramLink(gl, pendingRibbonProg)
+  const passThroughProg = finishProgramLink(gl, pendingPassThroughProg)
   const extractProg = finishProgramLink(gl, pendingExtractProg)
   const blurProg = finishProgramLink(gl, pendingBlurProg)
   const rayProg = finishProgramLink(gl, pendingRayProg)
@@ -2333,6 +2438,9 @@ async function boot() {
   gl.useProgram(strokeProg.prog)
   gl.uniform1i(strokeProg.u.uBrush, 0)
   gl.uniform1i(strokeProg.u.uBrushGrad, 1)
+
+  gl.useProgram(passThroughProg.prog)
+  gl.uniform1i(passThroughProg.u.uAtlas, 0)
 
   gl.useProgram(extractProg.prog)
   gl.uniform1i(extractProg.u.tColor, 0)
@@ -2458,6 +2566,14 @@ async function boot() {
   gl.generateMipmap(gl.TEXTURE_2D)
 
   const blackTex = createBlackPixelTexture(gl)
+
+  // 2048x2048 Canvas2D Pass-Through Typography Atlas (top half: 32 Tech CODE_TOKENS; bottom half: Ticket 08 hook)
+  const passThroughAtlas = createPassThroughAtlas(gl, {
+    extAniso,
+    maxAniso,
+    anisoCap: activeProfile.anisoCap,
+  })
+  window.__passThroughAtlas = passThroughAtlas
 
   if (bootData.bootMode === 'worker') {
     await yieldToMain()
@@ -2820,6 +2936,44 @@ async function boot() {
   const fullscreenVao = gl.createVertexArray()
   gl.bindVertexArray(null)
 
+  // Dedicated pre-created VAO & dynamic instance VBO for up to 192 PassThroughQuad cards
+  // (0 steady-state vertexAttribPointer calls in renderFrame)
+  const passThroughCornerVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, passThroughCornerVbo)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    new Float32Array([-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]),
+    gl.STATIC_DRAW
+  )
+
+  const passThroughQuadIbo = gl.createBuffer()
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, passThroughQuadIbo)
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 0, 2, 3]), gl.STATIC_DRAW)
+
+  const passThroughVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, passThroughVbo)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    MAX_PASS_THROUGH_QUADS * PASS_THROUGH_QUAD_STRIDE_BYTES,
+    gl.DYNAMIC_DRAW
+  )
+
+  const passThroughVao = gl.createVertexArray()
+  gl.bindVertexArray(passThroughVao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, passThroughCornerVbo)
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, passThroughQuadIbo)
+  gl.bindBuffer(gl.ARRAY_BUFFER, passThroughVbo)
+  for (let attrIdx = 0; attrIdx < 4; attrIdx++) {
+    const loc = 2 + attrIdx
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, PASS_THROUGH_QUAD_STRIDE_BYTES, attrIdx * 16)
+    gl.vertexAttribDivisor(loc, 1)
+  }
+  gl.bindVertexArray(null)
+  let lastPassThroughQuadCount = -1
+
   // 5. Render targets, native scroll track sync, & resize handling
   const scrollTrack = document.getElementById('scroll-track')
   let viewportW = 1
@@ -2947,6 +3101,7 @@ async function boot() {
       activeProfile = getTierProfile(activeTier, capabilities)
       canvas.dataset.tier = activeProfile.name
       applyBrushAnisotropy(activeProfile.anisoCap)
+      passThroughAtlas.setAnisotropy(activeProfile.anisoCap)
       resize(true)
     },
   })
@@ -3494,6 +3649,52 @@ async function boot() {
 
       gl.bindVertexArray(ribbonVao)
       gl.drawElements(gl.TRIANGLES, ribbonIndexCount, gl.UNSIGNED_SHORT, 0)
+    }
+
+    // Pass 0c: Instanced crisp gAux.b = -3.0 PassThroughQuad cards (Tech 105 code-glyph streams & study plates)
+    const passThroughQuadCount = Math.min(
+      MAX_PASS_THROUGH_QUADS,
+      pU32[PLAN_PASS_THROUGH_QUAD_COUNT_WORD] >>> 0
+    )
+    if (passThroughQuadCount !== lastPassThroughQuadCount) {
+      lastPassThroughQuadCount = passThroughQuadCount
+      canvas.dataset.passThroughQuads = String(passThroughQuadCount)
+    }
+    if (passThroughQuadCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, passThroughVbo)
+      gl.bufferSubData(
+        gl.ARRAY_BUFFER,
+        0,
+        pF32,
+        PLAN_PASS_THROUGH_QUADS_START_WORD,
+        passThroughQuadCount * PASS_THROUGH_QUAD_WORDS
+      )
+
+      gl.useProgram(passThroughProg.prog)
+      const pu = passThroughProg.u
+      gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthMask(false)
+      gl.enable(gl.BLEND)
+      gl.blendEquation(gl.FUNC_ADD)
+      gl.blendFuncSeparate(
+        gl.SRC_ALPHA,
+        gl.ONE_MINUS_SRC_ALPHA,
+        gl.ONE,
+        gl.ONE_MINUS_SRC_ALPHA
+      )
+
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, passThroughAtlas.texture)
+
+      gl.uniformMatrix4fv(pu.viewMatrix, false, pF32, 0, 16)
+      gl.uniformMatrix4fv(pu.projectionMatrix, false, pF32, 16, 16)
+      gl.uniform3f(pu.cameraPosition, pF32[32], pF32[33], pF32[34])
+      gl.uniform1f(pu.uPortalApertureRadius, pF32[38])
+      gl.uniform1f(pu.uPortalCamZ, pF32[39])
+
+      gl.bindVertexArray(passThroughVao)
+      gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, passThroughQuadCount)
     }
 
     // Resolve MSAA dual attachments into single-sample textures

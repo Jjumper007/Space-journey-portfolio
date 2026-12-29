@@ -1,0 +1,640 @@
+namespace painted_ignition
+
+// Tests for Ticket 05: Origins levitating mineral fragments, orbital ribbon, waterfall shimmer,
+// Origins warm core Point Light (Slot 1), Tech math/code sculptures, Tech dual Point Lights
+// (Slots 2 & 7), 105 Pass-Through Code-Glyph Stream Quads, portal-seal & distance culling,
+// and @budget(max_heap_allocs: 0) with std.perf.heap_allocs() delta == 0.
+
+priv fn ot_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ot_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+priv fn make_full_origins_desc(first_base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_ORIGINS,
+        layer_count: 12u32,
+        total_strokes: 36_981u32,
+        group_offset: [0.0, 0.0, 0.0, 0.0],
+    }
+
+    // Exact 8 fragment base offsets from reference-digest.md Section 3.2
+    let frag_offsets: [[f32; 3]; 8] = [
+        [-14.6, 1.6, 5.2],
+        [14.8, 2.4, 4.4],
+        [-13.2, -3.2, -6.5],
+        [13.6, -2.6, -5.8],
+        [-8.2, 6.2, -10.2],
+        [8.8, 5.8, -9.6],
+        [-11.2, -5.8, 6.8],
+        [11.4, -5.2, 6.2],
+    ]
+    for i in 0u64..8u64 {
+        desc.pivots[i * 4u64 + 0u64] = frag_offsets[i][0u64]
+        desc.pivots[i * 4u64 + 1u64] = frag_offsets[i][1u64]
+        desc.pivots[i * 4u64 + 2u64] = frag_offsets[i][2u64]
+        desc.pivots[i * 4u64 + 3u64] = 0.0
+    }
+
+    let cursor = first_base
+    desc.layers[0u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 34_394u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+        layer_role: ROLE_STATIC_ENV,
+        bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+    }
+    cursor += 34_394u32
+
+    desc.layers[1u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 520u32,
+        blend_mode: BLEND_TRANSLUCENT,
+        flags: 5u32,
+        layer_role: ROLE_WATER,
+        bounding_sphere: [0.0, 0.0, 0.0, 10.0],
+    }
+    cursor += 520u32
+
+    desc.layers[2u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 127u32,
+        blend_mode: BLEND_ADDITIVE,
+        flags: 5u32,
+        layer_role: ROLE_GLOW,
+        bounding_sphere: [0.0, 1.0, 0.0, 10.0],
+    }
+    cursor += 127u32
+
+    desc.layers[3u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 268u32,
+        blend_mode: BLEND_ADDITIVE,
+        flags: 5u32,
+        layer_role: ROLE_ORIGINS_ORBIT,
+        bounding_sphere: [0.0, 2.0, 0.0, 12.0],
+    }
+    cursor += 268u32
+
+    for fi in 0u32..8u32 {
+        desc.layers[(4u32 + fi).to_u64()] = SanctuaryLayerDesc {
+            first_stroke: cursor,
+            stroke_count: 209u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_ORIGINS_FRAGMENT_0 + fi,
+            bounding_sphere: [0.0, 0.0, 0.0, 4.0],
+        }
+        cursor += 209u32
+    }
+    desc
+}
+
+priv fn make_full_tech_desc(first_base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_TECH,
+        layer_count: 5u32,
+        total_strokes: 36_098u32,
+        group_offset: [0.0, -4.2, 0.0, 0.0],
+    }
+
+    let cursor = first_base
+    desc.layers[0u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 33_095u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+        layer_role: ROLE_STATIC_ENV,
+        bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+    }
+    cursor += 33_095u32
+
+    desc.layers[1u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 156u32,
+        blend_mode: BLEND_TRANSLUCENT,
+        flags: 5u32,
+        layer_role: ROLE_TECH_WASH,
+        bounding_sphere: [0.0, 2.0, 0.0, 12.0],
+    }
+    cursor += 156u32
+
+    desc.layers[2u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 474u32,
+        blend_mode: BLEND_ADDITIVE,
+        flags: 5u32,
+        layer_role: ROLE_GLOW,
+        bounding_sphere: [0.0, 2.0, 0.0, 12.0],
+    }
+    cursor += 474u32
+
+    desc.layers[3u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 1_128u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32,
+        layer_role: ROLE_TECH_MATH,
+        bounding_sphere: [-6.0, 4.0, 0.0, 6.0],
+    }
+    cursor += 1_128u32
+
+    desc.layers[4u64] = SanctuaryLayerDesc {
+        first_stroke: cursor,
+        stroke_count: 1_245u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32,
+        layer_role: ROLE_TECH_CODE,
+        bounding_sphere: [6.0, 4.0, 0.0, 6.0],
+    }
+    desc
+}
+
+test "Origins 8 mineral fragments levitate & counter-rotate, orbit & water animate, and reduced_motion freezes transforms" {
+    let desc = make_full_origins_desc(40_000u32)
+    let t: f32 = 3.25
+    let orig_spec = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS)
+
+    for fi in 0u32..8u32 {
+        let role = ROLE_ORIGINS_FRAGMENT_0 + fi
+        let p_base = fi.to_u64() * 4u64
+        let bx = desc.pivots[p_base + 0u64]
+        let by = desc.pivots[p_base + 1u64]
+        let bz = desc.pivots[p_base + 2u64]
+
+        // Active motion transform
+        let m = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_ORIGINS, desc, role, t, false)
+        for k in 0u64..16u64 {
+            assert std.f32.is_finite(m[k])
+        }
+        let fi_f = fi.to_f32()
+        let expected_y = by + std.f32.sin(t * (0.75 + fi_f * 0.11) + fi_f * 1.4) * 0.42
+        let spin_sign: f32 = if (fi & 1u32) == 0u32 { 1.0 } else { -1.0 }
+        let expected_rot_y = t * (0.14 + (fi % 3u32).to_f32() * 0.05) * spin_sign
+        let (s_ry, c_ry) = std.f32.sin_cos(orig_spec.diorama_yaw + expected_rot_y)
+
+        assert ot_approx_eq(m[12u64], orig_spec.position.x + bx, 1e-3)
+        assert ot_approx_eq(m[13u64], orig_spec.position.y + expected_y, 1e-3)
+        assert ot_approx_eq(m[14u64], orig_spec.position.z + bz, 1e-3)
+        // Column 0 of Ry(a) is [cos(a), 0, -sin(a)]; Column 2 is [sin(a), 0, cos(a)]
+        assert ot_approx_eq(m[0u64], c_ry, 1e-3)
+        assert ot_approx_eq(m[2u64], -s_ry, 1e-3)
+        assert ot_approx_eq(m[8u64], s_ry, 1e-3)
+        assert ot_approx_eq(m[10u64], c_ry, 1e-3)
+
+        // Reduced motion freezes at exact base offset with identity rotation (diorama_yaw == 0)
+        let m_red = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_ORIGINS, desc, role, t, true)
+        assert ot_approx_eq(m_red[12u64], orig_spec.position.x + bx, 1e-4)
+        assert ot_approx_eq(m_red[13u64], orig_spec.position.y + by, 1e-4)
+        assert ot_approx_eq(m_red[14u64], orig_spec.position.z + bz, 1e-4)
+        assert ot_approx_eq(m_red[0u64], 1.0, 1e-4)
+        assert ot_approx_eq(m_red[10u64], 1.0, 1e-4)
+    }
+
+    // Orbit gentle Y-rotation: sin(t * 0.22) * 0.06
+    let m_orbit = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_ORIGINS, desc, ROLE_ORIGINS_ORBIT, t, false)
+    let expected_orbit_yaw = std.f32.sin(t * 0.22) * 0.06
+    assert ot_approx_eq(m_orbit[0u64], std.f32.cos(expected_orbit_yaw), 1e-4)
+    assert ot_approx_eq(m_orbit[8u64], std.f32.sin(expected_orbit_yaw), 1e-4)
+
+    // Water shimmer Y-offset: sin(t * 2.4) * 0.04
+    let m_water = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_ORIGINS, desc, ROLE_WATER, t, false)
+    let expected_water_y = orig_spec.position.y + std.f32.sin(t * 2.4) * 0.04
+    assert ot_approx_eq(m_water[13u64], expected_water_y, 1e-4)
+
+    // Opacities: water, glow, orbit with awakening & pulse boost
+    assert ot_approx_eq(compute_origins_layer_opacity(BLEND_TRANSLUCENT, ROLE_WATER, 0.5, 0.0), 0.36 + 0.26, 1e-4)
+    assert ot_approx_eq(compute_origins_layer_opacity(BLEND_ADDITIVE, ROLE_GLOW, 1.0, 0.0), 0.94, 1e-4)
+    assert ot_approx_eq(compute_origins_layer_opacity(BLEND_ADDITIVE, ROLE_GLOW, 1.0, 1.0), 1.25, 1e-4)
+    assert ot_approx_eq(compute_origins_layer_opacity(BLEND_ADDITIVE, ROLE_ORIGINS_ORBIT, 1.0, 1.0), 1.20, 1e-4)
+}
+
+test "Origins Point Light Slot 1 matches warm core placement, distance attenuation, pulse boost, and portal-seal culling" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+
+    let orig_desc = make_full_origins_desc(40_000u32)
+    assert ignition_register_sanctuary(mut engine, orig_desc) == 1u32
+
+    let orig_spec = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS)
+    let plan = FramePlan {}
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. Portal-sealed (+Z camera, aperture = 0): Slot 1 must remain completely dark (0.0)
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        math.Vec3.new(0.0, 2.2, 46.0),
+        0.0,
+        SANCTUARY_NONE,
+        QUALITY_TIER_HIGH,
+        1.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert ot_approx_eq(plan.point_light_pos[7u64], 0.0, 1e-6)
+    assert ot_approx_eq(plan.point_light_col[7u64], 0.0, 1e-6)
+
+    // 2. Near Origins arrival (camDist ~ 35.5u < 56u -> dist_fade = 1.0)
+    engine.sanctuary_world.awaken[SANCTUARY_ID_ORIGINS.to_u64()] = 1.0
+    engine.sanctuary_world.awakened_ever[SANCTUARY_ID_ORIGINS.to_u64()] = 1u32
+    plan = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        orig_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_HIGH,
+        2.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert ot_approx_eq(plan.point_light_pos[4u64], orig_spec.position.x, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[5u64], orig_spec.position.y + 5.2, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[6u64], orig_spec.position.z - 0.6, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[7u64], 1.0 / (34.0 * 34.0), 1e-6)
+    assert ot_approx_eq(plan.point_light_col[4u64], 1.0, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[5u64], 0.72, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[6u64], 0.34, 1e-4)
+    let int_near = plan.point_light_col[7u64]
+    assert ot_approx_eq(int_near, 1.30, 1e-3)
+
+    // 3. Harmonic pulse boost lifts Slot 1 intensity
+    engine.glider.pulse_active = 1u32
+    engine.glider.pulse_origin = orig_spec.arrival_position
+    engine.glider.pulse_radius = orig_spec.position.sub(orig_spec.arrival_position).length()
+    engine.glider.pulse_strength = 1.0
+    plan = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        orig_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_HIGH,
+        2.5,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert plan.point_light_col[7u64] > int_near + 0.40
+
+    // 4. Far away (> 128u): Slot 1 fades cleanly to 0
+    plan = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        math.Vec3.new(245.0, -14.0, -243.0),
+        900.0,
+        SANCTUARY_ID_TECH,
+        QUALITY_TIER_HIGH,
+        3.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert ot_approx_eq(plan.point_light_col[7u64], 0.0, 1e-6)
+}
+
+test "Tech math/code sculptures animate, Slots 2 & 7 follow rotated world coords, and Slot 7 yields to Glider pulse" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+
+    let tech_desc = make_full_tech_desc(80_000u32)
+    assert ignition_register_sanctuary(mut engine, tech_desc) == 1u32
+    let tech_spec = sanctuary_fan_spec(SANCTUARY_ID_TECH)
+    let t: f32 = 2.4
+
+    // Math & Code vertical bob around group_offset.y = -4.2
+    let m_math = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_TECH, tech_desc, ROLE_TECH_MATH, t, false)
+    let m_code = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_TECH, tech_desc, ROLE_TECH_CODE, t, false)
+    assert ot_approx_eq(m_math[13u64], tech_spec.position.y - 4.2 + std.f32.sin(t * 0.85) * 0.22, 1e-4)
+    assert ot_approx_eq(m_code[13u64], tech_spec.position.y - 4.2 + std.f32.sin(t * 0.72 + 1.2) * 0.14, 1e-4)
+
+    let m_math_red = compute_sanctuary_layer_model_matrix(SANCTUARY_ID_TECH, tech_desc, ROLE_TECH_MATH, t, true)
+    assert ot_approx_eq(m_math_red[13u64], tech_spec.position.y - 4.2, 1e-4)
+
+    // Wash & Glow opacities attenuate cleanly with detailFade (64..128)
+    let wash_near = compute_tech_layer_opacity(BLEND_TRANSLUCENT, ROLE_TECH_WASH, 1.0, 0.0, 30.0)
+    let wash_far = compute_tech_layer_opacity(BLEND_TRANSLUCENT, ROLE_TECH_WASH, 1.0, 0.0, 140.0)
+    assert ot_approx_eq(wash_near, 0.82, 1e-4)
+    assert ot_approx_eq(wash_far, 0.82 * 0.35, 1e-4)
+
+    let glow_near = compute_tech_layer_opacity(BLEND_ADDITIVE, ROLE_GLOW, 1.0, 0.0, 30.0)
+    let glow_far = compute_tech_layer_opacity(BLEND_ADDITIVE, ROLE_GLOW, 1.0, 0.0, 140.0)
+    assert ot_approx_eq(glow_near, 0.94, 1e-4)
+    assert ot_approx_eq(glow_far, 0.0, 1e-6)
+
+    // Near Tech with no Glider harmonic pulse: BOTH Slot 2 (Horizon Sun) and Slot 7 (Hero Portal Cyan) active
+    engine.sanctuary_world.awaken[SANCTUARY_ID_TECH.to_u64()] = 1.0
+    engine.sanctuary_world.awakened_ever[SANCTUARY_ID_TECH.to_u64()] = 1u32
+    let plan = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        tech_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_TECH,
+        QUALITY_TIER_HIGH,
+        t,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan,
+    )
+
+    let expected_sun = local_to_world_point(
+        tech_spec.position,
+        tech_spec.diorama_yaw,
+        math.Vec3.new(13.8, 3.55, -22.0),
+    )
+    assert ot_approx_eq(plan.point_light_pos[8u64], expected_sun.x, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[9u64], expected_sun.y, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[10u64], expected_sun.z, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[11u64], 1.0 / (54.0 * 54.0), 1e-6)
+    assert ot_approx_eq(plan.point_light_col[8u64], 1.0, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[9u64], 0.48, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[10u64], 0.18, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[11u64], 1.23, 1e-3)
+
+    let expected_portal = local_to_world_point(
+        tech_spec.position,
+        tech_spec.diorama_yaw,
+        math.Vec3.new(0.4, 2.6, 0.2),
+    )
+    assert ot_approx_eq(plan.point_light_pos[28u64], expected_portal.x, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[29u64], expected_portal.y, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[30u64], expected_portal.z, 1e-3)
+    assert ot_approx_eq(plan.point_light_pos[31u64], 1.0 / (28.0 * 28.0), 1e-6)
+    assert ot_approx_eq(plan.point_light_col[28u64], 0.28, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[29u64], 0.86, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[30u64], 0.78, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[31u64], 0.94, 1e-3)
+
+    // When Glider Harmonic Pulse is active, Tech leaves Slot 7 alone so Glider pulse owns it
+    engine.glider.pulse_active = 1u32
+    engine.glider.pulse_radius = 18.0
+    engine.glider.pulse_strength = 0.85
+    let plan_pulse = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        tech_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_TECH,
+        QUALITY_TIER_HIGH,
+        t,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan_pulse,
+    )
+    assert ot_approx_eq(plan_pulse.point_light_col[31u64], 0.0, 1e-6)
+    // Slot 2 Horizon Sun stays active
+    assert plan_pulse.point_light_col[11u64] > 1.0
+}
+
+test "Tech emits 105 valid PassThroughQuad code-glyph instances with orthonormal axes, packed tints, endFade, and portal/distance culling" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+
+    let tech_desc = make_full_tech_desc(80_000u32)
+    assert ignition_register_sanctuary(mut engine, tech_desc) == 1u32
+    let tech_spec = sanctuary_fan_spec(SANCTUARY_ID_TECH)
+    engine.sanctuary_world.awaken[SANCTUARY_ID_TECH.to_u64()] = 1.0
+    engine.sanctuary_world.awakened_ever[SANCTUARY_ID_TECH.to_u64()] = 1u32
+
+    // 1. Near Tech at t = 1.5s -> exactly 105 PassThroughQuads emitted
+    let plan_t1 = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        tech_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_TECH,
+        QUALITY_TIER_HIGH,
+        1.5,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan_t1,
+    )
+    assert plan_t1.pass_through_quad_count == TECH_GLYPH_COUNT
+
+    let token_seen_mask: u32 = 0u32
+    let visible_count: u32 = 0u32
+    let faded_end_count: u32 = 0u32
+
+    for i in 0u32..TECH_GLYPH_COUNT {
+        let q = plan_t1.pass_through_quads[i.to_u64()]
+        for k in 0u64..4u64 {
+            assert std.f32.is_finite(q.center_width[k])
+            assert std.f32.is_finite(q.right_height[k])
+            assert std.f32.is_finite(q.up_opacity[k])
+            assert std.f32.is_finite(q.uv_rect_flags[k])
+        }
+
+        // Right & Up axes must be unit length and mutually orthogonal
+        let r_vec = math.Vec3.new(q.right_height[0u64], q.right_height[1u64], q.right_height[2u64])
+        let u_vec = math.Vec3.new(q.up_opacity[0u64], q.up_opacity[1u64], q.up_opacity[2u64])
+        assert ot_approx_eq(r_vec.length(), 1.0, 1e-3)
+        assert ot_approx_eq(u_vec.length(), 1.0, 1e-3)
+        assert ot_approx_eq(r_vec.dot(u_vec), 0.0, 1e-3)
+
+        // World position lies within Tech diorama neighborhood
+        let center = math.Vec3.new(q.center_width[0u64], q.center_width[1u64], q.center_width[2u64])
+        let dist_to_tech = center.sub(tech_spec.position).length()
+        assert dist_to_tech < 26.0
+
+        // Non-negative dimensions & opacity in [0, 1]
+        let full_w = q.center_width[3u64]
+        let full_h = q.right_height[3u64]
+        let op = q.up_opacity[3u64]
+        assert full_w >= 0.0 && full_w <= 2.0
+        assert full_h >= 0.0 && full_h <= 1.2
+        assert op >= 0.0 && op <= 1.0
+        if op > 0.25 {
+            visible_count += 1u32
+        } else {
+            faded_end_count += 1u32
+        }
+
+        // Atlas UV rect in top half [0..1] x [0..0.5] and valid 12-bit packed tint in 1..4095
+        let u0 = q.uv_rect_flags[0u64]
+        let v0 = q.uv_rect_flags[1u64]
+        let du = q.uv_rect_flags[2u64]
+        let packed = q.uv_rect_flags[3u64]
+        let tint_floor = std.f32.floor(packed)
+        let tint_id = tint_floor.to_u32()
+        let dv = packed - tint_floor
+
+        assert u0 >= 0.0 && u0 + du <= 1.0 + 1e-5
+        assert v0 >= 0.0 && v0 + dv <= 0.5 + 1e-5
+        assert ot_approx_eq(du, 0.125, 1e-5)
+        assert ot_approx_eq(dv, 0.125, 1e-5)
+        assert tint_id >= 1u32 && tint_id <= 4095u32
+
+        let col_i = (std.f32.floor(u0 * 8.0 + 0.5)).to_u32()
+        let row_i = (std.f32.floor(v0 * 8.0 + 0.5)).to_u32()
+        let cell_idx = row_i * 8u32 + col_i
+        assert cell_idx < 32u32
+        token_seen_mask = token_seen_mask | (1u32 << cell_idx)
+    }
+
+    // All 32 CODE_TOKENS cells covered and majority of cards visible along stream
+    assert token_seen_mask == 0xFFFF_FFFFu32
+    assert visible_count >= 70u32
+    assert faded_end_count >= 1u32
+
+    // 2. Motion over time advances quad world positions; reduced_motion stays deterministic/static
+    let plan_t2 = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        tech_spec.arrival_position,
+        900.0,
+        SANCTUARY_ID_TECH,
+        QUALITY_TIER_HIGH,
+        4.0,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan_t2,
+    )
+    let p1 = math.Vec3.new(
+        plan_t1.pass_through_quads[0u64].center_width[0u64],
+        plan_t1.pass_through_quads[0u64].center_width[1u64],
+        plan_t1.pass_through_quads[0u64].center_width[2u64],
+    )
+    let p2 = math.Vec3.new(
+        plan_t2.pass_through_quads[0u64].center_width[0u64],
+        plan_t2.pass_through_quads[0u64].center_width[1u64],
+        plan_t2.pass_through_quads[0u64].center_width[2u64],
+    )
+    assert p2.sub(p1).length() > 0.25
+
+    // 3. Sealed behind Entry Portal -> 0 PassThroughQuads emitted
+    let plan_sealed = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        math.Vec3.new(0.0, 2.2, 46.0),
+        0.0,
+        SANCTUARY_NONE,
+        QUALITY_TIER_HIGH,
+        1.5,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan_sealed,
+    )
+    assert plan_sealed.pass_through_quad_count == 0u32
+
+    // 4. Distant camera (at Origins, > 300u away from Tech, detailFade == 0) -> 0 PassThroughQuads emitted
+    let plan_far = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        sanctuary_fan_spec(SANCTUARY_ID_ORIGINS).arrival_position,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_HIGH,
+        1.5,
+        1.0 / 60.0,
+        false,
+        0u32,
+        mut plan_far,
+    )
+    assert plan_far.pass_through_quad_count == 0u32
+}
+
+test "Origins and Tech kinetic updates plus 105 PassThroughQuads run strictly @budget(max_heap_allocs: 0)" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    assert ignition_register_sanctuary(mut engine, make_full_origins_desc(40_000u32)) == 1u32
+    assert ignition_register_sanctuary(mut engine, make_full_tech_desc(80_000u32)) == 1u32
+
+    // Jump directly to Tech (Act 0) so all 105 PassThroughQuads, Tech lights, and Tech sculptures execute every frame
+    let tech_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_TECH, 0u32)
+    let dt: f32 = 1.0 / 60.0
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            scroll_delta: tech_t,
+            guard_flags: GUARD_REDUCED_MOTION,
+            quality_tier: QUALITY_TIER_HIGH,
+            action_code: ACTION_DISMISS_INTRO,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+
+    let allocs_before = std.perf.heap_allocs()
+    let dyn_slice = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+    let ok_frames = ot_run_zero_alloc() {
+        let count: u32 = 0u32
+        for i in 0u32..60u32 {
+            count += ignition_frame(
+                mut engine,
+                FrameInput {
+                    time_sec: 1.0 + i.to_f32() * dt,
+                    dt_sec: dt,
+                    quality_tier: QUALITY_TIER_HIGH,
+                },
+                mut plan,
+                mut dyn_slice,
+            )
+        }
+        count
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert ok_frames == 60u32
+    assert plan.pass_through_quad_count == TECH_GLYPH_COUNT
+    // Verify Tech Slot 7 cyan portal light survived step_glider_and_emit yielding!
+    assert ot_approx_eq(plan.point_light_col[28u64], TECH_PORTAL_LIGHT_COL_R, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[29u64], TECH_PORTAL_LIGHT_COL_G, 1e-4)
+    assert ot_approx_eq(plan.point_light_col[30u64], TECH_PORTAL_LIGHT_COL_B, 1e-4)
+    assert plan.point_light_col[31u64] > 0.2
+}

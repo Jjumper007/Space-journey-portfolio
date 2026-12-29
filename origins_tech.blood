@@ -1,0 +1,541 @@
+namespace painted_ignition
+
+// Ticket 05: Origins levitating mineral fragments, orbital ribbon & waterfall shimmer,
+// Origins warm core Point Light (Slot 1), Tech floating math/code sculptures,
+// Tech dual Point Lights (Slots 2 & 7), and 105 pass-through syntax code-glyph cards
+// flowing along 5 3D S-curve stream splines.
+// Strictly @budget(max_heap_allocs: 0) with zero heap allocations per frame.
+
+// Shared 8-slot Point Light indices
+pub const ORIGINS_LIGHT_SLOT_INDEX: u64 = 1u64
+pub const TECH_SUN_LIGHT_SLOT_INDEX: u64 = 2u64
+pub const TECH_PORTAL_LIGHT_SLOT_INDEX: u64 = 7u64
+
+// Origins warm core light constants (reference-digest.md Section 3.1)
+pub const ORIGINS_LIGHT_RANGE: f32 = 34.0
+pub const ORIGINS_LIGHT_COL_R: f32 = 1.0
+pub const ORIGINS_LIGHT_COL_G: f32 = 0.72
+pub const ORIGINS_LIGHT_COL_B: f32 = 0.34
+
+// Tech rotated horizon sun & Hero Crystal Portal light constants (Section 3.1)
+pub const TECH_SUN_LIGHT_LOCAL_X: f32 = 13.8
+pub const TECH_SUN_LIGHT_LOCAL_Y: f32 = 3.55
+pub const TECH_SUN_LIGHT_LOCAL_Z: f32 = -22.0
+pub const TECH_SUN_LIGHT_RANGE: f32 = 54.0
+pub const TECH_SUN_LIGHT_COL_R: f32 = 1.0
+pub const TECH_SUN_LIGHT_COL_G: f32 = 0.48
+pub const TECH_SUN_LIGHT_COL_B: f32 = 0.18
+
+pub const TECH_PORTAL_LIGHT_LOCAL_X: f32 = 0.4
+pub const TECH_PORTAL_LIGHT_LOCAL_Y: f32 = 2.6
+pub const TECH_PORTAL_LIGHT_LOCAL_Z: f32 = 0.2
+pub const TECH_PORTAL_LIGHT_RANGE: f32 = 28.0
+pub const TECH_PORTAL_LIGHT_COL_R: f32 = 0.28
+pub const TECH_PORTAL_LIGHT_COL_G: f32 = 0.86
+pub const TECH_PORTAL_LIGHT_COL_B: f32 = 0.78
+
+// Tech 105 syntax code-glyph stream constants (Section 3.3)
+pub const TECH_GLYPH_COUNT: u32 = 105u32
+pub const TECH_GLYPH_SEED: u32 = 20_419u32 // 8831 + 11588
+pub const TECH_GLYPH_TOKEN_COUNT: u32 = 32u32
+pub const TECH_GLYPH_CURVE_COUNT: u32 = 5u32
+pub const TECH_GLYPH_QUAD_WIDTH: f32 = 1.22
+pub const TECH_GLYPH_QUAD_HEIGHT: f32 = 0.62
+pub const TECH_GLYPH_ATLAS_DU: f32 = 0.125 // 256 / 2048 (8 cols)
+pub const TECH_GLYPH_ATLAS_DV: f32 = 0.125 // 256 / 2048 (4 rows in top half v in [0.0, 0.5))
+pub const TECH_DETAIL_FADE_CULL_EPS: f32 = 0.005
+
+/// Rotates a Sanctuary-local direction vector by `diorama_yaw` around world +Y.
+@budget(max_heap_allocs: 0)
+priv fn local_to_world_dir(diorama_yaw: f32, local_dir: math.Vec3) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(diorama_yaw)
+    math.Vec3.new(
+        local_dir.x * c + local_dir.z * s,
+        local_dir.y,
+        -local_dir.x * s + local_dir.z * c,
+    )
+}
+
+/// Packs a 12-bit RGB tint (`R4:G4:B4` in `1..4095`, or `0` for white passthrough) together
+/// with `dv` (`0.0 < dv <= 0.5`) into `uv_rect_flags[3] = float(tint_id) + dv`.
+@budget(max_heap_allocs: 0)
+pub fn pack_pass_through_tint_dv(r: f32, g: f32, b: f32, dv: f32) -> f32 {
+    let r4 = std.f32.clamp(std.f32.floor(std.f32.clamp(r, 0.0, 1.0) * 15.0 + 0.5), 0.0, 15.0).to_u32()
+    let g4 = std.f32.clamp(std.f32.floor(std.f32.clamp(g, 0.0, 1.0) * 15.0 + 0.5), 0.0, 15.0).to_u32()
+    let b4 = std.f32.clamp(std.f32.floor(std.f32.clamp(b, 0.0, 1.0) * 15.0 + 0.5), 0.0, 15.0).to_u32()
+    let tint_id = (r4 << 8u32) | (g4 << 4u32) | b4
+    let safe_tint = if tint_id == 0u32 { 1u32 } else { tint_id }
+    let safe_dv = std.f32.clamp(dv, 0.001, 0.5)
+    safe_tint.to_f32() + safe_dv
+}
+
+/// Distance attenuation factor shared by Tech sculptures, wash/glow layers, point lights, and code glyphs.
+@budget(max_heap_allocs: 0)
+pub fn compute_tech_detail_fade(cam_dist: f32) -> f32 {
+    1.0 - std.f32.smoothstep(64.0, 128.0, cam_dist)
+}
+
+/// Distance attenuation factor for Origins warm sanctuary core point light (Slot 1).
+@budget(max_heap_allocs: 0)
+pub fn compute_origins_light_fade(cam_dist: f32) -> f32 {
+    1.0 - std.f32.smoothstep(56.0, 128.0, cam_dist)
+}
+
+/// Computes per-frame world model matrix for Origins layers:
+/// - `ROLE_ORIGINS_FRAGMENT_0..7`: levitating mineral fragments with independent bob & spin
+/// - `ROLE_ORIGINS_ORBIT`: gentle orbital ribbon Y-oscillation
+/// - `ROLE_WATER`: waterfall shimmer Y-offset
+/// - static base layers: anchored at Origins Sanctuary Fan coordinates + group_offset
+@budget(max_heap_allocs: 0)
+pub fn compute_origins_layer_model_matrix(
+    desc: SanctuaryDesc,
+    layer_role: u32,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> [f32; 16] {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
+
+    if layer_role >= ROLE_ORIGINS_FRAGMENT_0 && layer_role <= ROLE_ORIGINS_FRAGMENT_7 {
+        let fi = layer_role - ROLE_ORIGINS_FRAGMENT_0
+        let p_base = fi.to_u64() * 4u64
+        let bx = desc.pivots[p_base + 0u64]
+        let by = desc.pivots[p_base + 1u64]
+        let bz = desc.pivots[p_base + 2u64]
+
+        let fi_f = fi.to_f32()
+        let y_pos = if reduced_motion {
+            by
+        } else {
+            by + std.f32.sin(time_sec * (0.75 + fi_f * 0.11) + fi_f * 1.4) * 0.42
+        }
+        let spin_sign: f32 = if (fi & 1u32) == 0u32 { 1.0 } else { -1.0 }
+        let rot_y = if reduced_motion {
+            0.0
+        } else {
+            time_sec * (0.14 + (fi % 3u32).to_f32() * 0.05) * spin_sign
+        }
+
+        let world_pos = local_to_world_point(
+            base_pos,
+            spec.diorama_yaw,
+            math.Vec3.new(bx, y_pos, bz),
+        )
+        let rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw + rot_y)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            rot,
+            world_pos,
+        ))
+    }
+
+    if layer_role == ROLE_ORIGINS_ORBIT {
+        let orbit_yaw = if reduced_motion {
+            0.0
+        } else {
+            std.f32.sin(time_sec * 0.22) * 0.06
+        }
+        let rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw + orbit_yaw)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            rot,
+            base_pos,
+        ))
+    }
+
+    if layer_role == ROLE_WATER {
+        let shimmer_y = if reduced_motion {
+            0.0
+        } else {
+            std.f32.sin(time_sec * 2.4) * 0.04
+        }
+        let pos = math.Vec3.new(base_pos.x, base_pos.y + shimmer_y, base_pos.z)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            base_rot,
+            pos,
+        ))
+    }
+
+    mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+        math.Vec3.ONE,
+        base_rot,
+        base_pos,
+    ))
+}
+
+/// Computes per-frame layer opacity for Origins (`water`, `glow`, `orbit`, and opaque solids).
+@budget(max_heap_allocs: 0)
+pub fn compute_origins_layer_opacity(
+    layer_blend: u32,
+    layer_role: u32,
+    awaken: f32,
+    pulse_boost: f32,
+) -> f32 {
+    if layer_blend == BLEND_OPAQUE {
+        return 1.0
+    }
+    let pulse_lift = 1.0 + pulse_boost * 0.65
+    if layer_role == ROLE_WATER {
+        return std.f32.clamp(0.36 + awaken * 0.52, 0.0, 1.0)
+    }
+    if layer_role == ROLE_GLOW {
+        return std.f32.clamp((0.08 + awaken * 0.86) * pulse_lift, 0.0, 1.25)
+    }
+    if layer_role == ROLE_ORIGINS_ORBIT {
+        return std.f32.clamp((0.06 + awaken * 0.88) * pulse_lift, 0.0, 1.20)
+    }
+    if layer_blend == BLEND_TRANSLUCENT {
+        return std.f32.clamp(0.36 + awaken * 0.52, 0.0, 1.0)
+    }
+    std.f32.clamp((0.08 + awaken * 0.86) * pulse_lift, 0.0, 1.25)
+}
+
+/// Computes per-frame world model matrix for Tech layers:
+/// - `ROLE_TECH_MATH`: floating math sculpture bob (`sin(t * 0.85) * 0.22`)
+/// - `ROLE_TECH_CODE`: floating code terminal slates bob (`sin(t * 0.72 + 1.2) * 0.14`)
+@budget(max_heap_allocs: 0)
+pub fn compute_tech_layer_model_matrix(
+    desc: SanctuaryDesc,
+    layer_role: u32,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> [f32; 16] {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_TECH)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
+
+    if !reduced_motion {
+        if layer_role == ROLE_TECH_MATH {
+            let y_off = std.f32.sin(time_sec * 0.85) * 0.22
+            let pos = math.Vec3.new(base_pos.x, base_pos.y + y_off, base_pos.z)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                pos,
+            ))
+        }
+        if layer_role == ROLE_TECH_CODE {
+            let y_off = std.f32.sin(time_sec * 0.72 + 1.2) * 0.14
+            let pos = math.Vec3.new(base_pos.x, base_pos.y + y_off, base_pos.z)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                pos,
+            ))
+        }
+    }
+
+    mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+        math.Vec3.ONE,
+        base_rot,
+        base_pos,
+    ))
+}
+
+/// Computes per-frame layer opacity for Tech (`wash` and `glow` modulated by `detailFade`).
+@budget(max_heap_allocs: 0)
+pub fn compute_tech_layer_opacity(
+    layer_blend: u32,
+    layer_role: u32,
+    awaken: f32,
+    pulse_boost: f32,
+    cam_dist: f32,
+) -> f32 {
+    if layer_blend == BLEND_OPAQUE {
+        return 1.0
+    }
+    let detail_fade = compute_tech_detail_fade(cam_dist)
+    let pulse_lift = 1.0 + pulse_boost * 0.65
+    if layer_role == ROLE_TECH_WASH || layer_blend == BLEND_TRANSLUCENT {
+        return std.f32.clamp((0.28 + awaken * 0.54) * (0.35 + 0.65 * detail_fade), 0.0, 1.0)
+    }
+    if layer_role == ROLE_GLOW || layer_blend == BLEND_ADDITIVE {
+        return std.f32.clamp((0.06 + awaken * 0.88) * pulse_lift * detail_fade, 0.0, 1.25)
+    }
+    1.0
+}
+
+/// Populates Point Light Slot 1 for the Origins warm core light.
+@budget(max_heap_allocs: 0)
+pub fn emit_origins_point_light(
+    desc: SanctuaryDesc,
+    cam_dist: f32,
+    awaken: f32,
+    pulse_boost: f32,
+    mut plan: FramePlan,
+) {
+    let dist_fade = compute_origins_light_fade(cam_dist)
+    if dist_fade <= 0.001 {
+        return
+    }
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_ORIGINS)
+    let intensity = (0.35 + awaken * 0.95 + pulse_boost * 0.55) * dist_fade
+    let base = ORIGINS_LIGHT_SLOT_INDEX * 4u64
+    plan.point_light_pos[base + 0u64] = spec.position.x
+    plan.point_light_pos[base + 1u64] = spec.position.y + desc.group_offset[1u64] + 5.2
+    plan.point_light_pos[base + 2u64] = spec.position.z - 0.6
+    plan.point_light_pos[base + 3u64] = 1.0 / (ORIGINS_LIGHT_RANGE * ORIGINS_LIGHT_RANGE)
+    plan.point_light_col[base + 0u64] = ORIGINS_LIGHT_COL_R
+    plan.point_light_col[base + 1u64] = ORIGINS_LIGHT_COL_G
+    plan.point_light_col[base + 2u64] = ORIGINS_LIGHT_COL_B
+    plan.point_light_col[base + 3u64] = intensity
+}
+
+/// Returns the `idx`-th control point (`0..6`) for Tech stream curve `curve_idx` (`0..4`).
+@budget(max_heap_allocs: 0)
+priv fn tech_stream_control_point(curve_idx: u32, idx: u32) -> math.Vec3 {
+    let base_pt = match idx {
+        0u32 => math.Vec3.new(-15.5, 4.95, -4.6),
+        1u32 => math.Vec3.new(-10.2, 5.20, -3.4),
+        2u32 => math.Vec3.new(-5.2, 5.55, -1.6),
+        3u32 => math.Vec3.new(0.4, 5.80, 0.2),
+        4u32 => math.Vec3.new(5.6, 5.45, -1.4),
+        5u32 => math.Vec3.new(10.8, 5.25, -3.0),
+        _ => math.Vec3.new(15.8, 5.85, -1.8),
+    }
+
+    if curve_idx == 0u32 {
+        return base_pt
+    }
+
+    let dy: f32 = 0.0
+    let dz: f32 = 0.0
+    let freq: f32 = 1.0
+    if curve_idx == 1u32 {
+        dy = 0.28
+        dz = -0.18
+        freq = 1.05
+    } else if curve_idx == 2u32 {
+        dy = -0.26
+        dz = 0.18
+        freq = 1.15
+    } else if curve_idx == 3u32 {
+        dy = 0.14
+        dz = 0.20
+        freq = 0.90
+    } else {
+        dy = -0.14
+        dz = -0.18
+        freq = 1.00
+    }
+
+    let fi = idx.to_f32()
+    math.Vec3.new(
+        base_pt.x,
+        base_pt.y + dy + std.f32.sin(fi * freq) * 0.11,
+        base_pt.z + dz + std.f32.cos(fi * freq * 0.85) * 0.14,
+    )
+}
+
+/// Evaluates position and unit tangent along one of the 5 Tech 3D S-curve stream splines
+/// using uniform Catmull-Rom interpolation across its 7 control points (`u in [0, 1]`).
+@budget(max_heap_allocs: 0)
+pub fn eval_tech_stream_spline(curve_idx: u32, u_raw: f32) -> (math.Vec3, math.Vec3) {
+    let u = std.f32.clamp(u_raw, 0.0, 1.0)
+    let scaled = u * 6.0
+    let seg_f = std.f32.floor(scaled)
+    let seg: u32 = if seg_f >= 6.0 { 5u32 } else if seg_f < 0.0 { 0u32 } else { seg_f.to_u32() }
+    let t = std.f32.clamp(scaled - seg.to_f32(), 0.0, 1.0)
+
+    let p1 = tech_stream_control_point(curve_idx, seg)
+    let p2 = tech_stream_control_point(curve_idx, seg + 1u32)
+    let p0 = if seg == 0u32 {
+        p1.scale(2.0).sub(p2)
+    } else {
+        tech_stream_control_point(curve_idx, seg - 1u32)
+    }
+    let p3 = if seg >= 5u32 {
+        p2.scale(2.0).sub(p1)
+    } else {
+        tech_stream_control_point(curve_idx, seg + 2u32)
+    }
+
+    let t2 = t * t
+    let t3 = t2 * t
+
+    // Catmull-Rom position: 0.5 * ((2*p1) + (-p0 + p2)*t + (2*p0 - 5*p1 + 4*p2 - p3)*t^2 + (-p0 + 3*p1 - 3*p2 + p3)*t^3)
+    let a = p1.scale(2.0)
+    let b = p2.sub(p0)
+    let c = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3)
+    let d = p1.scale(3.0).sub(p0).sub(p2.scale(3.0)).add(p3)
+
+    let pos = a.add(b.scale(t)).add(c.scale(t2)).add(d.scale(t3)).scale(0.5)
+    let deriv = b.add(c.scale(2.0 * t)).add(d.scale(3.0 * t2)).scale(0.5)
+    let tang = if deriv.length_sq() > 1e-8 {
+        deriv.normalize_or_zero()
+    } else {
+        math.Vec3.X
+    }
+    (pos, tang)
+}
+
+/// Populates Tech Point Lights (Slot 2 Horizon Sun & Slot 7 Hero Crystal Portal) and emits
+/// all 105 pass-through syntax code-glyph cards into `plan.pass_through_quads` when visible.
+@budget(max_heap_allocs: 0)
+pub fn emit_tech_point_lights_and_glyphs(
+    desc: SanctuaryDesc,
+    glider: GliderRuntime,
+    cam_dist: f32,
+    awaken: f32,
+    pulse_boost: f32,
+    time_sec: f32,
+    reduced_motion: bool,
+    mut plan: FramePlan,
+) {
+    let detail_fade = compute_tech_detail_fade(cam_dist)
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_TECH)
+
+    // 1. Point Light Slot 2: Tech rotated horizon sun
+    if detail_fade > 0.001 {
+        let sun_w = local_to_world_point(
+            spec.position,
+            spec.diorama_yaw,
+            math.Vec3.new(TECH_SUN_LIGHT_LOCAL_X, TECH_SUN_LIGHT_LOCAL_Y, TECH_SUN_LIGHT_LOCAL_Z),
+        )
+        let sun_int = (0.28 + awaken * 0.95) * detail_fade
+        let base2 = TECH_SUN_LIGHT_SLOT_INDEX * 4u64
+        plan.point_light_pos[base2 + 0u64] = sun_w.x
+        plan.point_light_pos[base2 + 1u64] = sun_w.y
+        plan.point_light_pos[base2 + 2u64] = sun_w.z
+        plan.point_light_pos[base2 + 3u64] = 1.0 / (TECH_SUN_LIGHT_RANGE * TECH_SUN_LIGHT_RANGE)
+        plan.point_light_col[base2 + 0u64] = TECH_SUN_LIGHT_COL_R
+        plan.point_light_col[base2 + 1u64] = TECH_SUN_LIGHT_COL_G
+        plan.point_light_col[base2 + 2u64] = TECH_SUN_LIGHT_COL_B
+        plan.point_light_col[base2 + 3u64] = sun_int
+    }
+
+    // 2. Point Light Slot 7: Tech Hero Crystal Portal cyan light (yields to active Glider harmonic pulse)
+    let glider_pulse_active = glider.pulse_active != 0u32
+        && glider.pulse_strength > 0.005
+        && glider.pulse_radius > 0.05
+    if detail_fade > 0.01 && !glider_pulse_active {
+        let portal_w = local_to_world_point(
+            spec.position,
+            spec.diorama_yaw,
+            math.Vec3.new(TECH_PORTAL_LIGHT_LOCAL_X, TECH_PORTAL_LIGHT_LOCAL_Y, TECH_PORTAL_LIGHT_LOCAL_Z),
+        )
+        let portal_int = (0.22 + awaken * 0.72 + pulse_boost * 0.45) * detail_fade
+        let base7 = TECH_PORTAL_LIGHT_SLOT_INDEX * 4u64
+        plan.point_light_pos[base7 + 0u64] = portal_w.x
+        plan.point_light_pos[base7 + 1u64] = portal_w.y
+        plan.point_light_pos[base7 + 2u64] = portal_w.z
+        plan.point_light_pos[base7 + 3u64] = 1.0 / (TECH_PORTAL_LIGHT_RANGE * TECH_PORTAL_LIGHT_RANGE)
+        plan.point_light_col[base7 + 0u64] = TECH_PORTAL_LIGHT_COL_R
+        plan.point_light_col[base7 + 1u64] = TECH_PORTAL_LIGHT_COL_G
+        plan.point_light_col[base7 + 2u64] = TECH_PORTAL_LIGHT_COL_B
+        plan.point_light_col[base7 + 3u64] = portal_int
+    }
+
+    // 3. Emit 105 Pass-Through Code-Glyph Stream Cards (culled when detail_fade <= 0.005)
+    if detail_fade <= TECH_DETAIL_FADE_CULL_EPS {
+        return
+    }
+
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let eff_t = if reduced_motion { 0.0 } else { time_sec }
+    let base_awaken_op = detail_fade * std.f32.clamp(0.18 + awaken * 0.82, 0.0, 1.0)
+
+    let c_emerald = math.Vec3.new(0.28, 0.86, 0.80)
+    let c_ivory = math.Vec3.new(0.92, 0.98, 0.96)
+    let c_warm_amber = math.Vec3.new(1.0, 0.64, 0.26)
+
+    let rng = SeededRng.new(TECH_GLYPH_SEED)
+    for i in 0u32..TECH_GLYPH_COUNT {
+        let t0 = next_f32(mut rng)
+        let speed = 0.025 + next_f32(mut rng) * 0.018
+        let wobble_phase = next_f32(mut rng) * std.f32.TAU
+        let lateral_y = (next_f32(mut rng) - 0.5) * 2.15
+        let lateral_z = (next_f32(mut rng) - 0.5) * 1.85
+        let item_scale = 0.92 + next_f32(mut rng) * 0.56
+        let color_mix = next_f32(mut rng)
+
+        if plan.pass_through_quad_count >= MAX_PASS_THROUGH_QUADS {
+            return
+        }
+
+        let curve_idx = i % TECH_GLYPH_CURVE_COUNT
+        let u = std.f32.fract(t0 + eff_t * speed)
+        let end_fade = std.f32.smoothstep(0.02, 0.14, u) * (1.0 - std.f32.smoothstep(0.86, 0.98, u))
+        let spread = 0.34 + std.f32.abs(u - 0.5) * 0.58
+        let wobble_y = std.f32.sin(eff_t * 1.35 + wobble_phase) * 0.08
+
+        let (pt, tang) = eval_tech_stream_spline(curve_idx, u)
+        let lx = pt.x
+        let ly = pt.y + lateral_y * spread + wobble_y
+        let lz = pt.z + lateral_z * spread
+
+        // Flow yaw/roll aligned to local stream tangent: [0.04, atan2(tan.x, |tan.z| + 2.4)*0.24, tan.y*0.24]
+        let rx: f32 = 0.04
+        let ry = std.f32.atan2(tang.x, std.f32.abs(tang.z) + 2.4) * 0.24
+        let rz = tang.y * 0.24
+        let local_q = math.Quat.from_euler(math.EulerRot.Xyz, rx, ry, rz)
+        let local_right = local_q.mul_vec3(math.Vec3.X)
+        let local_up = local_q.mul_vec3(math.Vec3.Y)
+
+        let world_right = local_to_world_dir(spec.diorama_yaw, local_right).normalize_or_zero()
+        let world_up = local_to_world_dir(spec.diorama_yaw, local_up).normalize_or_zero()
+        let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, math.Vec3.new(lx, ly, lz))
+
+        // Color blend across emerald -> ivory -> warm amber near Hero Crystal Portal threshold
+        let dx_p = lx - 0.4
+        let dz_p = lz - 0.2
+        let threshold_prox = std.f32.exp(-(dx_p * dx_p + dz_p * dz_p) / 14.5)
+        let stream_env = std.f32.smoothstep(-5.2, -1.6, lx) * (1.0 - std.f32.smoothstep(4.2, 10.2, lx))
+
+        let cool_col = c_emerald.lerp(c_ivory, color_mix * 0.72)
+        let amber_mix = std.f32.clamp(
+            threshold_prox * 0.58 + std.f32.smoothstep(1.5, 11.5, lx) * 0.42 * (1.0 - color_mix * 0.45),
+            0.0,
+            0.90,
+        )
+        let tint_col = cool_col.lerp(c_warm_amber, amber_mix)
+
+        // Atlas UV cell in top half (8 cols x 4 rows = 32 CODE_TOKENS, v in [0.0, 0.5))
+        let token_idx = i % TECH_GLYPH_TOKEN_COUNT
+        let col_i = token_idx & 7u32
+        let row_i = (token_idx >> 3u32) & 3u32
+        let u0 = col_i.to_f32() * TECH_GLYPH_ATLAS_DU
+        let v0 = row_i.to_f32() * TECH_GLYPH_ATLAS_DV
+        let packed_tint_dv = pack_pass_through_tint_dv(
+            tint_col.x,
+            tint_col.y,
+            tint_col.z,
+            TECH_GLYPH_ATLAS_DV,
+        )
+
+        let scale = item_scale * end_fade
+        let full_w = TECH_GLYPH_QUAD_WIDTH * scale
+        let full_h = TECH_GLYPH_QUAD_HEIGHT * scale
+        let quad_op = std.f32.clamp(
+            base_awaken_op * end_fade * (0.72 + 0.28 * stream_env + 0.16 * threshold_prox),
+            0.0,
+            1.0,
+        )
+
+        let q_idx = plan.pass_through_quad_count.to_u64()
+        plan.pass_through_quads[q_idx] = PassThroughQuad {
+            center_width: [world_pos.x, world_pos.y, world_pos.z, full_w],
+            right_height: [world_right.x, world_right.y, world_right.z, full_h],
+            up_opacity: [world_up.x, world_up.y, world_up.z, quad_op],
+            uv_rect_flags: [u0, v0, TECH_GLYPH_ATLAS_DU, packed_tint_dv],
+        }
+        plan.pass_through_quad_count += 1u32
+    }
+}
