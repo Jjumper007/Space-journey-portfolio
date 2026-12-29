@@ -263,7 +263,7 @@ test "full 2048x1024 brush atlas places all 16 brush tips accurately with alpha 
     }
 }
 
-test "linen canvas weave is deterministic with non-degenerate variance and seamless wrap" {
+test "linen canvas weave is deterministic with pre-baked directional slopes and seamless wrap" {
     let weave = generate_canvas_weave()
     assert weave.len() == WEAVE_BYTE_LEN.to_u64()
 
@@ -278,6 +278,11 @@ test "linen canvas weave is deterministic with non-degenerate variance and seaml
     let max_g: u8 = 0u8
     let min_b: u8 = 255u8
     let max_b: u8 = 0u8
+    let min_a: u8 = 255u8
+    let max_a: u8 = 0u8
+    let sum_g: u64 = 0u64
+    let sum_a: u64 = 0u64
+    let pixel_count: u64 = size * size
 
     let i: u64 = 0u64
     while i < weave.len() {
@@ -285,55 +290,84 @@ test "linen canvas weave is deterministic with non-degenerate variance and seaml
         let g = weave[i + 1u64]
         let b = weave[i + 2u64]
         let a = weave[i + 3u64]
-        assert a == 255u8
         if r < min_r { min_r = r }
         if r > max_r { max_r = r }
         if g < min_g { min_g = g }
         if g > max_g { max_g = g }
         if b < min_b { min_b = b }
         if b > max_b { max_b = b }
+        if a < min_a { min_a = a }
+        if a > max_a { max_a = a }
+        sum_g += g.to_u64()
+        sum_a += a.to_u64()
         i += 4u64
     }
 
+    // R (linen height) & B (paper tooth) have strong variance
     assert (max_r - min_r) >= 100u8
-    assert (max_g - min_g) >= 150u8
     assert (max_b - min_b) >= 100u8
+    // G (linen directional slope) & A (paper directional slope) are centered near 128 with signed variation
+    let mean_g = sum_g / pixel_count
+    let mean_a = sum_a / pixel_count
+    assert mean_g >= 124u64 && mean_g <= 132u64
+    assert mean_a >= 124u64 && mean_a <= 132u64
+    assert min_g < 110u8 && max_g > 146u8
+    assert min_a < 116u8 && max_a > 140u8
 
-    // Check tile wrap continuity on R (linen weave) and B (paper tooth) across horizontal and vertical seams
+    // Check tile wrap continuity on R (linen), G (linen slope), B (paper), A (paper slope) across seams
     let seam_x_r: u64 = 0u64
+    let seam_x_g: u64 = 0u64
     let seam_x_b: u64 = 0u64
+    let seam_x_a: u64 = 0u64
     let inner_x_r: u64 = 0u64
+    let inner_x_g: u64 = 0u64
     let inner_x_b: u64 = 0u64
+    let inner_x_a: u64 = 0u64
     for y in 0u64..size {
         let left = (y * size) * 4u64
         let right = (y * size + (size - 1u64)) * 4u64
         let mid0 = (y * size + 127u64) * 4u64
         let mid1 = (y * size + 128u64) * 4u64
         seam_x_r += abs_diff_u8(weave[left], weave[right])
+        seam_x_g += abs_diff_u8(weave[left + 1u64], weave[right + 1u64])
         seam_x_b += abs_diff_u8(weave[left + 2u64], weave[right + 2u64])
+        seam_x_a += abs_diff_u8(weave[left + 3u64], weave[right + 3u64])
         inner_x_r += abs_diff_u8(weave[mid0], weave[mid1])
+        inner_x_g += abs_diff_u8(weave[mid0 + 1u64], weave[mid1 + 1u64])
         inner_x_b += abs_diff_u8(weave[mid0 + 2u64], weave[mid1 + 2u64])
+        inner_x_a += abs_diff_u8(weave[mid0 + 3u64], weave[mid1 + 3u64])
     }
-    // Seam delta should be close to interior 1-pixel delta (no discontinuity jump)
     assert seam_x_r <= inner_x_r + size * 8u64
+    assert seam_x_g <= inner_x_g + size * 10u64
     assert seam_x_b <= inner_x_b + size * 8u64
+    assert seam_x_a <= inner_x_a + size * 10u64
 
     let seam_y_r: u64 = 0u64
+    let seam_y_g: u64 = 0u64
     let seam_y_b: u64 = 0u64
+    let seam_y_a: u64 = 0u64
     let inner_y_r: u64 = 0u64
+    let inner_y_g: u64 = 0u64
     let inner_y_b: u64 = 0u64
+    let inner_y_a: u64 = 0u64
     for x in 0u64..size {
         let top = x * 4u64
         let bot = ((size - 1u64) * size + x) * 4u64
         let mid0 = (127u64 * size + x) * 4u64
         let mid1 = (128u64 * size + x) * 4u64
         seam_y_r += abs_diff_u8(weave[top], weave[bot])
+        seam_y_g += abs_diff_u8(weave[top + 1u64], weave[bot + 1u64])
         seam_y_b += abs_diff_u8(weave[top + 2u64], weave[bot + 2u64])
+        seam_y_a += abs_diff_u8(weave[top + 3u64], weave[bot + 3u64])
         inner_y_r += abs_diff_u8(weave[mid0], weave[mid1])
+        inner_y_g += abs_diff_u8(weave[mid0 + 1u64], weave[mid1 + 1u64])
         inner_y_b += abs_diff_u8(weave[mid0 + 2u64], weave[mid1 + 2u64])
+        inner_y_a += abs_diff_u8(weave[mid0 + 3u64], weave[mid1 + 3u64])
     }
     assert seam_y_r <= inner_y_r + size * 8u64
+    assert seam_y_g <= inner_y_g + size * 10u64
     assert seam_y_b <= inner_y_b + size * 8u64
+    assert seam_y_a <= inner_y_a + size * 10u64
 
     // Custom size and seed produce distinct weave textures
     let small_len: u64 = 64u64 * 64u64 * 4u64
@@ -343,4 +377,86 @@ test "linen canvas weave is deterministic with non-degenerate variance and seaml
     generate_canvas_weave_into(mut small_b.slice_mut(0u64, small_len), 64u32, 9001i32)
     assert count_channel_diffs(small_a, small_b, 0u64) > 500u64
     assert count_channel_diffs(small_a, small_b, 1u64) > 500u64
+    assert count_channel_diffs(small_a, small_b, 3u64) > 500u64
+}
+
+test "half-res RG8 brush gradient map encodes tile-clamped slopes with zero border bleed" {
+    let atlas = generate_brush_atlas()
+    let grad_a: Vec<u8> = Vec.filled(GRAD_BYTE_LEN.to_u64(), 0u8)
+    let grad_b: Vec<u8> = Vec.filled(GRAD_BYTE_LEN.to_u64(), 0u8)
+    generate_brush_grad_default_into(atlas, mut grad_a.slice_mut(0u64, GRAD_BYTE_LEN.to_u64()))
+    generate_brush_grad_default_into(atlas, mut grad_b.slice_mut(0u64, GRAD_BYTE_LEN.to_u64()))
+    assert slices_equal(grad_a, grad_b)
+
+    let gw: u64 = GRAD_WIDTH.to_u64()
+    let gtip_w: u64 = gw / ATLAS_COLS.to_u64()
+    let gtip_h: u64 = GRAD_HEIGHT.to_u64() / ATLAS_ROWS.to_u64()
+
+    for brush_idx in 0u32..16u32 {
+        let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
+        let row: u64 = (brush_idx / ATLAS_COLS).to_u64()
+        let gx0 = col * gtip_w
+        let gy0 = row * gtip_h
+
+        let min_du: u8 = 255u8
+        let max_du: u8 = 0u8
+        let min_dv: u8 = 255u8
+        let max_dv: u8 = 0u8
+
+        for gy in 0u64..gtip_h {
+            let row_off = (gy0 + gy) * gw + gx0
+            for gx in 0u64..gtip_w {
+                let gi = (row_off + gx) * 2u64
+                let du = grad_a[gi]
+                let dv = grad_a[gi + 1u64]
+
+                // Outer border of every tile must have zero gradient (128u8) — zero cross-tile bleed
+                if gx == 0u64 || gx == gtip_w - 1u64 || gy == 0u64 || gy == gtip_h - 1u64 {
+                    assert du == 128u8
+                    assert dv == 128u8
+                }
+
+                if du < min_du { min_du = du }
+                if du > max_du { max_du = du }
+                if dv < min_dv { min_dv = dv }
+                if dv > max_dv { max_dv = dv }
+            }
+        }
+
+        // Every brush tip produces genuine signed horizontal and vertical relief slopes
+        assert min_du < 118u8 && max_du > 138u8
+        assert min_dv < 118u8 && max_dv > 138u8
+    }
+
+    // Mutate tile 1 in a copy of the atlas and confirm tile 0's gradients are bit-for-bit identical (zero cross-tile bleed)
+    let atlas_mut: Vec<u8> = Vec.filled(ATLAS_BYTE_LEN.to_u64(), 0u8)
+    for i in 0u64..ATLAS_BYTE_LEN.to_u64() {
+        atlas_mut[i] = atlas[i]
+    }
+    let aw: u64 = ATLAS_WIDTH.to_u64()
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    for ty in 0u64..th {
+        for tx in 0u64..tw {
+            let ai = (ty * aw + tw + tx) * 4u64
+            atlas_mut[ai] = 255u8
+        }
+    }
+    let grad_mut: Vec<u8> = Vec.filled(GRAD_BYTE_LEN.to_u64(), 0u8)
+    generate_brush_grad_default_into(atlas_mut, mut grad_mut.slice_mut(0u64, GRAD_BYTE_LEN.to_u64()))
+    for gy in 0u64..gtip_h {
+        let row_off = gy * gw
+        for gx in 0u64..gtip_w {
+            let gi = (row_off + gx) * 2u64
+            assert grad_mut[gi] == grad_a[gi]
+            assert grad_mut[gi + 1u64] == grad_a[gi + 1u64]
+        }
+    }
+
+    // Undersized / misaligned gradient inputs degrade safely without trapping
+    let tiny_src: Vec<u8> = Vec.filled(16u64, 9u8)
+    let tiny: Vec<u8> = Vec.filled(16u64, 42u8)
+    generate_brush_grad_from_atlas_into(atlas, ATLAS_WIDTH, ATLAS_HEIGHT, mut tiny.slice_mut(0u64, 16u64))
+    generate_brush_grad_from_atlas_into(tiny_src, 6u32, 6u32, mut tiny.slice_mut(0u64, 16u64))
+    assert tiny[0u64] == 42u8
 }

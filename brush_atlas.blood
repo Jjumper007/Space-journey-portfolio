@@ -9,11 +9,11 @@ namespace painted_ignition
 // - B: per-bristle coherent tone/streak variation (0..255)
 // - A: 255
 //
-// Linen Canvas-Weave RGBA layout:
+// Linen Canvas-Weave RGBA layout (v2):
 // - R: primary plain-weave linen thread height + macro variation (0..255)
-// - G: fine cotton/linen fiber micro-grain / secondary cross-thread variation (0..255)
+// - G: pre-baked directional linen weave slope along studio light XY (0..255, 128 = zero slope)
 // - B: warm cold-press paper tooth granulation for Watercolour Paint Style (0..255)
-// - A: 255
+// - A: pre-baked directional cold-press paper slope along studio light XY (0..255, 128 = zero slope)
 
 pub const BRUSH_ROUND: u32 = 0u32
 pub const BRUSH_ROUND2: u32 = 1u32
@@ -150,6 +150,24 @@ priv fn smoothstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
 priv fn to_byte(x: f64) -> u8 {
     let c = clamp01(x)
     (c * 255.0 + 0.5).to_u8()
+}
+
+priv fn encode_signed_byte(d: f64) -> u8 {
+    let c = if d < -1.0 {
+        -1.0
+    } else if d > 1.0 {
+        1.0
+    } else {
+        d
+    }
+    let v = std.f64.floor(c * 127.0 + 128.5)
+    if v < 0.0 {
+        0u8
+    } else if v > 255.0 {
+        255u8
+    } else {
+        v.to_u8()
+    }
 }
 
 priv fn pow5(x: f64) -> f64 {
@@ -910,6 +928,89 @@ pub fn generate_brush_atlas() -> Vec<u8> {
     atlas
 }
 
+/// Generates a half-resolution RG8 height-gradient map (dh/du, dh/dv) from the Brush Tip atlas
+/// height channel (R), clamping central differences strictly within each 4x4 tile's bounds
+/// so gradients never bleed across tiles. Signed slopes in [-1, 1] encode into [1..255] (128 = 0).
+pub fn generate_brush_grad_from_atlas_into(
+    atlas_rgba: [u8],
+    atlas_width: u32,
+    atlas_height: u32,
+    mut grad_rg: [u8],
+) {
+    if atlas_width < 8u32 || atlas_height < 8u32
+        || (atlas_width % 8u32) != 0u32
+        || (atlas_height % 8u32) != 0u32
+    {
+        return
+    }
+    let aw: u64 = atlas_width.to_u64()
+    let ah: u64 = atlas_height.to_u64()
+    let gw: u64 = aw / 2u64
+    let gh: u64 = ah / 2u64
+    if atlas_rgba.len() < aw * ah * 4u64 || grad_rg.len() < gw * gh * 2u64 {
+        return
+    }
+
+    let gtip_w: u64 = gw / ATLAS_COLS.to_u64()
+    let gtip_h: u64 = gh / ATLAS_ROWS.to_u64()
+    let tile_h: Vec<f64> = Vec.filled(gtip_w * gtip_h, 0.0)
+    let inv_scale: f64 = 1.0 / (255.0 * 4.0)
+
+    for brush_idx in 0u32..16u32 {
+        let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
+        let row: u64 = (brush_idx / ATLAS_COLS).to_u64()
+        let gx0: u64 = col * gtip_w
+        let gy0: u64 = row * gtip_h
+        let ax0: u64 = gx0 * 2u64
+        let ay0: u64 = gy0 * 2u64
+
+        // 2x2 box-average height channel R strictly within tile bounds
+        for gy in 0u64..gtip_h {
+            let ay = ay0 + gy * 2u64
+            let row0 = ay * aw + ax0
+            let row1 = (ay + 1u64) * aw + ax0
+            let dst_row = gy * gtip_w
+            for gx in 0u64..gtip_w {
+                let ax = gx * 2u64
+                let h00 = atlas_rgba[(row0 + ax) * 4u64].to_f64()
+                let h10 = atlas_rgba[(row0 + ax + 1u64) * 4u64].to_f64()
+                let h01 = atlas_rgba[(row1 + ax) * 4u64].to_f64()
+                let h11 = atlas_rgba[(row1 + ax + 1u64) * 4u64].to_f64()
+                tile_h[dst_row + gx] = (h00 + h10 + h01 + h11) * inv_scale
+            }
+        }
+
+        // Tile-clamped central differences matching +-1.6 full-res texel relief span;
+        // clamp the 1-texel outer border of every tile to neutral (128, 128) for zero cross-tile bleed.
+        for gy in 0u64..gtip_h {
+            let is_y_edge = gy == 0u64 || gy + 1u64 == gtip_h
+            let ym = if gy > 0u64 { gy - 1u64 } else { 0u64 }
+            let yp = if gy + 1u64 < gtip_h { gy + 1u64 } else { gtip_h - 1u64 }
+            let row_m = ym * gtip_w
+            let row_0 = gy * gtip_w
+            let row_p = yp * gtip_w
+            let dst_row = (gy0 + gy) * gw + gx0
+
+            for gx in 0u64..gtip_w {
+                let gi = (dst_row + gx) * 2u64
+                if is_y_edge || gx == 0u64 || gx + 1u64 == gtip_w {
+                    grad_rg[gi] = 128u8
+                    grad_rg[gi + 1u64] = 128u8
+                } else {
+                    let dh_u = (tile_h[row_0 + gx + 1u64] - tile_h[row_0 + gx - 1u64]) * 0.85
+                    let dh_v = (tile_h[row_p + gx] - tile_h[row_m + gx]) * 0.85
+                    grad_rg[gi] = encode_signed_byte(dh_u)
+                    grad_rg[gi + 1u64] = encode_signed_byte(dh_v)
+                }
+            }
+        }
+    }
+}
+
+pub fn generate_brush_grad_default_into(atlas_rgba: [u8], mut grad_rg: [u8]) {
+    generate_brush_grad_from_atlas_into(atlas_rgba, ATLAS_WIDTH, ATLAS_HEIGHT, mut grad_rg)
+}
+
 pub fn generate_canvas_weave_into(mut weave_rgba: [u8], size: u32, seed: i32) {
     if size == 0u32 {
         return
@@ -942,6 +1043,9 @@ pub fn generate_canvas_weave_into(mut weave_rgba: [u8], size: u32, seed: i32) {
         tx_arr[x] = tx
         sin_tx_8_arr[x] = std.f64.sin(tx * two_pi * 8.0)
     }
+
+    let h_buf: Vec<f64> = Vec.filled(s * s, 0.0)
+    let p_buf: Vec<f64> = Vec.filled(s * s, 0.0)
 
     for y in 0u64..s {
         let ty = y.to_f64() / size_f
@@ -978,17 +1082,51 @@ pub fn generate_canvas_weave_into(mut weave_rgba: [u8], size: u32, seed: i32) {
             let grain = hash2(ix, iy, seed + 101i32) * 0.55
                 + hash2(ix_half, iy_half, seed + 197i32) * 0.45
 
-            let paper = 0.5
-                + 0.24 * std.f64.sin(tx * two_pi * 11.0 + cos_ty_9)
-                + 0.18 * std.f64.cos(ty_13 - sin_tx_8_arr[x])
-                + 0.14 * (grain - 0.5)
+            let paper = clamp01(
+                0.5
+                    + 0.24 * std.f64.sin(tx * two_pi * 11.0 + cos_ty_9)
+                    + 0.18 * std.f64.cos(ty_13 - sin_tx_8_arr[x])
+                    + 0.14 * (grain - 0.5)
+            )
 
             let h = clamp01(base_weave * 0.76 + macro_v * 0.16 + grain * 0.08)
-            let idx = (row_off + x) * 4u64
+            h_buf[row_off + x] = h
+            p_buf[row_off + x] = paper
+        }
+    }
+
+    // Pack R=linen height, G=directional linen slope, B=paper tooth, A=directional paper slope
+    // along studio light XY projection normalize(-0.5, 0.62) with periodic toroidal wrapping.
+    let l_len = std.f64.hypot(-0.5, 0.62)
+    let lx = -0.5 / l_len
+    let ly = 0.62 / l_len
+
+    for y in 0u64..s {
+        let ym = if y > 0u64 { y - 1u64 } else { s - 1u64 }
+        let yp = if y + 1u64 < s { y + 1u64 } else { 0u64 }
+        let row_m = ym * s
+        let row_0 = y * s
+        let row_p = yp * s
+
+        for x in 0u64..s {
+            let xm = if x > 0u64 { x - 1u64 } else { s - 1u64 }
+            let xp = if x + 1u64 < s { x + 1u64 } else { 0u64 }
+
+            let h = h_buf[row_0 + x]
+            let dh_x = h_buf[row_0 + xp] - h_buf[row_0 + xm]
+            let dh_y = h_buf[row_p + x] - h_buf[row_m + x]
+            let linen_slope = dh_x * lx + dh_y * ly
+
+            let p = p_buf[row_0 + x]
+            let dp_x = p_buf[row_0 + xp] - p_buf[row_0 + xm]
+            let dp_y = p_buf[row_p + x] - p_buf[row_m + x]
+            let paper_slope = dp_x * lx + dp_y * ly
+
+            let idx = (row_0 + x) * 4u64
             weave_rgba[idx] = to_byte(h)
-            weave_rgba[idx + 1u64] = to_byte(grain)
-            weave_rgba[idx + 2u64] = to_byte(paper)
-            weave_rgba[idx + 3u64] = 255u8
+            weave_rgba[idx + 1u64] = encode_signed_byte(linen_slope)
+            weave_rgba[idx + 2u64] = to_byte(p)
+            weave_rgba[idx + 3u64] = encode_signed_byte(paper_slope)
         }
     }
 }

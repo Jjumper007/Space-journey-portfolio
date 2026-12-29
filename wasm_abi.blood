@@ -1,9 +1,13 @@
 namespace painted_ignition
 
-// WebAssembly @export linear-memory ABI entrypoints and Copy-only EngineState
-// for the Painted Ignition painterly renderer (Tickets 01–05: Brush Atlas, Stroke Cloud,
-// Reversible Threshold Flight, Entry Corridor, Entry Portal, Dual-Threshold Painted Sky Dome,
-// Distant Celestial Bodies, Five Paint Styles, Dual-Radius Bloom, and Crepuscular Light Shafts).
+// WebAssembly @export linear-memory ABI entrypoints (v2) and Copy-only EngineState
+// for the Painted Ignition painterly renderer:
+// - Half-res RG8 Brush Tip gradient texture + pre-baked weave/paper slopes
+// - Dual 6x2 and 2x1 brushstroke strip meshes
+// - Exact 6-plane frustum culling and Entry Portal iris-cone culling
+// - Streamed Sanctuary slice descriptor registration (0 static vertex duplication in WASM)
+// - Fixed pre-allocated dynamic stroke slice (512) and pass-through 3D quad array (192)
+// - Strictly zero JS imports and @budget(max_heap_allocs: 0) on ignition_frame.
 
 priv const CORRIDOR_OPACITY_CULL_EPS: f32 = 0.005
 priv const REGISTERED_BATCH_COUNT: u32 = 14u32
@@ -14,17 +18,32 @@ pub struct EngineState {
     pub portal_slots: EntryPortalBatchSlots = EntryPortalBatchSlots {}
     pub corridor_solid_slot: BatchSlice = BatchSlice {}
     pub corridor_glow_slot: BatchSlice = BatchSlice {}
+    pub static_slice_firsts: [u32; 16] = [0u32; 16]
     pub registered_batch_count: u32 = 0u32
     pub total_stroke_count: u32 = 0u32
     pub frame_index: u32 = 0u32
     pub initialized: u32 = 0u32
+    pub quality_tier: u32 = QUALITY_TIER_HIGH
+    pub initial_style_id: u32 = PAINT_STYLE_IMPASTO
+    pub sanctuary_loaded_mask: u32 = 0u32
+    pub reserved_state0: u32 = 0u32
     pub last_time_sec: f32 = 0.0
+    pub sanctuary_awaken_time: [f32; 7] = [0.0; 7]
     pub camera: CameraFlightState = CameraFlightState {}
     pub paint_style: PaintStyleRuntime = PaintStyleRuntime {}
+    pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
     if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_quality_tier(tier: u32) -> u32 {
+    if tier <= QUALITY_TIER_LOW {
+        tier
+    } else {
+        QUALITY_TIER_HIGH
+    }
 }
 
 priv fn identity_mat4_cols() -> [f32; 16] {
@@ -41,13 +60,20 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.portal_slots = EntryPortalBatchSlots {}
     engine.corridor_solid_slot = BatchSlice {}
     engine.corridor_glow_slot = BatchSlice {}
+    engine.static_slice_firsts = [0u32; 16]
     engine.registered_batch_count = 0u32
     engine.total_stroke_count = 0u32
     engine.frame_index = 0u32
     engine.initialized = 0u32
+    engine.quality_tier = QUALITY_TIER_HIGH
+    engine.initial_style_id = PAINT_STYLE_IMPASTO
+    engine.sanctuary_loaded_mask = 0u32
+    engine.reserved_state0 = 0u32
     engine.last_time_sec = 0.0
+    engine.sanctuary_awaken_time = [0.0; 7]
     engine.camera = CameraFlightState.new()
     engine.paint_style = PaintStyleRuntime.new()
+    engine.sanctuaries = [SanctuaryDesc {}; 7]
 }
 
 priv fn zero_manifest_error(mut manifest: InitManifest) {
@@ -57,6 +83,10 @@ priv fn zero_manifest_error(mut manifest: InitManifest) {
     manifest.atlas_width = 0u32
     manifest.atlas_height = 0u32
     manifest.atlas_byte_len = 0u32
+    manifest.grad_ptr = 0u32
+    manifest.grad_width = 0u32
+    manifest.grad_height = 0u32
+    manifest.grad_byte_len = 0u32
     manifest.weave_ptr = 0u32
     manifest.weave_width = 0u32
     manifest.weave_height = 0u32
@@ -66,10 +96,18 @@ priv fn zero_manifest_error(mut manifest: InitManifest) {
     manifest.strip_vertex_stride_bytes = STRIP_VERTEX_STRIDE_BYTES
     manifest.strip_indices_ptr = 0u32
     manifest.strip_index_count = 0u32
+    manifest.strip_lod_verts_ptr = 0u32
+    manifest.strip_lod_vertex_count = 0u32
+    manifest.strip_lod_indices_ptr = 0u32
+    manifest.strip_lod_index_count = 0u32
     manifest.strokes_ptr = 0u32
     manifest.total_stroke_count = 0u32
     manifest.stroke_stride_bytes = STROKE_STRIDE_BYTES
+    manifest.dynamic_strokes_ptr = 0u32
+    manifest.max_dynamic_strokes = MAX_DYNAMIC_STROKES
     manifest.registered_batch_count = 0u32
+    manifest.quality_tier = QUALITY_TIER_HIGH
+    manifest.initial_style_id = PAINT_STYLE_IMPASTO
     manifest.reserved0 = 0u32
 }
 
@@ -137,9 +175,47 @@ pub fn ignition_plan_bytes() -> u32 {
     std.mem.size_of<FramePlan>().to_u32()
 }
 
+@export("ignition_buffer_ptrs_bytes")
+pub fn ignition_buffer_ptrs_bytes() -> u32 {
+    std.mem.size_of<BufferPointers>().to_u32()
+}
+
+@export("ignition_sanctuary_desc_bytes")
+pub fn ignition_sanctuary_desc_bytes() -> u32 {
+    std.mem.size_of<SanctuaryDesc>().to_u32()
+}
+
 @export("ignition_max_strokes")
 pub fn ignition_max_strokes() -> u32 {
     MAX_STROKES
+}
+
+@export("ignition_grad_bytes")
+pub fn ignition_grad_bytes() -> u32 {
+    GRAD_BYTE_LEN
+}
+
+@export("ignition_strip_lod_verts_bytes")
+pub fn ignition_strip_lod_verts_bytes() -> u32 {
+    STRIP_LOD_VERTICES_FLOAT_LEN * 4u32
+}
+
+@export("ignition_strip_lod_indices_bytes")
+pub fn ignition_strip_lod_indices_bytes() -> u32 {
+    STRIP_LOD_INDEX_COUNT * 2u32
+}
+
+@export("ignition_dynamic_strokes_bytes")
+pub fn ignition_dynamic_strokes_bytes() -> u32 {
+    MAX_DYNAMIC_STROKE_BYTES
+}
+
+@export("ignition_registered_slice_first")
+pub fn ignition_registered_slice_first(engine: EngineState, slice_idx: u32) -> u32 {
+    if slice_idx >= engine.registered_batch_count || slice_idx >= 16u32 {
+        return 0u32
+    }
+    engine.static_slice_firsts[slice_idx.to_u64()]
 }
 
 @export("ignition_init")
@@ -147,27 +223,42 @@ pub fn ignition_init(
     mut engine: EngineState,
     mut manifest: InitManifest,
     mut atlas_rgba: [u8],
+    mut grad_rg: [u8],
     mut weave_rgba: [u8],
     mut strip_verts: [f32],
     mut strip_indices: [u16],
+    mut strip_lod_verts: [f32],
+    mut strip_lod_indices: [u16],
     mut strokes: [f32],
     ptrs: BufferPointers,
 ) -> u32 {
     reset_engine_state(mut engine)
 
     if atlas_rgba.len() < ATLAS_BYTE_LEN.to_u64()
+        || grad_rg.len() < GRAD_BYTE_LEN.to_u64()
         || weave_rgba.len() < WEAVE_BYTE_LEN.to_u64()
         || strip_verts.len() < STRIP_VERTICES_FLOAT_LEN.to_u64()
         || strip_indices.len() < STRIP_INDEX_COUNT.to_u64()
+        || strip_lod_verts.len() < STRIP_LOD_VERTICES_FLOAT_LEN.to_u64()
+        || strip_lod_indices.len() < STRIP_LOD_INDEX_COUNT.to_u64()
         || strokes.len() < STROKE_FLOATS.to_u64()
     {
         zero_manifest_error(mut manifest)
         return 0u32
     }
 
+    let quality_tier = clamp_quality_tier(ptrs.quality_tier)
+    let initial_style_id: u32 = if ptrs.initial_style_id < PAINT_STYLE_COUNT {
+        ptrs.initial_style_id
+    } else {
+        PAINT_STYLE_IMPASTO
+    }
+
     generate_brush_atlas_into(mut atlas_rgba)
+    generate_brush_grad_default_into(atlas_rgba, mut grad_rg)
     generate_canvas_weave_default_into(mut weave_rgba)
     generate_stroke_strip_mesh_into(mut strip_verts, mut strip_indices)
+    generate_stroke_strip_lod_mesh_into(mut strip_lod_verts, mut strip_lod_indices)
 
     // Build all 14 Entry Portal Universe Stroke Cloud buffers:
     //   1. Dual-Threshold Painted Sky Dome + Celestial Bodies (7 batches)
@@ -215,8 +306,25 @@ pub fn ignition_init(
     engine.corridor_solid_slot = corridor_solid_slot
     engine.corridor_glow_slot = corridor_glow_slot
     engine.portal_slots = portal_slots
+    engine.static_slice_firsts[0u64] = sky_slots.exterior_solid.first_stroke
+    engine.static_slice_firsts[1u64] = sky_slots.exterior_additive.first_stroke
+    engine.static_slice_firsts[2u64] = sky_slots.corridor_wisps_additive.first_stroke
+    engine.static_slice_firsts[3u64] = sky_slots.inner_solid.first_stroke
+    engine.static_slice_firsts[4u64] = sky_slots.inner_additive.first_stroke
+    engine.static_slice_firsts[5u64] = sky_slots.celestial_solid.first_stroke
+    engine.static_slice_firsts[6u64] = sky_slots.celestial_additive.first_stroke
+    engine.static_slice_firsts[7u64] = corridor_solid_slot.first_stroke
+    engine.static_slice_firsts[8u64] = corridor_glow_slot.first_stroke
+    engine.static_slice_firsts[9u64] = portal_slots.monolith_solid.first_stroke
+    engine.static_slice_firsts[10u64] = portal_slots.vortex_solid.first_stroke
+    engine.static_slice_firsts[11u64] = portal_slots.vortex_additive.first_stroke
+    engine.static_slice_firsts[12u64] = portal_slots.rim_plasma_additive.first_stroke
+    engine.static_slice_firsts[13u64] = portal_slots.alignment_beams_additive.first_stroke
     engine.registered_batch_count = REGISTERED_BATCH_COUNT
     engine.total_stroke_count = c4
+    engine.quality_tier = quality_tier
+    engine.initial_style_id = initial_style_id
+    engine.paint_style = PaintStyleRuntime.with_style(initial_style_id)
     engine.initialized = 1u32
 
     manifest.magic = ABI_MAGIC
@@ -225,6 +333,10 @@ pub fn ignition_init(
     manifest.atlas_width = ATLAS_WIDTH
     manifest.atlas_height = ATLAS_HEIGHT
     manifest.atlas_byte_len = ATLAS_BYTE_LEN
+    manifest.grad_ptr = ptrs.grad_ptr
+    manifest.grad_width = GRAD_WIDTH
+    manifest.grad_height = GRAD_HEIGHT
+    manifest.grad_byte_len = GRAD_BYTE_LEN
     manifest.weave_ptr = ptrs.weave_ptr
     manifest.weave_width = WEAVE_WIDTH
     manifest.weave_height = WEAVE_HEIGHT
@@ -234,12 +346,60 @@ pub fn ignition_init(
     manifest.strip_vertex_stride_bytes = STRIP_VERTEX_STRIDE_BYTES
     manifest.strip_indices_ptr = ptrs.strip_indices_ptr
     manifest.strip_index_count = STRIP_INDEX_COUNT
+    manifest.strip_lod_verts_ptr = ptrs.strip_lod_verts_ptr
+    manifest.strip_lod_vertex_count = STRIP_LOD_VERTEX_COUNT
+    manifest.strip_lod_indices_ptr = ptrs.strip_lod_indices_ptr
+    manifest.strip_lod_index_count = STRIP_LOD_INDEX_COUNT
     manifest.strokes_ptr = ptrs.strokes_ptr
     manifest.total_stroke_count = engine.total_stroke_count
     manifest.stroke_stride_bytes = STROKE_STRIDE_BYTES
+    manifest.dynamic_strokes_ptr = ptrs.dynamic_strokes_ptr
+    manifest.max_dynamic_strokes = MAX_DYNAMIC_STROKES
     manifest.registered_batch_count = engine.registered_batch_count
+    manifest.quality_tier = quality_tier
+    manifest.initial_style_id = initial_style_id
     manifest.reserved0 = 0u32
 
+    1u32
+}
+
+/// Registers a Worker-streamed Sanctuary slice descriptor into EngineState with zero static
+/// vertex duplication in WASM linear memory and zero heap allocations.
+@export("ignition_register_sanctuary")
+@budget(max_heap_allocs: 0)
+pub fn ignition_register_sanctuary(
+    mut engine: EngineState,
+    desc: SanctuaryDesc,
+) -> u32 {
+    if engine.initialized == 0u32
+        || desc.sanctuary_id >= MAX_SANCTUARIES
+        || desc.layer_count > MAX_SANCTUARY_LAYERS
+    {
+        return 0u32
+    }
+
+    let clean = desc
+    for i in 0u64..4u64 {
+        clean.group_offset[i] = safe_f32(clean.group_offset[i], 0.0)
+    }
+    for i in 0u64..64u64 {
+        clean.pivots[i] = safe_f32(clean.pivots[i], 0.0)
+    }
+    for i in 0u32..clean.layer_count {
+        let idx = i.to_u64()
+        let bs = clean.layers[idx].bounding_sphere
+        clean.layers[idx].bounding_sphere = [
+            safe_f32(bs[0u64], 0.0),
+            safe_f32(bs[1u64], 0.0),
+            safe_f32(bs[2u64], 0.0),
+            std.f32.max(0.0, safe_f32(bs[3u64], 1.0)),
+        ]
+    }
+
+    let sid = desc.sanctuary_id.to_u64()
+    engine.sanctuaries[sid] = clean
+    engine.sanctuary_loaded_mask = engine.sanctuary_loaded_mask | (1u32 << desc.sanctuary_id)
+    engine.sanctuary_awaken_time[sid] = engine.last_time_sec
     1u32
 }
 
@@ -279,14 +439,19 @@ priv fn apply_threshold_atmosphere(camera_z: f32, mut plan: FramePlan) -> (math.
     (orig_sun_dir, origins_ray_col, canvas_ground)
 }
 
+@budget(max_heap_allocs: 0)
 priv fn step_frame(
     mut engine: EngineState,
     input: FrameInput,
     mut plan: FramePlan,
+    mut dynamic_strokes: [f32],
 ) -> u32 {
+    let _dyn_cap = dynamic_strokes.len()
     let time_sec = std.f32.max(0.0, safe_f32(input.time_sec, engine.last_time_sec))
     let dt_sec = std.f32.clamp(safe_f32(input.dt_sec, 0.0166667), 0.0, 0.1)
     let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+    let active_tier = clamp_quality_tier(input.quality_tier)
+    engine.quality_tier = active_tier
 
     // 1. Step live Paint Style preset runtime (P / 1-5) and reversible first-person camera flight
     step_paint_style(mut engine.paint_style, input.key_action, dt_sec, reduced_motion)
@@ -340,13 +505,24 @@ priv fn step_frame(
     // 4. Write camera matrices, px_scale, pointer uniforms, threshold metrics, navigation_phase, and weave offset
     write_camera_to_frame_plan(engine.camera, pose, time_sec, mut plan)
 
-    // 5. Emit ordered DrawBatch commands:
-    //    (a) Dual-Threshold Painted Sky Dome + Celestial Bodies
-    //    (b) Entry Corridor solid marker stones (depth-occluding portal additives on +Z approach)
-    //    (c) Entry Portal Anchor Monoliths, Event Horizon vortex, perimeter plasma, Alignment Beams
-    //    (d) Entry Corridor additive glow wisps
+    // 5. Populate v2 header control fields (clean defaults ready for Tickets 02-10)
     plan.batch_count = 0u32
+    plan.dynamic_stroke_count = 0u32
+    plan.pass_through_quad_count = 0u32
+    plan.active_sanctuary_index = 0u32
+    plan.active_act = 0u32
+    plan.clean_canvas_active = 0u32
+    plan.hovered_target_id = 0u32
+    plan.active_case_or_mode = 0u32
+    plan.shot_ready = 0u32
+    plan.audio_flags = 0u32
+    plan.timeline_progress = engine.camera.scroll_progress
+    plan.intro_dismiss_progress = 1.0
+    plan.quality_tier = active_tier
+    plan.ray_step_count = if active_tier == QUALITY_TIER_HIGH { 16u32 } else { 12u32 }
+    plan.reserved_hdr = [0u32; 4]
 
+    // 6. Emit ordered DrawBatch commands and apply exact 6-plane frustum + portal-cone culling
     if engine.initialized != 0u32 {
         write_sky_and_celestial_batches(
             engine.sky_slots,
@@ -357,8 +533,6 @@ priv fn step_frame(
 
         let (corridor_solid_op, corridor_glow_op) = compute_entry_corridor_opacity(pose.position.z)
         if corridor_solid_op > CORRIDOR_OPACITY_CULL_EPS {
-            // Keep Entry Corridor marker stones in BLEND_OPAQUE with depth_write enabled;
-            // 4x MSAA SAMPLE_ALPHA_TO_COVERAGE fades uOpacity cleanly without X-raying or portal overdraw.
             emit_corridor_batch(
                 mut plan,
                 engine.corridor_solid_slot,
@@ -387,18 +561,25 @@ priv fn step_frame(
                 corridor_glow_op,
             )
         }
-    }
 
-    plan.reserved_hdr = 0u32
+        cull_frame_plan_batches(
+            view_proj,
+            pose.position,
+            pose.threshold.aperture_world_radius,
+            mut plan,
+        )
+    }
 
     if engine.initialized != 0u32 { 1u32 } else { 0u32 }
 }
 
 @export("ignition_frame")
+@budget(max_heap_allocs: 0)
 pub fn ignition_frame(
     mut engine: EngineState,
     input: FrameInput,
     mut plan: FramePlan,
+    mut dynamic_strokes: [f32],
 ) -> u32 {
-    step_frame(mut engine, input, mut plan)
+    step_frame(mut engine, input, mut plan, mut dynamic_strokes)
 }

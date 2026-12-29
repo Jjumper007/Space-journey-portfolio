@@ -109,6 +109,62 @@ test "generate_stroke_strip_mesh_into produces 6x2 strip with 21 verts and 72 in
     assert indices[5u64] == 7u16
 }
 
+test "generate_stroke_strip_lod_mesh_into produces 2x1 strip with 6 verts and 12 indices" {
+    let verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), -99.0)
+    let indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 999u16)
+
+    generate_stroke_strip_lod_mesh_into(mut verts.slice_mut(0u64, verts.len()), mut indices.slice_mut(0u64, indices.len()))
+
+    for i in 0u64..STRIP_LOD_VERTEX_COUNT.to_u64() {
+        let base = i * 5u64
+        let px = verts[base]
+        let py = verts[base + 1u64]
+        let pz = verts[base + 2u64]
+        let uv_u = verts[base + 3u64]
+        let uv_v = verts[base + 4u64]
+
+        assert px >= 0.0 && px <= 1.0
+        assert py >= -0.5 && py <= 0.5
+        assert pz == 0.0
+        assert approx_eq(uv_u, px, 1e-6)
+        assert approx_eq(uv_v, py + 0.5, 1e-6)
+        assert uv_v >= 0.0 && uv_v <= 1.0
+    }
+
+    // Check corner & apex vertices: v0=(0,-0.5), v1=(0.5,-0.5), v5=(1,0.5)
+    assert approx_eq(verts[0u64], 0.0, 1e-6)
+    assert approx_eq(verts[1u64], -0.5, 1e-6)
+    assert approx_eq(verts[5u64], 0.5, 1e-6)
+    assert approx_eq(verts[25u64], 1.0, 1e-6)
+    assert approx_eq(verts[26u64], 0.5, 1e-6)
+    assert approx_eq(verts[28u64], 1.0, 1e-6)
+    assert approx_eq(verts[29u64], 1.0, 1e-6)
+
+    // 12 indices = 4 triangles: (0,1,4, 0,4,3) and (1,2,5, 1,5,4)
+    for k in 0u64..STRIP_LOD_INDEX_COUNT.to_u64() {
+        assert indices[k] < 6u16
+    }
+    assert indices[0u64] == 0u16
+    assert indices[1u64] == 1u16
+    assert indices[2u64] == 4u16
+    assert indices[3u64] == 0u16
+    assert indices[4u64] == 4u16
+    assert indices[5u64] == 3u16
+    assert indices[6u64] == 1u16
+    assert indices[7u64] == 2u16
+    assert indices[8u64] == 5u16
+    assert indices[9u64] == 1u16
+    assert indices[10u64] == 5u16
+    assert indices[11u64] == 4u16
+
+    // Undersized buffers degrade safely
+    let tiny_v = Vec.filled<f32>(4u64, 3.0)
+    let tiny_i = Vec.filled<u16>(4u64, 7u16)
+    generate_stroke_strip_lod_mesh_into(mut tiny_v.slice_mut(0u64, 4u64), mut tiny_i.slice_mut(0u64, 4u64))
+    assert approx_eq(tiny_v[0u64], 3.0, 1e-6)
+    assert tiny_i[0u64] == 7u16
+}
+
 test "sRGB linear color conversions and luminance" {
     assert approx_eq(srgb_channel_to_linear(0.0), 0.0, 1e-6)
     assert approx_eq(srgb_channel_to_linear(1.0), 1.0, 1e-6)
