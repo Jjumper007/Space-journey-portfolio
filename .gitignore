@@ -8,6 +8,4 @@
 *.obj
 /blood_rewrite
 /painted_ignition
-web/painted_ignition.wasm
-web/sanctuaries/*.bin
 .scratch/worktrees/

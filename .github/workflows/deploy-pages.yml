@@ -1,0 +1,48 @@
+name: Deploy Painted Ignition to GitHub Pages
+
+on:
+  push:
+    branches:
+      - blood-rewrite
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify prebuilt web assets
+        run: |
+          set -euo pipefail
+          test -f web/index.html
+          test -f web/painted_ignition.wasm
+          for slug in origins tech python-ai data-science datahelper valenhack aya; do
+            test -f "web/sanctuaries/${slug}.bin"
+          done
+          touch web/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
