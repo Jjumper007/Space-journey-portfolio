@@ -20,6 +20,12 @@ fi
 
 mkdir -p web
 
+SCB_SRC_DIR="/home/juan/Desktop/Programacion/Proyectos/Portfolio/paintbrushrework/public/sanctuaries"
+if [[ ! -f "web/sanctuaries/origins.bin" ]] && [[ -d "$SCB_SRC_DIR" ]] && command -v node >/dev/null 2>&1; then
+  echo "Packing PISB1 sanctuary binaries into web/sanctuaries/..."
+  node scripts/pack-sanctuaries.mjs
+fi
+
 "$BLOOD_BIN" build painted_ignition \
   --target wasm32-unknown-unknown \
   --emit cdylib \

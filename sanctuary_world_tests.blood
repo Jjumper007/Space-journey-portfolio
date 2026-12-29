@@ -1,0 +1,622 @@
+namespace painted_ignition
+
+// Tests for Ticket 04: Streamed Sanctuary World Runtime, Portal-Seal & Frustum Culling,
+// Organic Underpainting -> wet Paint Front Awakening (including late arrival),
+// Harmonic Pulse illumination boost, Data Science Point Light Slot 6,
+// Halton Prefix LOD + 2x1 Strip VAO + Dab Scale Compensation on Balanced & Low Tiers,
+// and @budget(max_heap_allocs: 0) with all 7 Sanctuaries registered.
+
+priv fn sw_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sw_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+priv fn make_test_sanctuary_desc(sanctuary_id: u32, first_base: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: sanctuary_id,
+        layer_count: 2u32,
+        total_strokes: 31_000u32,
+        group_offset: [0.0, 0.0, 0.0, 0.0],
+    }
+
+    if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        desc.layer_count = 3u32
+        desc.total_strokes = 35_000u32
+        desc.pivots[0u64] = -14.6
+        desc.pivots[1u64] = 1.6
+        desc.pivots[2u64] = 5.2
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 34_394u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 34_394u32,
+            stroke_count: 397u32,
+            blend_mode: BLEND_ADDITIVE,
+            flags: 5u32,
+            layer_role: ROLE_GLOW,
+            bounding_sphere: [0.0, 1.0, 0.0, 10.0],
+        }
+        desc.layers[2u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 34_791u32,
+            stroke_count: 209u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_ORIGINS_FRAGMENT_0,
+            bounding_sphere: [0.0, 0.0, 0.0, 4.0],
+        }
+    } else if sanctuary_id == SANCTUARY_ID_TECH {
+        desc.group_offset = [0.0, -4.2, 0.0, 0.0]
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 30_000u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 30_000u32,
+            stroke_count: 1_000u32,
+            blend_mode: BLEND_ADDITIVE,
+            flags: 5u32,
+            layer_role: ROLE_GLOW,
+            bounding_sphere: [0.0, 2.0, 0.0, 10.0],
+        }
+    } else if sanctuary_id == SANCTUARY_ID_PYTHON_AI {
+        desc.group_offset = [0.0, -3.55, 0.0, 0.0]
+        desc.pivots[0u64] = 1.48
+        desc.pivots[1u64] = 0.95
+        desc.layer_count = 3u32
+        desc.total_strokes = 28_339u32
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 21_361u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 12.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 21_361u32,
+            stroke_count: 5_858u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_ROBOT_HEAD_SOLID,
+            bounding_sphere: [0.0, 0.0, 0.0, 2.0],
+        }
+        desc.layers[2u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 27_219u32,
+            stroke_count: 1_120u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_ROBOT_LEFT_ARM,
+            bounding_sphere: [0.0, 0.0, 0.0, 1.5],
+        }
+    } else if sanctuary_id == SANCTUARY_ID_AYA {
+        desc.pivots[0u64] = 0.0
+        desc.pivots[1u64] = 5.2
+        desc.pivots[2u64] = -0.4
+        desc.pivots[4u64] = -3.4
+        desc.pivots[5u64] = 2.9
+        desc.pivots[6u64] = -0.4
+        desc.pivots[8u64] = 3.4
+        desc.pivots[9u64] = 2.9
+        desc.pivots[10u64] = -0.4
+        desc.layer_count = 3u32
+        desc.total_strokes = 28_209u32
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 26_308u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 26_308u32,
+            stroke_count: 857u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_AYA_BEAM,
+            bounding_sphere: [0.0, 0.0, 0.0, 4.0],
+        }
+        desc.layers[2u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 27_165u32,
+            stroke_count: 1_044u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32,
+            layer_role: ROLE_AYA_OLD_PAN,
+            bounding_sphere: [0.0, 0.0, 0.0, 2.5],
+        }
+    } else if sanctuary_id == SANCTUARY_ID_DATA_SCIENCE {
+        desc.group_offset = [0.0, -2.4, 0.0, 0.0]
+        desc.layer_count = 4u32
+        desc.total_strokes = 38_813u32
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 35_961u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 15.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 35_961u32,
+            stroke_count: 2_524u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 2.0, 0.0, 12.0],
+        }
+        desc.layers[2u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 38_485u32,
+            stroke_count: 280u32,
+            blend_mode: BLEND_ADDITIVE,
+            flags: 5u32,
+            layer_role: ROLE_DS_WIND,
+            bounding_sphere: [0.0, 4.0, 0.0, 14.0],
+        }
+        desc.layers[3u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 38_765u32,
+            stroke_count: 48u32,
+            blend_mode: BLEND_ADDITIVE,
+            flags: 5u32,
+            layer_role: ROLE_DS_PACKETS,
+            bounding_sphere: [0.0, 3.0, 0.0, 10.0],
+        }
+    } else {
+        // datahelper / valenhack
+        desc.layers[0u64] = SanctuaryLayerDesc {
+            first_stroke: first_base,
+            stroke_count: 30_000u32,
+            blend_mode: BLEND_OPAQUE,
+            flags: 7u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+        desc.layers[1u64] = SanctuaryLayerDesc {
+            first_stroke: first_base + 30_000u32,
+            stroke_count: 1_000u32,
+            blend_mode: BLEND_TRANSLUCENT,
+            flags: 5u32 | LAYER_FLAG_LOD_ELIGIBLE,
+            layer_role: ROLE_STATIC_ENV,
+            bounding_sphere: [0.0, 0.0, 0.0, 14.0],
+        }
+    }
+    desc
+}
+
+priv fn count_streamed_sanctuary_batches(plan: FramePlan) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u32..plan.batch_count {
+        if (plan.batches[i.to_u64()].flags & BATCH_FLAG_STREAMED_SANCTUARY) != 0u32 {
+            n += 1u32
+        }
+    }
+    n
+}
+
+priv fn find_sanctuary_batch_by_first(plan: FramePlan, first_stroke: u32) -> Option<DrawBatch> {
+    for i in 0u32..plan.batch_count {
+        let b = plan.batches[i.to_u64()]
+        if b.first_stroke == first_stroke {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+test "Halton prefix LOD math matches High (100% 6x2), Balanced (70% 2x1 ~1.195x), and Low (50% 2x1 ~1.414x)" {
+    let n: u32 = 34_000u32
+    let lod_flags: u32 = 7u32 | LAYER_FLAG_LOD_ELIGIBLE
+    let non_lod_flags: u32 = 7u32
+
+    // High tier: always 100% strokes, 6x2 strip, dab_scale_mul = 1.0
+    let hi_far = compute_sanctuary_layer_lod(QUALITY_TIER_HIGH, 320.0, n, lod_flags)
+    assert hi_far.stroke_count == n
+    assert hi_far.use_strip_2x1 == 0u32
+    assert sw_approx_eq(hi_far.prefix_ratio, 1.0, 1e-5)
+    assert sw_approx_eq(hi_far.dab_scale_mul, 1.0, 1e-5)
+
+    // Balanced tier: near (<= 110u) keeps 100% + 6x2; far (>= 200u) uses 70% prefix + 2x1 + ~1.195x dab boost
+    let bal_near = compute_sanctuary_layer_lod(QUALITY_TIER_BALANCED, 80.0, n, lod_flags)
+    assert bal_near.stroke_count == n
+    assert bal_near.use_strip_2x1 == 0u32
+    assert sw_approx_eq(bal_near.dab_scale_mul, 1.0, 1e-5)
+
+    let bal_mid = compute_sanctuary_layer_lod(QUALITY_TIER_BALANCED, 155.0, n, lod_flags)
+    assert bal_mid.use_strip_2x1 == 1u32
+    assert sw_approx_eq(bal_mid.prefix_ratio, 0.85, 1e-4)
+    assert bal_mid.stroke_count > 28_000u32 && bal_mid.stroke_count < 29_500u32
+    assert bal_mid.dab_scale_mul > 1.08 && bal_mid.dab_scale_mul < 1.09
+
+    let bal_far = compute_sanctuary_layer_lod(QUALITY_TIER_BALANCED, 260.0, n, lod_flags)
+    assert bal_far.use_strip_2x1 == 1u32
+    assert sw_approx_eq(bal_far.prefix_ratio, 0.70, 1e-4)
+    assert bal_far.stroke_count == 23_800u32
+    assert sw_approx_eq(bal_far.dab_scale_mul, 1.1952286, 0.002)
+
+    // Non-LOD layer on Balanced far still switches to 2x1 strip without truncating stroke_count
+    let bal_non_lod = compute_sanctuary_layer_lod(QUALITY_TIER_BALANCED, 260.0, 500u32, non_lod_flags)
+    assert bal_non_lod.use_strip_2x1 == 1u32
+    assert bal_non_lod.stroke_count == 500u32
+    assert sw_approx_eq(bal_non_lod.dab_scale_mul, 1.0, 1e-5)
+
+    // Low tier: 2x1 strip starts beyond 90u; prefix scales 0.85 (at 110u+) -> 0.50 (at >= 200u) with ~1.414x dab boost
+    let low_85 = compute_sanctuary_layer_lod(QUALITY_TIER_LOW, 85.0, n, lod_flags)
+    assert low_85.use_strip_2x1 == 0u32
+    assert low_85.stroke_count == n
+
+    let low_100 = compute_sanctuary_layer_lod(QUALITY_TIER_LOW, 100.0, n, lod_flags)
+    assert low_100.use_strip_2x1 == 1u32
+    assert low_100.stroke_count == n
+
+    let low_far = compute_sanctuary_layer_lod(QUALITY_TIER_LOW, 260.0, n, lod_flags)
+    assert low_far.use_strip_2x1 == 1u32
+    assert sw_approx_eq(low_far.prefix_ratio, 0.50, 1e-4)
+    assert low_far.stroke_count == 17_000u32
+    assert sw_approx_eq(low_far.dab_scale_mul, 1.4142135, 0.002)
+}
+
+test "all 7 Sanctuaries register zero-alloc, respect portal-seal & fan vista culling, and place sub-layer pivots accurately" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    // Register all 7 Sanctuaries with strictly zero heap allocations and 0 vertex storage in WASM
+    let allocs_reg_before = std.perf.heap_allocs()
+    let cursor: u32 = 40_000u32
+    let first_bases: [u32; 7] = [0u32; 7]
+    for sid in 0u32..MAX_SANCTUARIES {
+        first_bases[sid.to_u64()] = cursor
+        let desc = make_test_sanctuary_desc(sid, cursor)
+        assert ignition_register_sanctuary(mut engine, desc) == 1u32
+        cursor += desc.total_strokes
+    }
+    assert std.perf.heap_allocs() == allocs_reg_before
+    assert engine.sanctuary_loaded_mask == 0x7Fu32
+
+    // Verify neutral sub-layer pivot transforms (Origins fragment_0, Python & AI robot head/arm, AYA beam/pan)
+    let orig_frag_m = compute_sanctuary_layer_model_matrix(
+        SANCTUARY_ID_ORIGINS,
+        engine.sanctuaries[SANCTUARY_ID_ORIGINS.to_u64()],
+        ROLE_ORIGINS_FRAGMENT_0,
+        0.0,
+        true,
+    )
+    assert sw_approx_eq(orig_frag_m[12u64], -14.6, 1e-3)
+    assert sw_approx_eq(orig_frag_m[13u64], 1.6, 1e-3)
+    assert sw_approx_eq(orig_frag_m[14u64], -56.0 + 5.2, 1e-3)
+
+    let py_head_m = compute_sanctuary_layer_model_matrix(
+        SANCTUARY_ID_PYTHON_AI,
+        engine.sanctuaries[SANCTUARY_ID_PYTHON_AI.to_u64()],
+        ROLE_ROBOT_HEAD_SOLID,
+        0.0,
+        true,
+    )
+    // Robot root at [163, 20.95, -320], head local +1.62 * 1.48 = +2.3976 -> world Y = 23.3476, scale = 1.48
+    assert sw_approx_eq(py_head_m[12u64], 163.0, 1e-2)
+    assert sw_approx_eq(py_head_m[13u64], 20.0 + 0.95 + 1.62 * 1.48, 1e-2)
+    assert sw_approx_eq(py_head_m[14u64], -320.0, 1e-2)
+    let py_scale = std.f32.sqrt(
+        py_head_m[0u64] * py_head_m[0u64]
+            + py_head_m[1u64] * py_head_m[1u64]
+            + py_head_m[2u64] * py_head_m[2u64],
+    )
+    assert sw_approx_eq(py_scale, 1.48, 1e-3)
+
+    let aya_beam_m = compute_sanctuary_layer_model_matrix(
+        SANCTUARY_ID_AYA,
+        engine.sanctuaries[SANCTUARY_ID_AYA.to_u64()],
+        ROLE_AYA_BEAM,
+        0.0,
+        true,
+    )
+    assert sw_approx_eq(aya_beam_m[13u64], -16.0 + 5.2, 1e-2)
+
+    // 1. Portal-sealed Entry Corridor (z = +46, aperture = 0): emits ZERO Sanctuary batches
+    let dt: f32 = 1.0 / 60.0
+    assert ignition_frame(
+        mut engine,
+        FrameInput { time_sec: 0.0, dt_sec: dt, quality_tier: QUALITY_TIER_HIGH },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.camera_pos_fov[2u64] > 30.0
+    assert count_streamed_sanctuary_batches(plan) == 0u32
+
+    // 2. Open Sanctuary Fan vista from Origins arrival (z = -20.5 looking -Z):
+    //    Origins + visible downstream Sanctuaries are emitted and distant ones receive LOD on Balanced/Low!
+    let cam_origins = math.Vec3.new(0.0, 2.0, -20.5)
+    let view_fan = math.Mat4.look_to_rh(cam_origins, math.Vec3.NEG_Z, math.Vec3.Y)
+    let proj_fan = math.Mat4.perspective_rh_no(1.134464, 16.0 / 9.0, CAMERA_Z_NEAR, CAMERA_Z_FAR) // 65 deg FOV
+    let vp_fan = proj_fan.mul(view_fan)
+
+    // Balanced tier vista
+    let plan_bal = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        cam_origins,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_BALANCED,
+        1.0,
+        dt,
+        false,
+        0u32,
+        mut plan_bal,
+    )
+    cull_frame_plan_batches(vp_fan, cam_origins, 900.0, mut plan_bal)
+    assert count_streamed_sanctuary_batches(plan_bal) >= 8u32
+
+    // Origins is near (~35.5u < 110u) -> 100% strokes, 6x2 strip, dab_scale_mul = 0.0 (1.0x)
+    if find_sanctuary_batch_by_first(plan_bal, first_bases[SANCTUARY_ID_ORIGINS.to_u64()]) is .Some(ob) {
+        assert ob.stroke_count == 34_394u32
+        assert (ob.flags & BATCH_FLAG_STRIP_2X1) == 0u32
+        assert sw_approx_eq(ob.sky_palette_tint, 0.0, 1e-5)
+    } else {
+        assert false
+    }
+
+    // Data Science is far (~347u > 200u) and centered in -Z vista -> 70% prefix, 2x1 strip, ~1.195x dab boost
+    if find_sanctuary_batch_by_first(plan_bal, first_bases[SANCTUARY_ID_DATA_SCIENCE.to_u64()]) is .Some(dsb) {
+        assert (dsb.flags & BATCH_FLAG_STRIP_2X1) != 0u32
+        assert dsb.stroke_count < 26_000u32 && dsb.stroke_count > 24_500u32
+        assert sw_approx_eq(dsb.sky_palette_tint, 1.1952286, 0.005)
+    } else {
+        assert false
+    }
+
+    // Low tier vista: Data Science drops to 50% prefix, 2x1 strip, ~1.414x dab boost
+    let plan_low = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        cam_origins,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_LOW,
+        1.0,
+        dt,
+        false,
+        0u32,
+        mut plan_low,
+    )
+    cull_frame_plan_batches(vp_fan, cam_origins, 900.0, mut plan_low)
+    if find_sanctuary_batch_by_first(plan_low, first_bases[SANCTUARY_ID_DATA_SCIENCE.to_u64()]) is .Some(dsb_low) {
+        assert (dsb_low.flags & BATCH_FLAG_STRIP_2X1) != 0u32
+        assert dsb_low.stroke_count < 18_200u32 && dsb_low.stroke_count > 17_800u32
+        assert sw_approx_eq(dsb_low.sky_palette_tint, 1.4142135, 0.005)
+    } else {
+        assert false
+    }
+
+    // Turn camera 180 deg (+Z) at Origins -> all -Z Sanctuaries strictly frustum-culled!
+    let view_back = math.Mat4.look_to_rh(cam_origins, math.Vec3.Z, math.Vec3.Y)
+    let vp_back = proj_fan.mul(view_back)
+    let plan_back = FramePlan {}
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        cam_origins,
+        900.0,
+        SANCTUARY_ID_ORIGINS,
+        QUALITY_TIER_HIGH,
+        1.0,
+        dt,
+        false,
+        0u32,
+        mut plan_back,
+    )
+    cull_frame_plan_batches(vp_back, cam_origins, 900.0, mut plan_back)
+    assert count_streamed_sanctuary_batches(plan_back) == 0u32
+}
+
+test "late Sanctuary arrival starts in Underpainting and ramps smoothly to Paint Front with wet age and Data Science Slot 6 light" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dt: f32 = 1.0 / 60.0
+
+    // Camera is ALREADY positioned right at Data Science arrival when data-science.bin arrives late!
+    let ds_spec = sanctuary_fan_spec(SANCTUARY_ID_DATA_SCIENCE)
+    let cam_at_ds = ds_spec.arrival_position
+    let ds_desc = make_test_sanctuary_desc(SANCTUARY_ID_DATA_SCIENCE, 100_000u32)
+    assert ignition_register_sanctuary(mut engine, ds_desc) == 1u32
+
+    // Frame 1 after late arrival: awaken MUST start < 0.1 (zero instantaneous 1.0 pop!)
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        cam_at_ds,
+        900.0,
+        SANCTUARY_ID_DATA_SCIENCE,
+        QUALITY_TIER_HIGH,
+        5.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    let ds_idx = SANCTUARY_ID_DATA_SCIENCE.to_u64()
+    let aw1 = engine.sanctuary_world.awaken[ds_idx]
+    let age1 = engine.sanctuary_world.awaken_age[ds_idx]
+    assert aw1 > 0.001 && aw1 < 0.05
+    assert age1 > 0.0 && age1 < 0.05
+
+    // Data Science Point Light Slot 6 is active, at rotated local [-4.5, 5.4, -2.3], range = 24
+    let expected_light = local_to_world_point(
+        ds_spec.position,
+        ds_spec.diorama_yaw,
+        math.Vec3.new(-4.5, 5.4, -2.3),
+    )
+    assert sw_approx_eq(plan.point_light_pos[24u64], expected_light.x, 1e-3)
+    assert sw_approx_eq(plan.point_light_pos[25u64], expected_light.y, 1e-3)
+    assert sw_approx_eq(plan.point_light_pos[26u64], expected_light.z, 1e-3)
+    assert sw_approx_eq(plan.point_light_pos[27u64], 1.0 / (24.0 * 24.0), 1e-6)
+    assert sw_approx_eq(plan.point_light_col[24u64], 1.0, 1e-4)
+    assert sw_approx_eq(plan.point_light_col[25u64], 0.58, 1e-4)
+    assert sw_approx_eq(plan.point_light_col[26u64], 0.26, 1e-4)
+    let light_int_early = plan.point_light_col[27u64]
+    assert light_int_early > 0.25
+
+    // Mid-sweep (~0.9 s = 54 frames): smooth progression in (0.35, 0.70)
+    let prev_aw = aw1
+    for i in 1u32..55u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_at_ds,
+            900.0,
+            SANCTUARY_ID_DATA_SCIENCE,
+            QUALITY_TIER_HIGH,
+            5.0 + i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+        let cur_aw = engine.sanctuary_world.awaken[ds_idx]
+        assert cur_aw >= prev_aw
+        prev_aw = cur_aw
+    }
+    assert prev_aw > 0.35 && prev_aw < 0.70
+    assert engine.sanctuary_world.awaken_age[ds_idx] > 0.8
+
+    // Full sweep (~2.0 s total): reaches awaken == 1.0 and Point Light Slot 6 brightens
+    for i in 55u32..130u32 {
+        plan.batch_count = 0u32
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            cam_at_ds,
+            900.0,
+            SANCTUARY_ID_DATA_SCIENCE,
+            QUALITY_TIER_HIGH,
+            5.0 + i.to_f32() * dt,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert sw_approx_eq(engine.sanctuary_world.awaken[ds_idx], 1.0, 1e-5)
+    assert engine.sanctuary_world.awaken_age[ds_idx] > 2.0
+    let light_int_awake = plan.point_light_col[27u64]
+    assert light_int_awake > light_int_early + 0.5
+
+    // Expanding Glider Harmonic Pulse crossing Data Science further boosts Point Light Slot 6 & additive glow
+    engine.glider.pulse_active = 1u32
+    engine.glider.pulse_origin = cam_at_ds
+    engine.glider.pulse_radius = ds_spec.position.sub(cam_at_ds).length()
+    engine.glider.pulse_strength = 0.9
+    plan.batch_count = 0u32
+    step_and_emit_sanctuary_worlds(
+        mut engine.sanctuary_world,
+        engine.sanctuaries,
+        engine.sanctuary_loaded_mask,
+        engine.glider,
+        cam_at_ds,
+        900.0,
+        SANCTUARY_ID_DATA_SCIENCE,
+        QUALITY_TIER_HIGH,
+        8.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert engine.sanctuary_world.pulse_boost[ds_idx] > 0.7
+    assert plan.point_light_col[27u64] > light_int_awake + 0.3
+}
+
+test "ignition_frame maintains strictly zero heap allocations with all 7 Sanctuaries registered across High/Balanced/Low" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    let cursor: u32 = 40_000u32
+    for sid in 0u32..MAX_SANCTUARIES {
+        let desc = make_test_sanctuary_desc(sid, cursor)
+        assert ignition_register_sanctuary(mut engine, desc) == 1u32
+        cursor += desc.total_strokes
+    }
+
+    // Jump into the Sanctuary Fan (Origins) and run 90 steady-state frames across all 3 tiers + pulse
+    let origins_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_ORIGINS, 0u32)
+    let dt: f32 = 1.0 / 60.0
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            scroll_delta: origins_t,
+            guard_flags: GUARD_REDUCED_MOTION,
+            quality_tier: QUALITY_TIER_HIGH,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+
+    let allocs_before = std.perf.heap_allocs()
+    let dyn_slice = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+    let ok_frames = sw_run_zero_alloc() {
+        let count: u32 = 0u32
+        for i in 0u32..90u32 {
+            let tier = if i < 30u32 {
+                QUALITY_TIER_HIGH
+            } else if i < 60u32 {
+                QUALITY_TIER_BALANCED
+            } else {
+                QUALITY_TIER_LOW
+            }
+            let act: u32 = if i == 15u32 { ACTION_TRIGGER_PULSE } else { ACTION_NONE }
+            count += ignition_frame(
+                mut engine,
+                FrameInput {
+                    time_sec: 1.0 + i.to_f32() * dt,
+                    dt_sec: dt,
+                    scroll_delta: 0.008,
+                    quality_tier: tier,
+                    action_code: act,
+                },
+                mut plan,
+                mut dyn_slice,
+            )
+        }
+        count
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert ok_frames == 90u32
+    assert plan.batch_count > 0u32
+}

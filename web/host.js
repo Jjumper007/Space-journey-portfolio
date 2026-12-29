@@ -18,6 +18,26 @@ const STROKE_STRIDE_BYTES = 124
 const MAX_DYNAMIC_STROKES = 512
 const MAX_DYNAMIC_STROKE_FLOATS = MAX_DYNAMIC_STROKES * STROKE_FLOATS
 const MAX_DRAW_BATCHES = 160
+const STREAMED_SANCTUARY_STROKE_CAPACITY = 260_000
+
+const PISB_MAGIC = 0x42534950 // "PISB"
+const PISB_VERSION = 1
+const PISB_HEADER_BYTES = 1072
+const PISB_HEADER_WORDS = 268
+const PISB_MAX_LAYERS = 16
+const SANCTUARY_DESC_WORDS = 264
+const SANCTUARY_LAYER_DESC_WORDS = 12
+const SANCTUARY_SLUGS = [
+  'origins',
+  'tech',
+  'python-ai',
+  'aya',
+  'datahelper',
+  'valenhack',
+  'data-science',
+]
+// Default One Thread tour visit order: origins, tech, python-ai, aya, data-science, valenhack, datahelper
+const ONE_THREAD_TOUR_SANCTUARY_ORDER = [0, 1, 2, 3, 6, 5, 4]
 
 const QUALITY_TIER_HIGH = 0
 const QUALITY_TIER_BALANCED = 1
@@ -1901,6 +1921,7 @@ async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
   const inputBytes = exports.ignition_input_bytes() >>> 0
   const planBytes = exports.ignition_plan_bytes() >>> 0
   const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
+  const sanctuaryDescBytes = exports.ignition_sanctuary_desc_bytes() >>> 0
 
   if (engineBytes !== initMsg.engineBuffer.byteLength) {
     throw new Error(
@@ -1914,11 +1935,12 @@ async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
     return ptr
   }
 
-  // Only steady-state runtime buffers live in main-thread WASM linear memory (~105 KB total!)
+  // Only steady-state runtime buffers live in main-thread WASM linear memory (~106 KB total!)
   const enginePtr = alloc(engineBytes)
   const inputPtr = alloc(inputBytes)
   const planPtr = alloc(planBytes)
   const dynamicStrokesPtr = alloc(dynamicStrokesBytes)
+  const sanctuaryDescPtr = alloc(sanctuaryDescBytes)
 
   mem.subU8(enginePtr, engineBytes).set(new Uint8Array(initMsg.engineBuffer))
 
@@ -1936,6 +1958,7 @@ async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
     inputPtr,
     planPtr,
     dynamicStrokesPtr,
+    sanctuaryDescPtr,
     manifest,
     staticSliceFirsts,
     ribbonIndexCount: initMsg.ribbonIndexCount >>> 0,
@@ -1989,6 +2012,7 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
   const stripLodVertsBytes = exports.ignition_strip_lod_verts_bytes() >>> 0
   const stripLodIndicesBytes = exports.ignition_strip_lod_indices_bytes() >>> 0
   const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
+  const sanctuaryDescBytes = exports.ignition_sanctuary_desc_bytes() >>> 0
   const maxStrokes = exports.ignition_max_strokes() >>> 0
   const ribbonVertFloats = exports.ignition_thread_ribbon_vert_floats() >>> 0
   const ribbonIndexCount = exports.ignition_thread_ribbon_index_count() >>> 0
@@ -2017,6 +2041,7 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
   const stripLodIndicesPtr = alloc(Math.max(32, stripLodIndicesBytes)) // 12 * 2 = 24 bytes, 16-byte aligned
   const strokesPtr = alloc(maxStrokes * STROKE_STRIDE_BYTES)
   const dynamicStrokesPtr = alloc(dynamicStrokesBytes)
+  const sanctuaryDescPtr = alloc(sanctuaryDescBytes)
   const ribbonVertsPtr = alloc(ribbonVertFloats * 4)
   const ribbonIndicesPtr = alloc(ribbonIndexCount * 2)
 
@@ -2092,6 +2117,7 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
     inputPtr,
     planPtr,
     dynamicStrokesPtr,
+    sanctuaryDescPtr,
     manifest,
     staticSliceFirsts,
     ribbonIndexCount,
@@ -2315,15 +2341,17 @@ async function boot() {
     inputPtr,
     planPtr,
     dynamicStrokesPtr,
+    sanctuaryDescPtr,
     manifest,
     staticSliceFirsts,
     ribbonIndexCount,
     assets,
     worker,
   } = bootData
-  void worker // Kept alive for Ticket 04 progressive Sanctuary slab streaming
 
   canvas.dataset.bootMode = bootData.bootMode
+  canvas.dataset.loadedSanctuaries = '0'
+  canvas.dataset.sanctuaryOrder = ''
 
   gl.useProgram(strokeProg.prog)
   gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
@@ -2431,10 +2459,17 @@ async function boot() {
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripLodIbo)
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, assets.stripLodIndicesU8, gl.STATIC_DRAW)
 
-  // Static procedural Stroke Cloud VBO + pre-allocated dynamic stroke VBO
+  // Pre-allocated static + streamed Sanctuary Stroke Cloud VBO (single allocation at boot)
+  const totalVboStrokeCapacity = manifest.totalStrokeCount + STREAMED_SANCTUARY_STROKE_CAPACITY
   const strokesVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
-  gl.bufferData(gl.ARRAY_BUFFER, assets.strokesU8, gl.STATIC_DRAW)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    totalVboStrokeCapacity * STROKE_STRIDE_BYTES,
+    gl.STATIC_DRAW
+  )
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, assets.strokesU8)
+  let streamedStrokeCursor = manifest.totalStrokeCount
 
   const dynamicStrokesVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, dynamicStrokesVbo)
@@ -2519,6 +2554,224 @@ async function boot() {
   }
   registerSliceVaos(true, 0)
   registerSliceVaos(true, GLIDER_DYNAMIC_MOTE_OFFSET)
+
+  // Progressive zero-copy Sanctuary slab streaming (Worker or sync fallback) + at-most-1/frame GPU upload
+  const readySanctuarySlabs = []
+  const uploadedSanctuaryMask = new Uint8Array(SANCTUARY_SLUGS.length)
+  const uploadedSanctuaryOrder = []
+  let loadedSanctuaryCount = 0
+  let prioritySanctuaryId = -1
+
+  function validatePisb1Buffer(buffer, expectedSanctuaryId) {
+    if (
+      !(buffer instanceof ArrayBuffer) ||
+      buffer.byteLength < PISB_HEADER_BYTES ||
+      (buffer.byteLength & 3) !== 0
+    ) {
+      throw new Error(`Invalid PISB1 buffer length (${buffer ? buffer.byteLength : 0})`)
+    }
+    const hdr = new Uint32Array(buffer, 0, 8)
+    const magic = hdr[0] >>> 0
+    const version = hdr[1] >>> 0
+    const sid = hdr[2] >>> 0
+    const layerCount = hdr[3] >>> 0
+    const totalStrokes = hdr[4] >>> 0
+    const payloadByteOffset = hdr[5] >>> 0
+    const payloadByteLength = hdr[6] >>> 0
+    if (magic !== PISB_MAGIC || version !== PISB_VERSION) {
+      throw new Error(`Invalid PISB1 header: magic=0x${magic.toString(16)}, version=${version}`)
+    }
+    if (expectedSanctuaryId >= 0 && sid !== expectedSanctuaryId) {
+      throw new Error(`PISB1 sanctuary_id mismatch: expected ${expectedSanctuaryId}, got ${sid}`)
+    }
+    if (layerCount < 1 || layerCount > PISB_MAX_LAYERS || totalStrokes === 0) {
+      throw new Error(`Invalid PISB1 counts: layers=${layerCount}, strokes=${totalStrokes}`)
+    }
+    if (payloadByteOffset !== PISB_HEADER_BYTES) {
+      throw new Error(`Invalid PISB1 payloadByteOffset: ${payloadByteOffset}`)
+    }
+    const expectedPayloadBytes = totalStrokes * STROKE_STRIDE_BYTES
+    if (
+      payloadByteLength !== expectedPayloadBytes ||
+      buffer.byteLength !== payloadByteOffset + payloadByteLength
+    ) {
+      throw new Error(`Invalid PISB1 payload size (${payloadByteLength} vs ${expectedPayloadBytes})`)
+    }
+    return { sid, layerCount, totalStrokes, payloadByteOffset, payloadByteLength }
+  }
+
+  function enqueueSanctuarySlab(sanctuaryId, buffer) {
+    if (sanctuaryId < 0 || sanctuaryId >= SANCTUARY_SLUGS.length) return
+    if (uploadedSanctuaryMask[sanctuaryId]) return
+    for (let i = 0; i < readySanctuarySlabs.length; i++) {
+      if (readySanctuarySlabs[i].sanctuaryId === sanctuaryId) return
+    }
+    if (sanctuaryId === prioritySanctuaryId) {
+      readySanctuarySlabs.unshift({ sanctuaryId, buffer })
+    } else {
+      readySanctuarySlabs.push({ sanctuaryId, buffer })
+    }
+  }
+
+  function uploadAndRegisterSanctuarySlab(expectedSanctuaryId, buffer) {
+    if (expectedSanctuaryId < 0 || expectedSanctuaryId >= SANCTUARY_SLUGS.length) return
+    if (uploadedSanctuaryMask[expectedSanctuaryId]) return
+
+    const info = validatePisb1Buffer(buffer, expectedSanctuaryId)
+    if (streamedStrokeCursor + info.totalStrokes > totalVboStrokeCapacity) {
+      console.error(
+        `[Painted Ignition] Sanctuary VBO overflow for id=${info.sid}: ` +
+          `${streamedStrokeCursor} + ${info.totalStrokes} > ${totalVboStrokeCapacity}`
+      )
+      return
+    }
+
+    const hdrU32 = new Uint32Array(buffer, 0, PISB_HEADER_WORDS)
+    const hdrF32 = new Float32Array(buffer, 0, PISB_HEADER_WORDS)
+    const payloadU8 = new Uint8Array(buffer, info.payloadByteOffset, info.payloadByteLength)
+
+    // Single zero-copy sub-buffer upload directly into pre-allocated GPU VBO
+    gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
+    gl.bufferSubData(gl.ARRAY_BUFFER, streamedStrokeCursor * STROKE_STRIDE_BYTES, payloadU8)
+
+    // Pack compact 264-word SanctuaryDesc into reusable WASM scratch pointer (0 static vertices in WASM!)
+    const dstU32 = mem.subU32(sanctuaryDescPtr, SANCTUARY_DESC_WORDS)
+    const dstF32 = mem.subF32(sanctuaryDescPtr, SANCTUARY_DESC_WORDS)
+    dstU32.fill(0)
+    dstU32[0] = info.sid
+    dstU32[1] = info.layerCount
+    dstU32[2] = info.totalStrokes
+    dstU32[3] = 0
+    dstF32.set(hdrF32.subarray(8, 12), 4) // group_offset [4]
+    dstF32.set(hdrF32.subarray(12, 76), 8) // pivots [64]
+
+    for (let li = 0; li < info.layerCount; li++) {
+      const srcBase = 76 + li * SANCTUARY_LAYER_DESC_WORDS
+      const dstBase = 72 + li * SANCTUARY_LAYER_DESC_WORDS
+      const localFirst = hdrU32[srcBase + 0] >>> 0
+      const globalFirst = (streamedStrokeCursor + localFirst) >>> 0
+
+      dstU32[dstBase + 0] = globalFirst
+      dstU32[dstBase + 1] = hdrU32[srcBase + 1] >>> 0
+      dstU32[dstBase + 2] = hdrU32[srcBase + 2] >>> 0
+      dstU32[dstBase + 3] = hdrU32[srcBase + 3] >>> 0
+      dstU32[dstBase + 4] = hdrU32[srcBase + 4] >>> 0
+      dstU32[dstBase + 5] = 0
+      dstU32[dstBase + 6] = 0
+      dstU32[dstBase + 7] = 0
+      dstF32[dstBase + 8] = hdrF32[srcBase + 8]
+      dstF32[dstBase + 9] = hdrF32[srcBase + 9]
+      dstF32[dstBase + 10] = hdrF32[srcBase + 10]
+      dstF32[dstBase + 11] = hdrF32[srcBase + 11]
+
+      // Pre-create dedicated 6x2 and 2x1 WebGL2 VAOs right at upload/registration time
+      registerSliceVaos(false, globalFirst)
+    }
+
+    const regOk = exports.ignition_register_sanctuary(enginePtr, sanctuaryDescPtr) >>> 0
+    if (regOk === 0) {
+      console.error(`[Painted Ignition] ignition_register_sanctuary failed for id=${info.sid}`)
+      return
+    }
+
+    streamedStrokeCursor += info.totalStrokes
+    uploadedSanctuaryMask[info.sid] = 1
+    loadedSanctuaryCount++
+    uploadedSanctuaryOrder.push(info.sid)
+    canvas.dataset.loadedSanctuaries = String(loadedSanctuaryCount)
+    canvas.dataset.sanctuaryOrder = uploadedSanctuaryOrder.join(',')
+  }
+
+  // Sync fallback streaming queue (used when ?worker=0 or Web Workers are unavailable)
+  const sanctuaryBaseUrl = new URL('./sanctuaries/', import.meta.url).href
+  const syncSanctuaryQueue = ONE_THREAD_TOUR_SANCTUARY_ORDER.slice()
+  const syncFetchedSanctuaries = new Set()
+  let syncInFlightSanctuaryId = -1
+  let syncStreamRunning = false
+
+  async function pumpSyncSanctuaryQueue() {
+    if (syncStreamRunning) return
+    syncStreamRunning = true
+    try {
+      while (syncSanctuaryQueue.length > 0) {
+        const sid = syncSanctuaryQueue.shift()
+        if (syncFetchedSanctuaries.has(sid) || uploadedSanctuaryMask[sid]) continue
+        syncInFlightSanctuaryId = sid
+        try {
+          const slug = SANCTUARY_SLUGS[sid]
+          const resp = await fetch(new URL(`${slug}.bin`, sanctuaryBaseUrl).href)
+          if (!resp.ok) {
+            throw new Error(`Failed to fetch ${slug}.bin (${resp.status})`)
+          }
+          const buffer = await resp.arrayBuffer()
+          validatePisb1Buffer(buffer, sid)
+          syncFetchedSanctuaries.add(sid)
+          syncInFlightSanctuaryId = -1
+          enqueueSanctuarySlab(sid, buffer)
+        } catch (err) {
+          syncInFlightSanctuaryId = -1
+          console.warn(`[Painted Ignition] Sync sanctuary fetch failed (id=${sid}):`, err)
+        }
+      }
+    } finally {
+      syncStreamRunning = false
+      if (syncSanctuaryQueue.length > 0) {
+        pumpSyncSanctuaryQueue()
+      }
+    }
+  }
+
+  function prioritizeSanctuaryStream(sanctuaryId) {
+    if (typeof sanctuaryId !== 'number' || !Number.isFinite(sanctuaryId)) return
+    const sid = sanctuaryId | 0
+    if (sid < 0 || sid >= SANCTUARY_SLUGS.length) return
+    prioritySanctuaryId = sid
+    if (uploadedSanctuaryMask[sid]) return
+
+    for (let i = 0; i < readySanctuarySlabs.length; i++) {
+      if (readySanctuarySlabs[i].sanctuaryId === sid) {
+        if (i > 0) {
+          const [item] = readySanctuarySlabs.splice(i, 1)
+          readySanctuarySlabs.unshift(item)
+        }
+        return
+      }
+    }
+
+    if (worker) {
+      worker.postMessage({ type: 'prioritize-sanctuary', sanctuaryId: sid })
+    } else if (!syncFetchedSanctuaries.has(sid) && syncInFlightSanctuaryId !== sid) {
+      const idx = syncSanctuaryQueue.indexOf(sid)
+      if (idx >= 0) syncSanctuaryQueue.splice(idx, 1)
+      syncSanctuaryQueue.unshift(sid)
+      if (!syncStreamRunning) {
+        pumpSyncSanctuaryQueue()
+      }
+    }
+  }
+
+  window.__prioritizeSanctuary = prioritizeSanctuaryStream
+
+  if (worker) {
+    worker.addEventListener('message', (event) => {
+      const msg = event.data
+      if (!msg || typeof msg.type !== 'string') return
+      if (msg.type === 'sanctuary-slab' && msg.buffer instanceof ArrayBuffer) {
+        enqueueSanctuarySlab(msg.sanctuaryId | 0, msg.buffer)
+      } else if (msg.type === 'sanctuary-error') {
+        console.warn(
+          `[Painted Ignition] Worker sanctuary stream error (id=${msg.sanctuaryId}): ${msg.message}`
+        )
+      }
+    })
+    worker.postMessage({
+      type: 'start-sanctuary-stream',
+      baseUrl: sanctuaryBaseUrl,
+      priorityId: prioritySanctuaryId >= 0 ? prioritySanctuaryId : undefined,
+    })
+  } else {
+    pumpSyncSanctuaryQueue()
+  }
 
   // Dedicated static VBO/IBO/VAO for the 900-segment One Thread continuous luminous ribbon
   const ribbonVbo = gl.createBuffer()
@@ -2902,6 +3155,12 @@ async function boot() {
 
     stepDownMonitor.recordFrame(rawDtMs, document.hidden)
 
+    // Progressive GPU streaming: upload & register at most ONE Sanctuary slab per frame
+    if (readySanctuarySlabs.length > 0) {
+      const nextSlab = readySanctuarySlabs.shift()
+      uploadAndRegisterSanctuarySlab(nextSlab.sanctuaryId, nextSlab.buffer)
+    }
+
     // Write v2 FrameInput directly into WASM linear memory
     syncFrameViews()
     inF32[0] = timeSec
@@ -3039,7 +3298,8 @@ async function boot() {
     gl.uniform1f(su.uKnifeBias, pF32[147])
     gl.uniform1f(su.uSwirlAmp, pF32[148])
     gl.uniform1f(su.uGoldBoost, pF32[149])
-    gl.uniform1f(su.uDabScale, pF32[150])
+    const baseDabScale = pF32[150]
+    gl.uniform1f(su.uDabScale, baseDabScale)
     gl.uniform1f(su.uInkLine, pF32[151])
 
     for (let i = 0; i < batchCount; i++) {
@@ -3099,8 +3359,13 @@ async function boot() {
       gl.uniform1f(su.uIrisRadius, pF32[b + 23])
       gl.uniform1f(su.uRetractRadius, pF32[b + 24])
       gl.uniform1f(su.uRevealHead, pF32[b + 25])
-      gl.uniform1f(su.uSkyPortalMode, pF32[b + 26])
-      gl.uniform1f(su.uSkyPaletteTint, pF32[b + 27])
+      const skyPortalMode = pF32[b + 26]
+      const batchTintOrDab = pF32[b + 27]
+      const dabScaleMul = skyPortalMode < 0.5 && batchTintOrDab > 0.01 ? batchTintOrDab : 1.0
+      const skyPaletteTint = skyPortalMode >= 0.5 ? batchTintOrDab : 0.0
+      gl.uniform1f(su.uDabScale, baseDabScale * dabScaleMul)
+      gl.uniform1f(su.uSkyPortalMode, skyPortalMode)
+      gl.uniform1f(su.uSkyPaletteTint, skyPaletteTint)
 
       // Bind dedicated pre-created slice VAO (0 vertexAttribPointer calls in render loop)
       gl.bindVertexArray(getSliceVao(isDynamic, firstStroke, useLod2x1))

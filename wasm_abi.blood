@@ -42,6 +42,7 @@ pub struct EngineState {
     pub glider: GliderRuntime = GliderRuntime {}
     pub atmosphere: AtmosphereState = AtmosphereState {}
     pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
+    pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
@@ -89,6 +90,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.flight = UnifiedFlightState {}
     engine.atmosphere = AtmosphereState {}
     engine.sanctuaries = [SanctuaryDesc {}; 7]
+    engine.sanctuary_world = SanctuaryWorldState {}
     init_one_thread_curve(mut engine.one_thread)
     init_portfolio_story(engine.one_thread, mut engine.story)
     init_glider_runtime(mut engine.glider)
@@ -472,6 +474,7 @@ pub fn ignition_register_sanctuary(
     engine.sanctuaries[sid] = clean
     engine.sanctuary_loaded_mask = engine.sanctuary_loaded_mask | (1u32 << desc.sanctuary_id)
     engine.sanctuary_awaken_time[sid] = engine.last_time_sec
+    on_sanctuary_registered(mut engine.sanctuary_world, desc.sanctuary_id)
     1u32
 }
 
@@ -613,6 +616,22 @@ priv fn step_frame(
             pose.threshold.iris_progress,
             pose.threshold.aperture_world_radius,
             pose.threshold.beam_openness,
+            mut plan,
+        )
+
+        step_and_emit_sanctuary_worlds(
+            mut engine.sanctuary_world,
+            engine.sanctuaries,
+            engine.sanctuary_loaded_mask,
+            engine.glider,
+            pose.position,
+            pose.threshold.aperture_world_radius,
+            flight_frame.active_sanctuary_id,
+            active_tier,
+            time_sec,
+            dt_sec,
+            reduced_motion,
+            input.shot_preset_id,
             mut plan,
         )
 

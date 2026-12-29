@@ -23,6 +23,113 @@ const STROKE_STRIDE_BYTES = 124
 const BUFFER_PTRS_WORDS = 12
 const MANIFEST_WORDS = 32
 
+const PISB_MAGIC = 0x42534950 // "PISB"
+const PISB_VERSION = 1
+const PISB_HEADER_BYTES = 1072
+const PISB_MAX_LAYERS = 16
+const SANCTUARY_SLUGS = [
+  'origins',
+  'tech',
+  'python-ai',
+  'aya',
+  'datahelper',
+  'valenhack',
+  'data-science',
+]
+// Default One Thread tour visit order: origins, tech, python-ai, aya, data-science, valenhack, datahelper
+const ONE_THREAD_TOUR_SANCTUARY_ORDER = [0, 1, 2, 3, 6, 5, 4]
+
+let sanctuaryBaseUrl = null
+let sanctuaryQueue = []
+const fetchedSanctuaries = new Set()
+let inFlightSanctuaryId = -1
+let sanctuaryStreamRunning = false
+
+function validatePisb1Header(buffer, expectedSanctuaryId) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < PISB_HEADER_BYTES || (buffer.byteLength & 3) !== 0) {
+    throw new Error(`Invalid PISB1 buffer length (${buffer ? buffer.byteLength : 0})`)
+  }
+  const hdr = new Uint32Array(buffer, 0, 8)
+  const magic = hdr[0] >>> 0
+  const version = hdr[1] >>> 0
+  const sanctuaryId = hdr[2] >>> 0
+  const layerCount = hdr[3] >>> 0
+  const totalStrokes = hdr[4] >>> 0
+  const payloadByteOffset = hdr[5] >>> 0
+  const payloadByteLength = hdr[6] >>> 0
+  if (magic !== PISB_MAGIC || version !== PISB_VERSION) {
+    throw new Error(`Invalid PISB1 header: magic=0x${magic.toString(16)}, version=${version}`)
+  }
+  if (sanctuaryId !== expectedSanctuaryId) {
+    throw new Error(`PISB1 sanctuary_id mismatch: expected ${expectedSanctuaryId}, got ${sanctuaryId}`)
+  }
+  if (layerCount < 1 || layerCount > PISB_MAX_LAYERS || totalStrokes === 0) {
+    throw new Error(`Invalid PISB1 counts: layers=${layerCount}, strokes=${totalStrokes}`)
+  }
+  if (payloadByteOffset !== PISB_HEADER_BYTES) {
+    throw new Error(`Invalid PISB1 payloadByteOffset: ${payloadByteOffset}`)
+  }
+  const expectedPayloadBytes = totalStrokes * STROKE_STRIDE_BYTES
+  if (payloadByteLength !== expectedPayloadBytes || buffer.byteLength !== payloadByteOffset + payloadByteLength) {
+    throw new Error(
+      `Invalid PISB1 payload size: header=${payloadByteLength}, expected=${expectedPayloadBytes}, total=${buffer.byteLength}`
+    )
+  }
+}
+
+function prioritizeSanctuaryInQueue(sanctuaryId) {
+  if (!Number.isInteger(sanctuaryId) || sanctuaryId < 0 || sanctuaryId >= SANCTUARY_SLUGS.length) {
+    return
+  }
+  if (fetchedSanctuaries.has(sanctuaryId) || inFlightSanctuaryId === sanctuaryId) {
+    return
+  }
+  const idx = sanctuaryQueue.indexOf(sanctuaryId)
+  if (idx >= 0) {
+    sanctuaryQueue.splice(idx, 1)
+  }
+  sanctuaryQueue.unshift(sanctuaryId)
+}
+
+async function pumpSanctuaryStreamQueue() {
+  if (sanctuaryStreamRunning || !sanctuaryBaseUrl) return
+  sanctuaryStreamRunning = true
+  try {
+    while (sanctuaryQueue.length > 0) {
+      const sanctuaryId = sanctuaryQueue.shift()
+      if (fetchedSanctuaries.has(sanctuaryId)) continue
+      inFlightSanctuaryId = sanctuaryId
+      try {
+        const slug = SANCTUARY_SLUGS[sanctuaryId]
+        const url = new URL(`${slug}.bin`, sanctuaryBaseUrl).href
+        const resp = await fetch(url)
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch ${slug}.bin (${resp.status})`)
+        }
+        const buffer = await resp.arrayBuffer()
+        validatePisb1Header(buffer, sanctuaryId)
+        fetchedSanctuaries.add(sanctuaryId)
+        inFlightSanctuaryId = -1
+        self.postMessage({ type: 'sanctuary-slab', sanctuaryId, buffer }, [buffer])
+      } catch (err) {
+        inFlightSanctuaryId = -1
+        self.postMessage({
+          type: 'sanctuary-error',
+          sanctuaryId,
+          message: err && err.message ? err.message : String(err),
+        })
+      }
+    }
+  } finally {
+    sanctuaryStreamRunning = false
+    if (sanctuaryQueue.length > 0) {
+      pumpSanctuaryStreamQueue()
+    } else {
+      self.postMessage({ type: 'sanctuary-stream-complete' })
+    }
+  }
+}
+
 function copyWasmSlice(memory, ptr, byteLen) {
   return new Uint8Array(memory.buffer, ptr, byteLen).slice().buffer
 }
@@ -230,7 +337,24 @@ self.onmessage = async (event) => {
         })
       }
       break
-    // Ticket 04 will extend this Worker message channel with progressive Sanctuary slab streaming.
+    case 'start-sanctuary-stream':
+      sanctuaryBaseUrl = msg.baseUrl || new URL('./sanctuaries/', self.location.href).href
+      sanctuaryQueue = ONE_THREAD_TOUR_SANCTUARY_ORDER.filter(
+        (id) => !fetchedSanctuaries.has(id) && id !== inFlightSanctuaryId
+      )
+      if (typeof msg.priorityId === 'number' && Number.isInteger(msg.priorityId)) {
+        prioritizeSanctuaryInQueue(msg.priorityId)
+      }
+      pumpSanctuaryStreamQueue()
+      break
+    case 'prioritize-sanctuary':
+      if (typeof msg.sanctuaryId === 'number') {
+        prioritizeSanctuaryInQueue(msg.sanctuaryId | 0)
+        if (!sanctuaryStreamRunning && sanctuaryBaseUrl && sanctuaryQueue.length > 0) {
+          pumpSanctuaryStreamQueue()
+        }
+      }
+      break
     default:
       break
   }

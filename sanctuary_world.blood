@@ -1,0 +1,622 @@
+namespace painted_ignition
+
+// Streamed Sanctuary world runtime:
+// - 7 sculpted Sanctuary dioramas placed at Sanctuary Fan anchors with dioramaYaw & group_offset
+// - Neutral sub-layer kinematic pivots (Origins fragments, Python & AI Companion Robot, AYA scales)
+// - Complete Data Science alpine massif world (terrain, foliage, wind shimmer, glowing packets,
+//   and Point Light Slot 6 alpenglow thermal light)
+// - Organic Underpainting -> wet Paint Front awakening (awaken + awaken_age) with zero pop-in
+//   on approach or late network arrival, plus Glider Harmonic Pulse illumination boost
+// - Zero-VRAM-overhead Halton prefix LOD + 2x1 strip VAO selection + area-preserving dab_scale
+//   compensation on Balanced and Low hardware quality tiers
+// - Strictly @repr(C) @derive(Copy) and @budget(max_heap_allocs: 0).
+
+// Layer flag bit set by scripts/pack-sanctuaries.mjs on Halton/Morton prefix-permuted layers
+pub const LAYER_FLAG_LOD_ELIGIBLE: u32 = 1u32 << 16u32
+
+// Canonical PISB1 layer_role enum (matches scripts/pack-sanctuaries.mjs & reference-digest.md)
+pub const ROLE_STATIC_ENV: u32 = 0u32
+pub const ROLE_WATER: u32 = 1u32
+pub const ROLE_GLOW: u32 = 2u32
+pub const ROLE_ORIGINS_ORBIT: u32 = 3u32
+pub const ROLE_ORIGINS_FRAGMENT_0: u32 = 10u32
+pub const ROLE_ORIGINS_FRAGMENT_7: u32 = 17u32
+pub const ROLE_TECH_WASH: u32 = 20u32
+pub const ROLE_TECH_MATH: u32 = 21u32
+pub const ROLE_TECH_CODE: u32 = 22u32
+pub const ROLE_PY_POOL_GLINT: u32 = 30u32
+pub const ROLE_ROBOT_HEAD_SOLID: u32 = 31u32
+pub const ROLE_ROBOT_HEAD_GLOW: u32 = 32u32
+pub const ROLE_ROBOT_TORSO_SOLID: u32 = 33u32
+pub const ROLE_ROBOT_TORSO_GLOW: u32 = 34u32
+pub const ROLE_ROBOT_LEFT_ARM: u32 = 35u32
+pub const ROLE_ROBOT_RIGHT_ARM: u32 = 36u32
+pub const ROLE_ROBOT_HOVER_WAVE_0: u32 = 37u32
+pub const ROLE_ROBOT_HOVER_WAVE_1: u32 = 38u32
+pub const ROLE_ROBOT_HOVER_WAVE_2: u32 = 39u32
+pub const ROLE_AYA_SIGNOFF_STONE: u32 = 40u32
+pub const ROLE_AYA_BEAM: u32 = 41u32
+pub const ROLE_AYA_OLD_PAN: u32 = 42u32
+pub const ROLE_AYA_NEW_PAN: u32 = 43u32
+pub const ROLE_AYA_SWEEP_STREAM: u32 = 44u32
+pub const ROLE_AYA_TIER_GLOW_1: u32 = 45u32
+pub const ROLE_AYA_TIER_GLOW_6: u32 = 50u32
+pub const ROLE_DS_WIND: u32 = 60u32
+pub const ROLE_DS_PACKETS: u32 = 61u32
+
+// Distance LOD constants for Balanced & Low tiers
+pub const SANCTUARY_LOD_DIST_START: f32 = 110.0
+pub const SANCTUARY_LOD_DIST_END: f32 = 200.0
+pub const SANCTUARY_LOD_LOW_2X1_DIST: f32 = 90.0
+pub const SANCTUARY_LOD_RATIO_BALANCED_MIN: f32 = 0.70
+pub const SANCTUARY_LOD_RATIO_LOW_START: f32 = 0.85
+pub const SANCTUARY_LOD_RATIO_LOW_MIN: f32 = 0.50
+pub const SANCTUARY_LOD_DAB_SCALE_MAX: f32 = 1.42
+
+// Paint Front awakening sweep rates (~1.8 s full Underpainting -> wet Paint Front reveal)
+priv const AWAKEN_SWEEP_SPEED_DEFAULT: f32 = 0.55
+priv const AWAKEN_SWEEP_SPEED_ORIGINS: f32 = 0.54
+priv const AWAKEN_SWEEP_SPEED_TECH: f32 = 0.56
+priv const AWAKEN_DORMANT_DISTANT: f32 = 0.34
+priv const AWAKEN_AGE_MAX: f32 = 30.0
+priv const PULSE_DECAY_RATE: f32 = 2.4
+
+// Data Science alpenglow thermal Point Light (Slot 6)
+pub const DS_LIGHT_SLOT_INDEX: u64 = 6u64
+priv const DS_LIGHT_LOCAL_X: f32 = -4.5
+priv const DS_LIGHT_LOCAL_Y: f32 = 5.4
+priv const DS_LIGHT_LOCAL_Z: f32 = -2.3
+priv const DS_LIGHT_RANGE: f32 = 24.0
+priv const DS_LIGHT_COL_R: f32 = 1.0
+priv const DS_LIGHT_COL_G: f32 = 0.58
+priv const DS_LIGHT_COL_B: f32 = 0.26
+
+@repr(C) @derive(Copy)
+pub struct SanctuaryWorldState {
+    pub awaken: [f32; 7] = [0.0; 7]
+    pub awaken_age: [f32; 7] = [0.0; 7]
+    pub pulse_boost: [f32; 7] = [0.0; 7]
+    pub awakened_ever: [u32; 7] = [0u32; 7]
+}
+
+@repr(C) @derive(Copy)
+pub struct SanctuaryLodDecision {
+    pub stroke_count: u32 = 0u32
+    pub use_strip_2x1: u32 = 0u32
+    pub prefix_ratio: f32 = 1.0
+    pub dab_scale_mul: f32 = 1.0
+}
+
+/// Resets per-Sanctuary awakening state when a streamed PISB1 descriptor is registered,
+/// guaranteeing smooth Underpainting -> wet Paint Front reveal with zero sudden pop-in
+/// even upon late network arrival while the camera is already nearby.
+@budget(max_heap_allocs: 0)
+pub fn on_sanctuary_registered(mut world: SanctuaryWorldState, sanctuary_id: u32) {
+    if sanctuary_id >= MAX_SANCTUARIES {
+        return
+    }
+    let sid = sanctuary_id.to_u64()
+    world.awaken[sid] = 0.0
+    world.awaken_age[sid] = 0.0
+    world.pulse_boost[sid] = 0.0
+    world.awakened_ever[sid] = 0u32
+}
+
+/// Computes zero-VRAM-overhead Halton prefix LOD decision for a Sanctuary layer given
+/// hardware quality tier, camera distance, base stroke count, and PISB1 layer flags.
+@budget(max_heap_allocs: 0)
+pub fn compute_sanctuary_layer_lod(
+    quality_tier: u32,
+    cam_dist: f32,
+    base_stroke_count: u32,
+    layer_flags: u32,
+) -> SanctuaryLodDecision {
+    if base_stroke_count == 0u32 {
+        return SanctuaryLodDecision {}
+    }
+
+    let safe_dist = if std.f32.is_finite(cam_dist) && cam_dist > 0.0 {
+        cam_dist
+    } else {
+        0.0
+    }
+    let lod_eligible = (layer_flags & LAYER_FLAG_LOD_ELIGIBLE) != 0u32
+
+    if quality_tier == QUALITY_TIER_HIGH {
+        return SanctuaryLodDecision {
+            stroke_count: base_stroke_count,
+            use_strip_2x1: 0u32,
+            prefix_ratio: 1.0,
+            dab_scale_mul: 1.0,
+        }
+    }
+
+    if quality_tier == QUALITY_TIER_BALANCED {
+        if safe_dist <= SANCTUARY_LOD_DIST_START {
+            return SanctuaryLodDecision {
+                stroke_count: base_stroke_count,
+                use_strip_2x1: 0u32,
+                prefix_ratio: 1.0,
+                dab_scale_mul: 1.0,
+            }
+        }
+        if !lod_eligible {
+            return SanctuaryLodDecision {
+                stroke_count: base_stroke_count,
+                use_strip_2x1: 1u32,
+                prefix_ratio: 1.0,
+                dab_scale_mul: 1.0,
+            }
+        }
+        let t = std.f32.clamp(
+            (safe_dist - SANCTUARY_LOD_DIST_START) / (SANCTUARY_LOD_DIST_END - SANCTUARY_LOD_DIST_START),
+            0.0,
+            1.0,
+        )
+        let ratio = std.f32.lerp(1.0, SANCTUARY_LOD_RATIO_BALANCED_MIN, t)
+        let scaled = (base_stroke_count.to_f32() * ratio + 0.5).to_u32()
+        let count = if scaled == 0u32 {
+            1u32
+        } else if scaled > base_stroke_count {
+            base_stroke_count
+        } else {
+            scaled
+        }
+        let dab_mul = std.f32.clamp(1.0 / std.f32.sqrt(ratio), 1.0, SANCTUARY_LOD_DAB_SCALE_MAX)
+        return SanctuaryLodDecision {
+            stroke_count: count,
+            use_strip_2x1: 1u32,
+            prefix_ratio: ratio,
+            dab_scale_mul: dab_mul,
+        }
+    }
+
+    // QUALITY_TIER_LOW
+    let use_2x1: u32 = if safe_dist > SANCTUARY_LOD_LOW_2X1_DIST { 1u32 } else { 0u32 }
+    if safe_dist <= SANCTUARY_LOD_DIST_START || !lod_eligible {
+        return SanctuaryLodDecision {
+            stroke_count: base_stroke_count,
+            use_strip_2x1: use_2x1,
+            prefix_ratio: 1.0,
+            dab_scale_mul: 1.0,
+        }
+    }
+
+    let t = std.f32.clamp(
+        (safe_dist - SANCTUARY_LOD_DIST_START) / (SANCTUARY_LOD_DIST_END - SANCTUARY_LOD_DIST_START),
+        0.0,
+        1.0,
+    )
+    let ratio = std.f32.lerp(SANCTUARY_LOD_RATIO_LOW_START, SANCTUARY_LOD_RATIO_LOW_MIN, t)
+    let scaled = (base_stroke_count.to_f32() * ratio + 0.5).to_u32()
+    let count = if scaled == 0u32 {
+        1u32
+    } else if scaled > base_stroke_count {
+        base_stroke_count
+    } else {
+        scaled
+    }
+    let dab_mul = std.f32.clamp(1.0 / std.f32.sqrt(ratio), 1.0, SANCTUARY_LOD_DAB_SCALE_MAX)
+    SanctuaryLodDecision {
+        stroke_count: count,
+        use_strip_2x1: 1u32,
+        prefix_ratio: ratio,
+        dab_scale_mul: dab_mul,
+    }
+}
+
+priv fn sanctuary_sweep_speed(sanctuary_id: u32) -> f32 {
+    if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        AWAKEN_SWEEP_SPEED_ORIGINS
+    } else if sanctuary_id == SANCTUARY_ID_TECH {
+        AWAKEN_SWEEP_SPEED_TECH
+    } else {
+        AWAKEN_SWEEP_SPEED_DEFAULT
+    }
+}
+
+/// Computes the world-space model matrix for a Sanctuary layer, handling Sanctuary Fan
+/// coordinates, dioramaYaw, group_offset, neutral kinematic sub-layer pivots, and
+/// Data Science alpine wind/packet motion.
+@budget(max_heap_allocs: 0)
+pub fn compute_sanctuary_layer_model_matrix(
+    sanctuary_id: u32,
+    desc: SanctuaryDesc,
+    layer_role: u32,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> [f32; 16] {
+    let spec = sanctuary_fan_spec(sanctuary_id)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
+
+    // 1. Origins floating fragment layers (roles 10..17): translated by pivots[frag*4 .. +2]
+    if sanctuary_id == SANCTUARY_ID_ORIGINS
+        && layer_role >= ROLE_ORIGINS_FRAGMENT_0
+        && layer_role <= ROLE_ORIGINS_FRAGMENT_7
+    {
+        let fi = (layer_role - ROLE_ORIGINS_FRAGMENT_0).to_u64()
+        let p_base = fi * 4u64
+        let local_off = math.Vec3.new(
+            desc.pivots[p_base + 0u64],
+            desc.pivots[p_base + 1u64],
+            desc.pivots[p_base + 2u64],
+        )
+        let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_off)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            base_rot,
+            world_pos,
+        ))
+    }
+
+    // 2. Python & AI Companion Robot neutral sub-layer assembly (roles 31..39):
+    //    placed at [163, 20 + robotRootY, -320] with robotScale = 1.48 facing approach direction.
+    if sanctuary_id == SANCTUARY_ID_PYTHON_AI
+        && layer_role >= ROLE_ROBOT_HEAD_SOLID
+        && layer_role <= ROLE_ROBOT_HOVER_WAVE_2
+    {
+        let robot_scale = if desc.pivots[0u64] > 0.01 { desc.pivots[0u64] } else { 1.48 }
+        let robot_root_y = if std.f32.abs(desc.pivots[1u64]) > 1e-4 { desc.pivots[1u64] } else { 0.95 }
+        let robot_world_pos = math.Vec3.new(
+            spec.position.x,
+            spec.position.y + robot_root_y,
+            spec.position.z,
+        )
+
+        let local_part = if layer_role == ROLE_ROBOT_HEAD_SOLID || layer_role == ROLE_ROBOT_HEAD_GLOW {
+            math.Vec3.new(0.0, 1.62, 0.0)
+        } else if layer_role == ROLE_ROBOT_LEFT_ARM {
+            math.Vec3.new(-1.36, 0.12, 0.08)
+        } else if layer_role == ROLE_ROBOT_RIGHT_ARM {
+            math.Vec3.new(1.36, 0.12, 0.08)
+        } else if layer_role >= ROLE_ROBOT_HOVER_WAVE_0 && layer_role <= ROLE_ROBOT_HOVER_WAVE_2 {
+            let wi = (layer_role - ROLE_ROBOT_HOVER_WAVE_0).to_f32()
+            math.Vec3.new(0.0, -1.48 - wi * 0.28, 0.0)
+        } else {
+            // Torso solid / glow at chassis local origin
+            math.Vec3.ZERO
+        }
+
+        let part_world_pos = local_to_world_point(
+            robot_world_pos,
+            spec.diorama_yaw,
+            local_part.scale(robot_scale),
+        )
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.splat(robot_scale),
+            base_rot,
+            part_world_pos,
+        ))
+    }
+
+    // 3. AYA neutral scale beam & upright pans (roles 41..43)
+    if sanctuary_id == SANCTUARY_ID_AYA {
+        if layer_role == ROLE_AYA_BEAM {
+            let local_off = math.Vec3.new(desc.pivots[0u64], desc.pivots[1u64], desc.pivots[2u64])
+            let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_off)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                world_pos,
+            ))
+        } else if layer_role == ROLE_AYA_OLD_PAN {
+            let local_off = math.Vec3.new(desc.pivots[4u64], desc.pivots[5u64], desc.pivots[6u64])
+            let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_off)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                world_pos,
+            ))
+        } else if layer_role == ROLE_AYA_NEW_PAN {
+            let local_off = math.Vec3.new(desc.pivots[8u64], desc.pivots[9u64], desc.pivots[10u64])
+            let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_off)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                world_pos,
+            ))
+        }
+    }
+
+    // 4. Data Science living alpine wind ribbons & telemetry packets
+    if sanctuary_id == SANCTUARY_ID_DATA_SCIENCE && !reduced_motion {
+        if layer_role == ROLE_DS_WIND {
+            let sway_y = std.f32.sin(time_sec * 0.65) * 0.14
+            let sway_yaw = std.f32.sin(time_sec * 0.35) * 0.025
+            let rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw + sway_yaw)
+            let pos = math.Vec3.new(base_pos.x, base_pos.y + sway_y, base_pos.z)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                rot,
+                pos,
+            ))
+        } else if layer_role == ROLE_DS_PACKETS {
+            let bob_y = std.f32.sin(time_sec * 1.25) * 0.18
+            let pos = math.Vec3.new(base_pos.x, base_pos.y + bob_y, base_pos.z)
+            return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+                math.Vec3.ONE,
+                base_rot,
+                pos,
+            ))
+        }
+    }
+
+    // Default Sanctuary diorama base matrix
+    mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+        math.Vec3.ONE,
+        base_rot,
+        base_pos,
+    ))
+}
+
+priv fn compute_sanctuary_layer_opacity(
+    sanctuary_id: u32,
+    layer_blend: u32,
+    layer_role: u32,
+    awaken: f32,
+    pulse_boost: f32,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> f32 {
+    if layer_blend == BLEND_OPAQUE {
+        return 1.0
+    }
+
+    let pulse_lift = 1.0 + pulse_boost * 0.65
+    if layer_blend == BLEND_TRANSLUCENT {
+        if sanctuary_id == SANCTUARY_ID_TECH && layer_role == ROLE_TECH_WASH {
+            return std.f32.clamp(0.28 + awaken * 0.54, 0.0, 1.0)
+        }
+        return std.f32.clamp(0.36 + awaken * 0.54, 0.0, 1.0)
+    }
+
+    // BLEND_ADDITIVE
+    if sanctuary_id == SANCTUARY_ID_DATA_SCIENCE && layer_role == ROLE_DS_WIND {
+        let shimmer = if reduced_motion {
+            1.0
+        } else {
+            0.88 + 0.12 * std.f32.sin(time_sec * 1.4)
+        }
+        return std.f32.clamp((0.14 + awaken * 0.72) * pulse_lift * shimmer, 0.0, 1.25)
+    }
+    if sanctuary_id == SANCTUARY_ID_DATA_SCIENCE && layer_role == ROLE_DS_PACKETS {
+        let glow_pulse = if reduced_motion {
+            1.0
+        } else {
+            0.86 + 0.14 * std.f32.sin(time_sec * 2.1)
+        }
+        return std.f32.clamp((0.14 + awaken * 0.86) * pulse_lift * glow_pulse, 0.0, 1.25)
+    }
+
+    std.f32.clamp((0.10 + awaken * 0.84) * pulse_lift, 0.0, 1.25)
+}
+
+/// Steps Underpainting -> wet Paint Front awakening, Harmonic Pulse boost, Data Science
+/// Point Light Slot 6, and emits ordered DrawBatches (Opaque -> Translucent -> Additive)
+/// for all registered Sanctuaries with Halton prefix LOD on Balanced & Low tiers.
+@budget(max_heap_allocs: 0)
+pub fn step_and_emit_sanctuary_worlds(
+    mut world: SanctuaryWorldState,
+    sanctuaries: [SanctuaryDesc; 7],
+    sanctuary_loaded_mask: u32,
+    glider: GliderRuntime,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    focused_sanctuary_id: u32,
+    quality_tier: u32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+    mut plan: FramePlan,
+) {
+    if sanctuary_loaded_mask == 0u32 {
+        return
+    }
+
+    // Completely skip all -Z Sanctuary updates & emissions while sealed behind Entry Portal
+    if is_sealed_behind_entry_portal(camera_pos.z, aperture_world_radius) {
+        return
+    }
+
+    let dt = std.f32.clamp(dt_sec, 0.0, 0.1)
+    let cam_dists: [f32; 7] = [0.0; 7]
+
+    // 1. Update per-Sanctuary Harmonic Pulse illumination boost & Paint Front awakening
+    for sid in 0u32..MAX_SANCTUARIES {
+        if (sanctuary_loaded_mask & (1u32 << sid)) == 0u32 {
+            continue
+        }
+        let s_idx = sid.to_u64()
+        let spec = sanctuary_fan_spec(sid)
+        let cam_dist = camera_pos.sub(spec.position).length()
+        cam_dists[s_idx] = cam_dist
+
+        // Harmonic Pulse wavefront illumination boost
+        let decayed_pulse = world.pulse_boost[s_idx] * std.f32.exp(-dt * PULSE_DECAY_RATE)
+        let wave_hit: f32 = 0.0
+        if glider.pulse_active != 0u32 && glider.pulse_strength > 0.005 {
+            let d_pulse = spec.position.sub(glider.pulse_origin).length()
+            let band = spec.bounding_radius + 14.0
+            let delta = (d_pulse - glider.pulse_radius) / band
+            wave_hit = std.f32.exp(-delta * delta * 2.2) * glider.pulse_strength
+        }
+        let next_pulse = std.f32.clamp(std.f32.max(decayed_pulse, wave_hit), 0.0, 1.0)
+        world.pulse_boost[s_idx] = next_pulse
+
+        if shot_preset_id != 0u32 {
+            world.awaken[s_idx] = 1.0
+            world.awaken_age[s_idx] = 10.0
+            world.awakened_ever[s_idx] = 1u32
+            continue
+        }
+
+        // Approach / focus / pulse triggers full 1.0 Paint Front awakening;
+        // distant unvisited Sanctuaries still smoothly paint up to a rich dormant underpainting level.
+        let near_trigger = sid == focused_sanctuary_id
+            || cam_dist <= spec.interact_radius * 2.6
+            || next_pulse > 0.25
+        if near_trigger {
+            world.awakened_ever[s_idx] = 1u32
+        }
+
+        let target_awaken: f32 = if world.awakened_ever[s_idx] != 0u32 {
+            1.0
+        } else {
+            let dist_t = std.f32.smoothstep(95.0, 260.0, cam_dist)
+            std.f32.lerp(0.72, AWAKEN_DORMANT_DISTANT, dist_t)
+        }
+
+        let cur_awaken = world.awaken[s_idx]
+        let sweep_speed = sanctuary_sweep_speed(sid) * (1.0 + next_pulse * 0.65)
+        let max_step = sweep_speed * dt
+
+        let next_awaken = if cur_awaken < target_awaken {
+            std.f32.min(target_awaken, cur_awaken + max_step)
+        } else {
+            cur_awaken
+        }
+        world.awaken[s_idx] = std.f32.clamp(next_awaken, 0.0, 1.0)
+
+        if next_awaken > 0.001 {
+            world.awaken_age[s_idx] = std.f32.min(AWAKEN_AGE_MAX, world.awaken_age[s_idx] + dt)
+        }
+    }
+
+    // 2. Data Science Point Light Slot 6 (alpenglow thermal light at local [-4.5, 5.4, -2.3])
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_DATA_SCIENCE)) != 0u32 {
+        let ds_idx = SANCTUARY_ID_DATA_SCIENCE.to_u64()
+        let ds_dist = cam_dists[ds_idx]
+        let dist_fade = 1.0 - std.f32.smoothstep(68.0, 128.0, ds_dist)
+        if dist_fade > 0.001 {
+            let ds_spec = sanctuary_fan_spec(SANCTUARY_ID_DATA_SCIENCE)
+            let light_w = local_to_world_point(
+                ds_spec.position,
+                ds_spec.diorama_yaw,
+                math.Vec3.new(DS_LIGHT_LOCAL_X, DS_LIGHT_LOCAL_Y, DS_LIGHT_LOCAL_Z),
+            )
+            let ds_awaken = world.awaken[ds_idx]
+            let ds_pulse = world.pulse_boost[ds_idx]
+            let intensity = (0.35 + ds_awaken * 0.85 + ds_pulse * 0.55) * dist_fade
+            let base = DS_LIGHT_SLOT_INDEX * 4u64
+            plan.point_light_pos[base + 0u64] = light_w.x
+            plan.point_light_pos[base + 1u64] = light_w.y
+            plan.point_light_pos[base + 2u64] = light_w.z
+            plan.point_light_pos[base + 3u64] = 1.0 / (DS_LIGHT_RANGE * DS_LIGHT_RANGE)
+            plan.point_light_col[base + 0u64] = DS_LIGHT_COL_R
+            plan.point_light_col[base + 1u64] = DS_LIGHT_COL_G
+            plan.point_light_col[base + 2u64] = DS_LIGHT_COL_B
+            plan.point_light_col[base + 3u64] = intensity
+        }
+    }
+
+    // 3. Emit DrawBatches in blend order: BLEND_OPAQUE -> BLEND_TRANSLUCENT -> BLEND_ADDITIVE
+    for pass_blend in 0u32..3u32 {
+        for sid in 0u32..MAX_SANCTUARIES {
+            if (sanctuary_loaded_mask & (1u32 << sid)) == 0u32 {
+                continue
+            }
+            let s_idx = sid.to_u64()
+            let desc = sanctuaries[s_idx]
+            let layer_count = if desc.layer_count > MAX_SANCTUARY_LAYERS {
+                MAX_SANCTUARY_LAYERS
+            } else {
+                desc.layer_count
+            }
+            if layer_count == 0u32 {
+                continue
+            }
+
+            let cam_dist = cam_dists[s_idx]
+            let awaken_val = world.awaken[s_idx]
+            let awaken_age_val = world.awaken_age[s_idx]
+            let pulse_val = world.pulse_boost[s_idx]
+
+            for li in 0u32..layer_count {
+                let layer = desc.layers[li.to_u64()]
+                if layer.blend_mode != pass_blend || layer.stroke_count == 0u32 {
+                    continue
+                }
+                if plan.batch_count >= MAX_DRAW_BATCHES {
+                    return
+                }
+
+                let lod = compute_sanctuary_layer_lod(
+                    quality_tier,
+                    cam_dist,
+                    layer.stroke_count,
+                    layer.flags,
+                )
+                if lod.stroke_count == 0u32 {
+                    continue
+                }
+
+                let opacity = compute_sanctuary_layer_opacity(
+                    sid,
+                    layer.blend_mode,
+                    layer.layer_role,
+                    awaken_val,
+                    pulse_val,
+                    time_sec,
+                    reduced_motion,
+                )
+                if opacity <= 0.002 {
+                    continue
+                }
+
+                let model_cols = compute_sanctuary_layer_model_matrix(
+                    sid,
+                    desc,
+                    layer.layer_role,
+                    time_sec,
+                    reduced_motion,
+                )
+
+                // Strip high-bit packer metadata (LAYER_FLAG_LOD_ELIGIBLE) and apply runtime batch flags
+                let batch_flags: u32 = (layer.flags & 0x7u32)
+                    | BATCH_FLAG_DEPTH_TEST
+                    | BATCH_FLAG_PORTAL_CLIP
+                    | BATCH_FLAG_STREAMED_SANCTUARY
+                if layer.blend_mode == BLEND_OPAQUE {
+                    batch_flags = batch_flags | BATCH_FLAG_DEPTH_WRITE
+                }
+                if lod.use_strip_2x1 != 0u32 {
+                    batch_flags = batch_flags | BATCH_FLAG_STRIP_2X1
+                }
+
+                // For non-sky batches (sky_portal_mode == 0.0), host.js interprets
+                // sky_palette_tint > 0.01 as per-batch uDabScale multiplier (keeping DrawBatch byte-identical).
+                let dab_scale_field: f32 = if lod.dab_scale_mul > 1.0001 {
+                    lod.dab_scale_mul
+                } else {
+                    0.0
+                }
+
+                let idx = plan.batch_count.to_u64()
+                plan.batches[idx] = DrawBatch {
+                    first_stroke: layer.first_stroke,
+                    stroke_count: lod.stroke_count,
+                    blend_mode: layer.blend_mode,
+                    flags: batch_flags,
+                    model_matrix: model_cols,
+                    opacity: opacity,
+                    awaken: awaken_val,
+                    awaken_age: awaken_age_val,
+                    iris_radius: 0.0,
+                    retract_radius: 0.0,
+                    reveal_head: 2.0,
+                    sky_portal_mode: 0.0,
+                    sky_palette_tint: dab_scale_field,
+                    bounding_sphere: layer.bounding_sphere,
+                }
+                plan.batch_count += 1u32
+            }
+        }
+    }
+}
