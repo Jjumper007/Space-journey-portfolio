@@ -5,7 +5,9 @@ const ABI_MAGIC = 0x5049474e
 const ABI_VERSION = 2
 
 const ATLAS_BYTE_LEN = 8_388_608 // 2048 * 1024 * 4
+const ATLAS_LOW_BYTE_LEN = 2_097_152 // 1024 * 512 * 4
 const GRAD_BYTE_LEN = 1_048_576 // 1024 * 512 * 2 (RG8)
+const GRAD_LOW_BYTE_LEN = 262_144 // 512 * 256 * 2 (RG8)
 const WEAVE_BYTE_LEN = 1_048_576 // 512 * 512 * 4
 const STRIP_VERTICES_FLOAT_LEN = 105 // 21 verts * 5 floats (6x2)
 const STRIP_INDEX_COUNT = 72
@@ -18,6 +20,10 @@ const MAX_DYNAMIC_STROKE_FLOATS = MAX_DYNAMIC_STROKES * STROKE_FLOATS
 const MAX_DRAW_BATCHES = 160
 
 const QUALITY_TIER_HIGH = 0
+const QUALITY_TIER_BALANCED = 1
+const QUALITY_TIER_LOW = 2
+const TIER_NAMES = ['high', 'balanced', 'low']
+const STYLE_NAMES = ['impasto', 'swirl', 'palette-knife', 'watercolour', 'gold-leaf']
 
 const BLEND_OPAQUE = 0
 const BLEND_TRANSLUCENT = 1
@@ -50,6 +56,7 @@ const MANIFEST_WORDS = 32
 const BUFFER_PTRS_WORDS = 12
 const PLAN_TOTAL_WORDS = 8416
 const PLAN_BATCH_COUNT_WORD = 180
+const PLAN_ACTIVE_STYLE_ID_WORD = 181
 const PLAN_NAV_PHASE_WORD = 182
 const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
 const PLAN_RAY_STEP_COUNT_WORD = 195
@@ -844,6 +851,7 @@ uniform float uContourStrength;
 uniform float uSaturation;
 uniform float uExposure;
 uniform float uWarmPaper;
+uniform float uColorHasAlpha;
 
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
@@ -985,7 +993,8 @@ void main() {
   }
 
   // Exact pass-through bypass restores crisp un-embossed typography
-  vec3 passRaw = canvasGround * (1.0 - max(cov, clamp(rawSample.a, 0.0, 1.0))) + raw;
+  float passCov = max(cov, uColorHasAlpha > 0.5 ? clamp(rawSample.a, 0.0, 1.0) : 0.0);
+  vec3 passRaw = canvasGround * (1.0 - passCov) + raw;
   col = mix(col, passRaw, passFlag);
 
   fragColor = vec4(linearToSrgb(col), 1.0);
@@ -993,35 +1002,357 @@ void main() {
 `
 
 // ============================================================================
+// Hardware Quality Tier Classification, URL Overrides, & One-Way Step-Down
+// ============================================================================
+
+function parseTierParam(raw) {
+  if (!raw) return null
+  const norm = raw.trim().toLowerCase()
+  if (norm === 'high' || norm === '0') return QUALITY_TIER_HIGH
+  if (norm === 'balanced' || norm === '1') return QUALITY_TIER_BALANCED
+  if (norm === 'low' || norm === '2') return QUALITY_TIER_LOW
+  return null
+}
+
+function parseStyleParam(raw) {
+  if (!raw) return 0
+  const norm = raw.trim().toLowerCase()
+  switch (norm) {
+    case '0':
+    case 'impasto':
+      return 0
+    case '1':
+    case 'swirl':
+      return 1
+    case '2':
+    case 'palette-knife':
+    case 'palette_knife':
+    case 'paletteknife':
+      return 2
+    case '3':
+    case 'watercolour':
+    case 'watercolor':
+      return 3
+    case '4':
+    case 'gold-leaf':
+    case 'gold_leaf':
+    case 'goldleaf':
+      return 4
+    default:
+      return 0
+  }
+}
+
+function parseBootQueryParams() {
+  const params = new URLSearchParams(window.location.search || '')
+  const tierOverride = parseTierParam(params.get('tier'))
+  const initialStyleId = parseStyleParam(params.get('style'))
+  const workerRaw = (params.get('worker') || '').trim().toLowerCase()
+  const disableWorker = workerRaw === '0' || workerRaw === 'false' || workerRaw === 'off'
+  return {
+    tierOverride,
+    tierLockedByUrl: tierOverride !== null,
+    initialStyleId,
+    disableWorker,
+  }
+}
+
+function classifyHardwareTier(gl, tierOverride) {
+  const hasColorBufferFloat = Boolean(gl.getExtension('EXT_color_buffer_float'))
+  const hasColorBufferHalfFloat = Boolean(gl.getExtension('EXT_color_buffer_half_float'))
+  const hasFloatRt = hasColorBufferFloat || hasColorBufferHalfFloat
+  const maxSamples = gl.getParameter(gl.MAX_SAMPLES) || 0
+
+  let renderer = ''
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info')
+  if (dbg) {
+    try {
+      renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
+    } catch {
+      renderer = ''
+    }
+  }
+  if (!renderer) {
+    try {
+      renderer = String(gl.getParameter(gl.RENDERER) || '')
+    } catch {
+      renderer = ''
+    }
+  }
+
+  const isCoarse = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+  const cores = typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : 0
+  const memGb = typeof navigator.deviceMemory === 'number' ? navigator.deviceMemory : 0
+  const lowResources = (cores > 0 && cores <= 4) || (memGb > 0 && memGb <= 4)
+
+  const capabilities = {
+    hasColorBufferFloat,
+    hasColorBufferHalfFloat,
+    hasFloatRt,
+    maxSamples,
+    renderer,
+    isCoarse,
+    cores,
+    memGb,
+    lowResources,
+  }
+
+  if (tierOverride !== null) {
+    return { tier: tierOverride, capabilities }
+  }
+
+  if (!hasFloatRt || maxSamples < 2) {
+    return { tier: QUALITY_TIER_LOW, capabilities }
+  }
+
+  const r = renderer.toLowerCase()
+
+  // Software renderers, budget mobile GPUs, and legacy low-end iGPUs -> Low
+  const isLowRenderer =
+    r.includes('swiftshader') ||
+    r.includes('llvmpipe') ||
+    r.includes('software') ||
+    r.includes('microsoft basic render') ||
+    r.includes('powervr') ||
+    /mali-(?:g5|g6|t|4)/.test(r) ||
+    /adreno(?:\s*\(tm\))?\s*(?:5\d\d|61\d)/.test(r) ||
+    r.includes('vivante') ||
+    r.includes('videocore') ||
+    /intel.*hd graphics\s*(?:4\d\d|5\d\d|60\d)/.test(r) ||
+    /uhd graphics\s*60[05]/.test(r)
+
+  if (isLowRenderer || (isCoarse && lowResources)) {
+    return { tier: QUALITY_TIER_LOW, capabilities }
+  }
+
+  // Discrete desktop/workstation GPUs & Apple M-Pro/Max/Ultra/M4 -> High
+  const isHighRenderer =
+    r.includes('nvidia') ||
+    r.includes('geforce') ||
+    /\b(?:rtx|gtx|quadro)\b/.test(r) ||
+    /radeon\s*(?:rx|pro)\b/.test(r) ||
+    r.includes('firepro') ||
+    /intel.*arc\s*[ab]\d/.test(r) ||
+    /apple m[1-3]\s*(?:pro|max|ultra)/.test(r) ||
+    /apple m4/.test(r)
+
+  if (isHighRenderer) {
+    return {
+      tier: maxSamples >= 4 ? QUALITY_TIER_HIGH : QUALITY_TIER_BALANCED,
+      capabilities,
+    }
+  }
+
+  // Integrated desktop iGPUs & mid/high mobile GPUs -> Balanced
+  const isBalancedRenderer =
+    r.includes('intel') ||
+    r.includes('iris') ||
+    r.includes('uhd') ||
+    r.includes('radeon') ||
+    r.includes('vega') ||
+    r.includes('apple m') ||
+    r.includes('apple gpu') ||
+    r.includes('adreno') ||
+    r.includes('mali') ||
+    r.includes('immortalis') ||
+    r.includes('xclipse')
+
+  if (isBalancedRenderer || isCoarse) {
+    return { tier: QUALITY_TIER_BALANCED, capabilities }
+  }
+
+  return {
+    tier: !lowResources && maxSamples >= 4 ? QUALITY_TIER_HIGH : QUALITY_TIER_BALANCED,
+    capabilities,
+  }
+}
+
+function getTierProfile(tier, capabilities) {
+  if (tier === QUALITY_TIER_LOW) {
+    return {
+      name: 'low',
+      desiredSamples: 0,
+      dprCap: capabilities.isCoarse && capabilities.lowResources ? 1.0 : 1.15,
+      renderScale: 1.0,
+      anisoCap: 1,
+      preferCompactColor: true,
+      compactPostFx: true,
+    }
+  }
+  if (tier === QUALITY_TIER_BALANCED) {
+    return {
+      name: 'balanced',
+      desiredSamples: 2,
+      dprCap: 1.5,
+      renderScale: 0.85,
+      anisoCap: 2,
+      preferCompactColor: true,
+      compactPostFx: true,
+    }
+  }
+  return {
+    name: 'high',
+    desiredSamples: 4,
+    dprCap: 2.0,
+    renderScale: 1.0,
+    anisoCap: 4,
+    preferCompactColor: false,
+    compactPostFx: false,
+  }
+}
+
+function createFrameStepDownMonitor({ enabled, initialTier, onStepDown }) {
+  const WARMUP_FRAMES = 45
+  const WINDOW_SIZE = 96
+  const BUDGET_MEAN_MS = 22.5
+  const OVER_BUDGET_FRAME_MS = 20.0
+  const OVER_BUDGET_MIN_RATIO = 0.6
+  const SPIKE_IGNORE_MS = 120.0
+
+  const samples = new Float32Array(WINDOW_SIZE)
+  let warmupCount = 0
+  let cursor = 0
+  let filled = 0
+  let sumMs = 0
+  let overBudgetCount = 0
+  let currentTier = initialTier
+  let done = !enabled || initialTier >= QUALITY_TIER_LOW
+  let skipNextFrame = false
+
+  return {
+    resetGap() {
+      skipNextFrame = true
+    },
+    recordFrame(rawDtMs, isHidden) {
+      if (done) return
+      if (isHidden) {
+        skipNextFrame = true
+        return
+      }
+      if (skipNextFrame) {
+        skipNextFrame = false
+        return
+      }
+      if (!Number.isFinite(rawDtMs) || rawDtMs <= 0 || rawDtMs > SPIKE_IGNORE_MS) {
+        return
+      }
+      if (warmupCount < WARMUP_FRAMES) {
+        warmupCount++
+        return
+      }
+
+      if (filled === WINDOW_SIZE) {
+        const old = samples[cursor]
+        sumMs -= old
+        if (old > OVER_BUDGET_FRAME_MS) overBudgetCount--
+      } else {
+        filled++
+      }
+
+      samples[cursor] = rawDtMs
+      sumMs += rawDtMs
+      if (rawDtMs > OVER_BUDGET_FRAME_MS) overBudgetCount++
+      cursor = (cursor + 1) % WINDOW_SIZE
+
+      if (filled === WINDOW_SIZE) {
+        const meanMs = sumMs / WINDOW_SIZE
+        const overRatio = overBudgetCount / WINDOW_SIZE
+        if (meanMs > BUDGET_MEAN_MS && overRatio >= OVER_BUDGET_MIN_RATIO) {
+          done = true
+          const nextTier = Math.min(QUALITY_TIER_LOW, currentTier + 1)
+          if (nextTier !== currentTier) {
+            currentTier = nextTier
+            onStepDown(nextTier)
+          }
+        }
+      }
+    },
+  }
+}
+
+function yieldToMain() {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function parseManifestFromU32(mU32) {
+  const manifest = {
+    magic: mU32[0] >>> 0,
+    version: mU32[1] >>> 0,
+    atlasPtr: mU32[2] >>> 0,
+    atlasWidth: mU32[3] >>> 0,
+    atlasHeight: mU32[4] >>> 0,
+    atlasByteLen: mU32[5] >>> 0,
+    gradPtr: mU32[6] >>> 0,
+    gradWidth: mU32[7] >>> 0,
+    gradHeight: mU32[8] >>> 0,
+    gradByteLen: mU32[9] >>> 0,
+    weavePtr: mU32[10] >>> 0,
+    weaveWidth: mU32[11] >>> 0,
+    weaveHeight: mU32[12] >>> 0,
+    weaveByteLen: mU32[13] >>> 0,
+    stripVertsPtr: mU32[14] >>> 0,
+    stripVertexCount: mU32[15] >>> 0,
+    stripVertexStrideBytes: mU32[16] >>> 0,
+    stripIndicesPtr: mU32[17] >>> 0,
+    stripIndexCount: mU32[18] >>> 0,
+    stripLodVertsPtr: mU32[19] >>> 0,
+    stripLodVertexCount: mU32[20] >>> 0,
+    stripLodIndicesPtr: mU32[21] >>> 0,
+    stripLodIndexCount: mU32[22] >>> 0,
+    strokesPtr: mU32[23] >>> 0,
+    totalStrokeCount: mU32[24] >>> 0,
+    strokeStrideBytes: mU32[25] >>> 0,
+    dynamicStrokesPtr: mU32[26] >>> 0,
+    maxDynamicStrokes: mU32[27] >>> 0,
+    registeredBatchCount: mU32[28] >>> 0,
+    qualityTier: mU32[29] >>> 0,
+    initialStyleId: mU32[30] >>> 0,
+  }
+  if (manifest.magic !== ABI_MAGIC || manifest.version !== ABI_VERSION) {
+    throw new Error(
+      `Invalid InitManifest header: magic=0x${manifest.magic.toString(16)}, version=${manifest.version}`
+    )
+  }
+  return manifest
+}
+
+// ============================================================================
 // WebGL2 Helpers
 // ============================================================================
 
-function compileShader(gl, type, source) {
-  const shader = gl.createShader(type)
-  gl.shaderSource(shader, source)
-  gl.compileShader(shader)
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(shader) || 'unknown shader error'
-    gl.deleteShader(shader)
-    throw new Error(`Shader compile failed: ${log}`)
-  }
-  return shader
-}
+function startProgramLink(gl, vertSrc, fragSrc, uniformNames) {
+  const vs = gl.createShader(gl.VERTEX_SHADER)
+  gl.shaderSource(vs, vertSrc)
+  gl.compileShader(vs)
 
-function createProgram(gl, vertSrc, fragSrc, uniformNames) {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc)
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc)
+  const fs = gl.createShader(gl.FRAGMENT_SHADER)
+  gl.shaderSource(fs, fragSrc)
+  gl.compileShader(fs)
+
   const prog = gl.createProgram()
   gl.attachShader(prog, vs)
   gl.attachShader(prog, fs)
   gl.linkProgram(prog)
+  return { prog, vs, fs, uniformNames }
+}
+
+function finishProgramLink(gl, pending) {
+  const { prog, vs, fs, uniformNames } = pending
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const vsOk = gl.getShaderParameter(vs, gl.COMPILE_STATUS)
+    const fsOk = gl.getShaderParameter(fs, gl.COMPILE_STATUS)
+    const log = !vsOk
+      ? `Vertex shader compile failed: ${gl.getShaderInfoLog(vs) || 'unknown'}`
+      : !fsOk
+        ? `Fragment shader compile failed: ${gl.getShaderInfoLog(fs) || 'unknown'}`
+        : `Program link failed: ${gl.getProgramInfoLog(prog) || 'unknown'}`
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
+    gl.deleteProgram(prog)
+    throw new Error(log)
+  }
   gl.deleteShader(vs)
   gl.deleteShader(fs)
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(prog) || 'unknown link error'
-    gl.deleteProgram(prog)
-    throw new Error(`Program link failed: ${log}`)
-  }
   const u = Object.create(null)
   for (const name of uniformNames) {
     u[name] = gl.getUniformLocation(prog, name)
@@ -1029,19 +1360,19 @@ function createProgram(gl, vertSrc, fragSrc, uniformNames) {
   return { prog, u }
 }
 
-function createColorTexture(gl, width, height, internalFormat, texType) {
+function createColorTexture(gl, width, height, fmt) {
   const tex = gl.createTexture()
   gl.bindTexture(gl.TEXTURE_2D, tex)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, gl.RGBA, texType, null)
+  gl.texImage2D(gl.TEXTURE_2D, 0, fmt.internalFormat, width, height, 0, fmt.format, fmt.type, null)
   return tex
 }
 
-function createSingleTargetFbo(gl, width, height, internalFormat, texType) {
-  const tex = createColorTexture(gl, width, height, internalFormat, texType)
+function createSingleTargetFbo(gl, width, height, fmt) {
+  const tex = createColorTexture(gl, width, height, fmt)
   const fbo = gl.createFramebuffer()
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
@@ -1086,7 +1417,7 @@ function selectSupportedSamples(gl, internalFormat, desiredMax) {
   return Math.min(desiredMax, maxSamples)
 }
 
-function createRenderTargets(gl, width, height, hasFloatRt) {
+function createRenderTargets(gl, width, height, capabilities, profile) {
   const w = Math.max(2, width | 0)
   const h = Math.max(2, height | 0)
   const qw = Math.max(2, Math.floor(w / 4))
@@ -1094,91 +1425,168 @@ function createRenderTargets(gl, width, height, hasFloatRt) {
   const tw = Math.max(2, Math.floor(w / 12))
   const th = Math.max(2, Math.floor(h / 12))
 
-  const internalFormat = hasFloatRt ? gl.RGBA16F : gl.RGBA8
-  const texType = hasFloatRt ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE
+  const FMT_RGBA16F = {
+    internalFormat: gl.RGBA16F,
+    format: gl.RGBA,
+    type: gl.HALF_FLOAT,
+    hasAlpha: true,
+  }
+  const FMT_R11F_G11F_B10F = {
+    internalFormat: gl.R11F_G11F_B10F,
+    format: gl.RGB,
+    type: gl.UNSIGNED_INT_10F_11F_11F_REV,
+    hasAlpha: false,
+  }
+  const FMT_RGBA8 = {
+    internalFormat: gl.RGBA8,
+    format: gl.RGBA,
+    type: gl.UNSIGNED_BYTE,
+    hasAlpha: true,
+  }
 
-  let samples = selectSupportedSamples(gl, internalFormat, 4)
+  // gAux encodes paintHeight in [0..2], logDepth, and negative gAux.b = -1.0 pass-through flag:
+  // keep RGBA16F whenever float RT is supported so pass-through quads & relief never clamp/break.
+  const auxFmt = capabilities.hasFloatRt ? FMT_RGBA16F : FMT_RGBA8
 
-  const colorTex = createColorTexture(gl, w, h, internalFormat, texType)
-  const auxTex = createColorTexture(gl, w, h, internalFormat, texType)
+  // Candidate color formats tried in preference order with full FBO completeness verification.
+  const colorCandidates = []
+  if (profile.preferCompactColor) {
+    if (capabilities.hasColorBufferFloat) colorCandidates.push(FMT_R11F_G11F_B10F)
+    if (capabilities.hasFloatRt) colorCandidates.push(FMT_RGBA16F)
+    colorCandidates.push(FMT_RGBA8)
+  } else {
+    if (capabilities.hasFloatRt) colorCandidates.push(FMT_RGBA16F)
+    colorCandidates.push(FMT_RGBA8)
+  }
 
-  let msaaFbo = null
-  let colorRb = null
-  let auxRb = null
-  let depthRb = null
-  let resolveColorFbo = null
-  let resolveAuxFbo = null
-  let singleMrtFbo = null
+  // Post-FX targets require an alpha channel (BLOOM_EXTRACT_FRAG packs shaftEnergy * 0.5 into .a)
+  const postFmt = !profile.compactPostFx && capabilities.hasFloatRt ? FMT_RGBA16F : FMT_RGBA8
 
-  if (samples > 0) {
-    msaaFbo = gl.createFramebuffer()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo)
+  let chosen = null
+  for (const colorFmt of colorCandidates) {
+    const colorTex = createColorTexture(gl, w, h, colorFmt)
+    const auxTex = createColorTexture(gl, w, h, auxFmt)
 
-    colorRb = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, colorRb)
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, w, h)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRb)
+    let samples = 0
+    if (profile.desiredSamples > 0) {
+      const sCol = selectSupportedSamples(gl, colorFmt.internalFormat, profile.desiredSamples)
+      const sAux = selectSupportedSamples(gl, auxFmt.internalFormat, profile.desiredSamples)
+      samples = Math.min(sCol, sAux)
+    }
 
-    auxRb = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, auxRb)
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, w, h)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, auxRb)
+    let msaaFbo = null
+    let colorRb = null
+    let auxRb = null
+    let depthRb = null
+    let resolveColorFbo = null
+    let resolveAuxFbo = null
+    let singleMrtFbo = null
 
-    depthRb = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
+    if (samples > 0) {
+      msaaFbo = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo)
 
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+      colorRb = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, colorRb)
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, colorFmt.internalFormat, w, h)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRb)
 
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
-    if (status === gl.FRAMEBUFFER_COMPLETE) {
-      resolveColorFbo = gl.createFramebuffer()
-      gl.bindFramebuffer(gl.FRAMEBUFFER, resolveColorFbo)
+      auxRb = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, auxRb)
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, auxFmt.internalFormat, w, h)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, auxRb)
+
+      depthRb = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
+
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+
+      const msaaOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+      let resolveOk = false
+      if (msaaOk) {
+        resolveColorFbo = gl.createFramebuffer()
+        gl.bindFramebuffer(gl.FRAMEBUFFER, resolveColorFbo)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
+        const rcOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+
+        resolveAuxFbo = gl.createFramebuffer()
+        gl.bindFramebuffer(gl.FRAMEBUFFER, resolveAuxFbo)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, auxTex, 0)
+        const raOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+        resolveOk = rcOk && raOk
+      }
+
+      if (!msaaOk || !resolveOk) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+        gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+        if (resolveColorFbo) gl.deleteFramebuffer(resolveColorFbo)
+        if (resolveAuxFbo) gl.deleteFramebuffer(resolveAuxFbo)
+        gl.deleteFramebuffer(msaaFbo)
+        gl.deleteRenderbuffer(colorRb)
+        gl.deleteRenderbuffer(auxRb)
+        gl.deleteRenderbuffer(depthRb)
+        msaaFbo = null
+        resolveColorFbo = null
+        resolveAuxFbo = null
+        colorRb = null
+        auxRb = null
+        depthRb = null
+        samples = 0
+      }
+    }
+
+    if (samples === 0) {
+      singleMrtFbo = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, singleMrtFbo)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, auxTex, 0)
 
-      resolveAuxFbo = gl.createFramebuffer()
-      gl.bindFramebuffer(gl.FRAMEBUFFER, resolveAuxFbo)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, auxTex, 0)
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-      gl.deleteFramebuffer(msaaFbo)
-      gl.deleteRenderbuffer(colorRb)
-      gl.deleteRenderbuffer(auxRb)
-      gl.deleteRenderbuffer(depthRb)
-      msaaFbo = null
-      colorRb = null
-      auxRb = null
-      depthRb = null
-      samples = 0
+      depthRb = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
+
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+
+      const singleOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+      if (!singleOk) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+        gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+        gl.deleteFramebuffer(singleMrtFbo)
+        gl.deleteRenderbuffer(depthRb)
+        gl.deleteTexture(colorTex)
+        gl.deleteTexture(auxTex)
+        continue
+      }
     }
+
+    chosen = {
+      samples,
+      colorHasAlpha: colorFmt.hasAlpha,
+      msaaFbo,
+      singleMrtFbo,
+      colorRb,
+      auxRb,
+      depthRb,
+      resolveColorFbo,
+      resolveAuxFbo,
+      colorTex,
+      auxTex,
+    }
+    break
   }
 
-  if (samples === 0) {
-    singleMrtFbo = gl.createFramebuffer()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, singleMrtFbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, auxTex, 0)
-
-    depthRb = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
-
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
-
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      throw new Error(`MRT framebuffer incomplete: 0x${status.toString(16)}`)
-    }
+  if (!chosen) {
+    throw new Error('Failed to create complete MRT framebuffer for any supported WebGL2 format')
   }
 
-  const bloomQuarterA = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
-  const bloomQuarterB = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
-  const bloomTwelfthA = createSingleTargetFbo(gl, tw, th, internalFormat, texType)
-  const bloomTwelfthB = createSingleTargetFbo(gl, tw, th, internalFormat, texType)
-  const rayTarget = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
+  const bloomQuarterA = createSingleTargetFbo(gl, qw, qh, postFmt)
+  const bloomQuarterB = createSingleTargetFbo(gl, qw, qh, postFmt)
+  const bloomTwelfthA = createSingleTargetFbo(gl, tw, th, postFmt)
+  const bloomTwelfthB = createSingleTargetFbo(gl, tw, th, postFmt)
+  const rayTarget = createSingleTargetFbo(gl, qw, qh, postFmt)
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, null)
   gl.bindRenderbuffer(gl.RENDERBUFFER, null)
@@ -1190,16 +1598,17 @@ function createRenderTargets(gl, width, height, hasFloatRt) {
     qh,
     tw,
     th,
-    samples,
-    msaaFbo,
-    singleMrtFbo,
-    colorRb,
-    auxRb,
-    depthRb,
-    resolveColorFbo,
-    resolveAuxFbo,
-    colorTex,
-    auxTex,
+    samples: chosen.samples,
+    colorHasAlpha: chosen.colorHasAlpha,
+    msaaFbo: chosen.msaaFbo,
+    singleMrtFbo: chosen.singleMrtFbo,
+    colorRb: chosen.colorRb,
+    auxRb: chosen.auxRb,
+    depthRb: chosen.depthRb,
+    resolveColorFbo: chosen.resolveColorFbo,
+    resolveAuxFbo: chosen.resolveAuxFbo,
+    colorTex: chosen.colorTex,
+    auxTex: chosen.auxTex,
     bloomQuarterA,
     bloomQuarterB,
     bloomTwelfthA,
@@ -1274,15 +1683,121 @@ function createMemoryViews(memory) {
 }
 
 // ============================================================================
-// Main Bootstrap & Render Loop
+// Off-Main-Thread Worker Boot + Transparent Synchronous Fallback
 // ============================================================================
 
-async function boot() {
-  const canvas = document.getElementById('painted-canvas')
-  if (!canvas) throw new Error('Missing #painted-canvas element')
+async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
+  if (typeof Worker === 'undefined') {
+    throw new Error('Web Workers unavailable')
+  }
 
-  // 1. Instantiate Blood WASM module with empty imports
-  const wasmResp = await fetch('./painted_ignition.wasm')
+  const workerUrl = new URL('./worker.js', import.meta.url)
+  const worker = new Worker(workerUrl)
+
+  const initMsg = await new Promise((resolve, reject) => {
+    const onMessage = (event) => {
+      const msg = event.data
+      if (!msg || typeof msg.type !== 'string') return
+      if (msg.type === 'init-complete') {
+        cleanup()
+        resolve(msg)
+      } else if (msg.type === 'init-error') {
+        cleanup()
+        reject(new Error(msg.message || 'Worker init failed'))
+      }
+    }
+    const onError = (err) => {
+      cleanup()
+      reject(new Error(err && err.message ? err.message : 'Worker runtime error'))
+    }
+    const cleanup = () => {
+      worker.removeEventListener('message', onMessage)
+      worker.removeEventListener('error', onError)
+    }
+    worker.addEventListener('message', onMessage)
+    worker.addEventListener('error', onError)
+    worker.postMessage({
+      type: 'init',
+      wasmUrl,
+      qualityTier,
+      initialStyleId,
+    })
+  })
+
+  // Instantiate already-compiled WebAssembly.Module synchronously/instantly on main thread
+  let instance
+  if (initMsg.wasmModule) {
+    instance = await WebAssembly.instantiate(initMsg.wasmModule, {})
+  } else if (initMsg.wasmBytes) {
+    instance = (await WebAssembly.instantiate(initMsg.wasmBytes, {})).instance
+  } else {
+    throw new Error('Worker init-complete missing wasmModule/wasmBytes')
+  }
+
+  const exports = instance.exports
+  if (typeof exports.__wasm_call_ctors === 'function') {
+    exports.__wasm_call_ctors()
+  }
+
+  const memory = exports.memory
+  const mem = createMemoryViews(memory)
+
+  const engineBytes = exports.ignition_engine_bytes() >>> 0
+  const inputBytes = exports.ignition_input_bytes() >>> 0
+  const planBytes = exports.ignition_plan_bytes() >>> 0
+  const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
+
+  if (engineBytes !== initMsg.engineBuffer.byteLength) {
+    throw new Error(
+      `EngineState byte mismatch: main=${engineBytes}, worker=${initMsg.engineBuffer.byteLength}`
+    )
+  }
+
+  const alloc = (bytes) => {
+    const ptr = exports.blood_alloc(bytes, 16) >>> 0
+    if (ptr === 0) throw new Error(`blood_alloc(${bytes}, 16) failed`)
+    return ptr
+  }
+
+  // Only steady-state runtime buffers live in main-thread WASM linear memory (~105 KB total!)
+  const enginePtr = alloc(engineBytes)
+  const inputPtr = alloc(inputBytes)
+  const planPtr = alloc(planBytes)
+  const dynamicStrokesPtr = alloc(dynamicStrokesBytes)
+
+  mem.subU8(enginePtr, engineBytes).set(new Uint8Array(initMsg.engineBuffer))
+
+  const manifest = parseManifestFromU32(new Uint32Array(initMsg.manifestBuffer, 0, MANIFEST_WORDS))
+  manifest.dynamicStrokesPtr = dynamicStrokesPtr
+  const staticSliceFirsts = new Uint32Array(initMsg.staticSliceFirstsBuffer)
+
+  return {
+    bootMode: 'worker',
+    worker,
+    exports,
+    memory,
+    mem,
+    enginePtr,
+    inputPtr,
+    planPtr,
+    dynamicStrokesPtr,
+    manifest,
+    staticSliceFirsts,
+    assets: {
+      atlasU8: new Uint8Array(initMsg.atlasBuffer),
+      gradU8: new Uint8Array(initMsg.gradBuffer),
+      weaveU8: new Uint8Array(initMsg.weaveBuffer),
+      stripVertsU8: new Uint8Array(initMsg.stripVertsBuffer),
+      stripIndicesU8: new Uint8Array(initMsg.stripIndicesBuffer),
+      stripLodVertsU8: new Uint8Array(initMsg.stripLodVertsBuffer),
+      stripLodIndicesU8: new Uint8Array(initMsg.stripLodIndicesBuffer),
+      strokesU8: new Uint8Array(initMsg.strokesBuffer),
+    },
+  }
+}
+
+async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
+  const wasmResp = await fetch(wasmUrl)
   if (!wasmResp.ok) {
     throw new Error(`Failed to fetch painted_ignition.wasm (${wasmResp.status})`)
   }
@@ -1313,11 +1828,14 @@ async function boot() {
   const inputBytes = exports.ignition_input_bytes() >>> 0
   const planBytes = exports.ignition_plan_bytes() >>> 0
   const ptrsBytes = exports.ignition_buffer_ptrs_bytes() >>> 0
-  const gradBytes = exports.ignition_grad_bytes() >>> 0
   const stripLodVertsBytes = exports.ignition_strip_lod_verts_bytes() >>> 0
   const stripLodIndicesBytes = exports.ignition_strip_lod_indices_bytes() >>> 0
   const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
   const maxStrokes = exports.ignition_max_strokes() >>> 0
+
+  const isLow = qualityTier === QUALITY_TIER_LOW
+  const atlasAllocBytes = isLow ? ATLAS_LOW_BYTE_LEN : ATLAS_BYTE_LEN
+  const gradAllocBytes = isLow ? GRAD_LOW_BYTE_LEN : GRAD_BYTE_LEN
 
   const alloc = (bytes) => {
     const ptr = exports.blood_alloc(bytes, 16) >>> 0
@@ -1330,8 +1848,8 @@ async function boot() {
   const inputPtr = alloc(inputBytes)
   const planPtr = alloc(planBytes)
   const ptrsPtr = alloc(ptrsBytes)
-  const atlasPtr = alloc(ATLAS_BYTE_LEN)
-  const gradPtr = alloc(gradBytes)
+  const atlasPtr = alloc(atlasAllocBytes)
+  const gradPtr = alloc(gradAllocBytes)
   const weavePtr = alloc(WEAVE_BYTE_LEN)
   const stripVertsPtr = alloc(STRIP_VERTICES_FLOAT_LEN * 4)
   const stripIndicesPtr = alloc(160) // 72 * 2 = 144 bytes, 16-byte aligned
@@ -1351,18 +1869,17 @@ async function boot() {
   ptrsView[6] = stripLodIndicesPtr
   ptrsView[7] = strokesPtr
   ptrsView[8] = dynamicStrokesPtr
-  ptrsView[9] = QUALITY_TIER_HIGH
-  ptrsView[10] = 0
+  ptrsView[9] = qualityTier
+  ptrsView[10] = initialStyleId
   ptrsView[11] = 0
 
-  // Initialize Blood engine: populates atlas, RG8 grad, weave, 6x2 + 2x1 strip meshes, stroke cloud, and manifest
   const initOk = exports.ignition_init(
     enginePtr,
     manifestPtr,
     atlasPtr,
-    ATLAS_BYTE_LEN,
+    atlasAllocBytes,
     gradPtr,
-    gradBytes,
+    gradAllocBytes,
     weavePtr,
     WEAVE_BYTE_LEN,
     stripVertsPtr,
@@ -1381,48 +1898,57 @@ async function boot() {
     throw new Error('ignition_init failed')
   }
 
-  const mU32 = mem.subU32(manifestPtr, MANIFEST_WORDS)
-  const manifest = {
-    magic: mU32[0] >>> 0,
-    version: mU32[1] >>> 0,
-    atlasPtr: mU32[2] >>> 0,
-    atlasWidth: mU32[3] >>> 0,
-    atlasHeight: mU32[4] >>> 0,
-    atlasByteLen: mU32[5] >>> 0,
-    gradPtr: mU32[6] >>> 0,
-    gradWidth: mU32[7] >>> 0,
-    gradHeight: mU32[8] >>> 0,
-    gradByteLen: mU32[9] >>> 0,
-    weavePtr: mU32[10] >>> 0,
-    weaveWidth: mU32[11] >>> 0,
-    weaveHeight: mU32[12] >>> 0,
-    weaveByteLen: mU32[13] >>> 0,
-    stripVertsPtr: mU32[14] >>> 0,
-    stripVertexCount: mU32[15] >>> 0,
-    stripVertexStrideBytes: mU32[16] >>> 0,
-    stripIndicesPtr: mU32[17] >>> 0,
-    stripIndexCount: mU32[18] >>> 0,
-    stripLodVertsPtr: mU32[19] >>> 0,
-    stripLodVertexCount: mU32[20] >>> 0,
-    stripLodIndicesPtr: mU32[21] >>> 0,
-    stripLodIndexCount: mU32[22] >>> 0,
-    strokesPtr: mU32[23] >>> 0,
-    totalStrokeCount: mU32[24] >>> 0,
-    strokeStrideBytes: mU32[25] >>> 0,
-    dynamicStrokesPtr: mU32[26] >>> 0,
-    maxDynamicStrokes: mU32[27] >>> 0,
-    registeredBatchCount: mU32[28] >>> 0,
-    qualityTier: mU32[29] >>> 0,
-    initialStyleId: mU32[30] >>> 0,
+  const manifest = parseManifestFromU32(mem.subU32(manifestPtr, MANIFEST_WORDS))
+  const staticSliceFirsts = new Uint32Array(manifest.registeredBatchCount)
+  for (let i = 0; i < manifest.registeredBatchCount; i++) {
+    staticSliceFirsts[i] = exports.ignition_registered_slice_first(enginePtr, i) >>> 0
   }
 
-  if (manifest.magic !== ABI_MAGIC || manifest.version !== ABI_VERSION) {
-    throw new Error(
-      `Invalid InitManifest header: magic=0x${manifest.magic.toString(16)}, version=${manifest.version}`
-    )
-  }
+  const strokesByteLen = Math.max(
+    STROKE_STRIDE_BYTES,
+    manifest.totalStrokeCount * manifest.strokeStrideBytes
+  )
 
-  // 2. WebGL2 context & extensions
+  return {
+    bootMode: 'sync',
+    worker: null,
+    exports,
+    memory,
+    mem,
+    enginePtr,
+    inputPtr,
+    planPtr,
+    dynamicStrokesPtr,
+    manifest,
+    staticSliceFirsts,
+    assets: {
+      atlasU8: mem.subU8(manifest.atlasPtr, manifest.atlasByteLen),
+      gradU8: mem.subU8(manifest.gradPtr, manifest.gradByteLen),
+      weaveU8: mem.subU8(manifest.weavePtr, manifest.weaveByteLen),
+      stripVertsU8: mem.subU8(
+        manifest.stripVertsPtr,
+        manifest.stripVertexCount * manifest.stripVertexStrideBytes
+      ),
+      stripIndicesU8: mem.subU8(manifest.stripIndicesPtr, manifest.stripIndexCount * 2),
+      stripLodVertsU8: mem.subU8(
+        manifest.stripLodVertsPtr,
+        manifest.stripLodVertexCount * manifest.stripVertexStrideBytes
+      ),
+      stripLodIndicesU8: mem.subU8(manifest.stripLodIndicesPtr, manifest.stripLodIndexCount * 2),
+      strokesU8: mem.subU8(manifest.strokesPtr, strokesByteLen),
+    },
+  }
+}
+
+// ============================================================================
+// Main Bootstrap & Render Loop
+// ============================================================================
+
+async function boot() {
+  const canvas = document.getElementById('painted-canvas')
+  if (!canvas) throw new Error('Missing #painted-canvas element')
+
+  // 1. Acquire WebGL2 context & classify hardware quality tier (zero HUD chrome)
   const gl = canvas.getContext('webgl2', {
     antialias: false,
     alpha: false,
@@ -1433,12 +1959,31 @@ async function boot() {
   if (!gl) throw new Error('WebGL2 is not supported in this browser')
   gl.depthFunc(gl.LEQUAL)
 
-  const hasFloatRt =
-    Boolean(gl.getExtension('EXT_color_buffer_float')) ||
-    Boolean(gl.getExtension('EXT_color_buffer_half_float'))
+  const query = parseBootQueryParams()
+  const { tier: initialTier, capabilities } = classifyHardwareTier(gl, query.tierOverride)
+  let activeTier = initialTier
+  let activeProfile = getTierProfile(activeTier, capabilities)
+  let lastStyleId = query.initialStyleId
 
-  // 3. Compile shaders
-  const strokeProg = createProgram(gl, STROKE_CLOUD_VERTEX, STROKE_CLOUD_FRAGMENT, [
+  canvas.dataset.tier = activeProfile.name
+  canvas.dataset.style = STYLE_NAMES[lastStyleId] || 'impasto'
+
+  // 2. Kick off off-main-thread WASM compile + ignition_init immediately in Web Worker
+  const wasmUrl = new URL('./painted_ignition.wasm', import.meta.url).href
+  let workerBootPromise = null
+  if (!query.disableWorker && typeof Worker !== 'undefined') {
+    workerBootPromise = bootWasmViaWorker(wasmUrl, activeTier, query.initialStyleId).catch(
+      (workerErr) => {
+        console.warn('[Painted Ignition] Worker boot fallback to sync:', workerErr)
+        return null
+      }
+    )
+  }
+
+  // 3. Kick off asynchronous GLSL ES 3.00 shader compilation & linking on the GPU process
+  // while the Web Worker runs WASM compile + ignition_init in parallel (zero sync stall!).
+  await yieldToMain()
+  const pendingStrokeProg = startProgramLink(gl, STROKE_CLOUD_VERTEX, STROKE_CLOUD_FRAGMENT, [
     'modelMatrix',
     'viewMatrix',
     'projectionMatrix',
@@ -1489,24 +2034,23 @@ async function boot() {
     'uPortalCamZ',
     'uSkyPortalMode',
   ])
-
-  const extractProg = createProgram(gl, FULLSCREEN_VERT, BLOOM_EXTRACT_FRAG, [
+  const pendingExtractProg = startProgramLink(gl, FULLSCREEN_VERT, BLOOM_EXTRACT_FRAG, [
     'tColor',
     'tAux',
     'uThreshold',
   ])
-
-  const blurProg = createProgram(gl, FULLSCREEN_VERT, GAUSSIAN_BLUR_FRAG, ['tInput', 'uTexelStep'])
-
-  const rayProg = createProgram(gl, FULLSCREEN_VERT, LIGHT_SHAFTS_FRAG, [
+  const pendingBlurProg = startProgramLink(gl, FULLSCREEN_VERT, GAUSSIAN_BLUR_FRAG, [
+    'tInput',
+    'uTexelStep',
+  ])
+  const pendingRayProg = startProgramLink(gl, FULLSCREEN_VERT, LIGHT_SHAFTS_FRAG, [
     'tExtract',
     'uLightScreenPos',
     'uRayColor',
     'uRayActive',
     'uRayStepCount',
   ])
-
-  const compositeProg = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, [
+  const pendingCompositeProg = startProgramLink(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, [
     'tColor',
     'tAux',
     'tWeave',
@@ -1527,13 +2071,26 @@ async function boot() {
     'uSaturation',
     'uExposure',
     'uWarmPaper',
+    'uColorHasAlpha',
   ])
 
-  // Bind fixed sampler units & constant uniforms once per program
+  // Await Worker boot result (overlapping GPU shader compile/link!) or fall back cleanly to sync
+  let bootData = workerBootPromise ? await workerBootPromise : null
+  if (!bootData) {
+    bootData = await bootWasmSync(wasmUrl, activeTier, query.initialStyleId)
+  }
+
+  // Finalize linked programs (already compiled in background during Worker init)
+  const strokeProg = finishProgramLink(gl, pendingStrokeProg)
+  const extractProg = finishProgramLink(gl, pendingExtractProg)
+  const blurProg = finishProgramLink(gl, pendingBlurProg)
+  const rayProg = finishProgramLink(gl, pendingRayProg)
+  const compositeProg = finishProgramLink(gl, pendingCompositeProg)
+
+  // Bind fixed sampler units once per program
   gl.useProgram(strokeProg.prog)
   gl.uniform1i(strokeProg.u.uBrush, 0)
   gl.uniform1i(strokeProg.u.uBrushGrad, 1)
-  gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
 
   gl.useProgram(extractProg.prog)
   gl.uniform1i(extractProg.u.tColor, 0)
@@ -1553,7 +2110,40 @@ async function boot() {
   gl.uniform1i(compositeProg.u.tBloomTwelfth, 4)
   gl.uniform1i(compositeProg.u.tRays, 5)
 
-  // 4. Zero-copy GPU uploads from WASM linear memory
+  const {
+    exports,
+    memory,
+    mem,
+    enginePtr,
+    inputPtr,
+    planPtr,
+    dynamicStrokesPtr,
+    manifest,
+    staticSliceFirsts,
+    assets,
+    worker,
+  } = bootData
+  void worker // Kept alive for Ticket 04 progressive Sanctuary slab streaming
+
+  canvas.dataset.bootMode = bootData.bootMode
+
+  gl.useProgram(strokeProg.prog)
+  gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
+
+  // 4. Zero-copy GPU uploads (yield between heavy uploads so main-thread tasks stay < 50 ms)
+  const extAniso =
+    gl.getExtension('EXT_texture_filter_anisotropic') ||
+    gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
+    gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
+  const maxAniso = extAniso ? gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1 : 1
+
+  function applyBrushAnisotropy(anisoCap) {
+    if (!extAniso) return
+    gl.bindTexture(gl.TEXTURE_2D, brushTex)
+    const level = Math.max(1, Math.min(anisoCap, maxAniso))
+    gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, level)
+  }
+
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
 
@@ -1572,16 +2162,13 @@ async function boot() {
     0,
     gl.RGBA,
     gl.UNSIGNED_BYTE,
-    mem.subU8(manifest.atlasPtr, manifest.atlasByteLen)
+    assets.atlasU8
   )
   gl.generateMipmap(gl.TEXTURE_2D)
-  const extAniso =
-    gl.getExtension('EXT_texture_filter_anisotropic') ||
-    gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
-    gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
-  if (extAniso) {
-    const maxAniso = gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1
-    gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, maxAniso))
+  applyBrushAnisotropy(activeProfile.anisoCap)
+
+  if (bootData.bootMode === 'worker') {
+    await yieldToMain()
   }
 
   // Half-resolution RG8 Brush Tip height-gradient texture (uBrushGrad)
@@ -1601,7 +2188,7 @@ async function boot() {
     0,
     gl.RG,
     gl.UNSIGNED_BYTE,
-    mem.subU8(manifest.gradPtr, manifest.gradByteLen)
+    assets.gradU8
   )
   gl.generateMipmap(gl.TEXTURE_2D)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
@@ -1621,58 +2208,35 @@ async function boot() {
     0,
     gl.RGBA,
     gl.UNSIGNED_BYTE,
-    mem.subU8(manifest.weavePtr, manifest.weaveByteLen)
+    assets.weaveU8
   )
   gl.generateMipmap(gl.TEXTURE_2D)
 
   const blackTex = createBlackPixelTexture(gl)
 
+  if (bootData.bootMode === 'worker') {
+    await yieldToMain()
+  }
+
   // Upload both 6x2 foreground and 2x1 distant/sky brushstroke strip geometries
   const stripVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, stripVbo)
-  gl.bufferData(
-    gl.ARRAY_BUFFER,
-    mem.subU8(manifest.stripVertsPtr, manifest.stripVertexCount * manifest.stripVertexStrideBytes),
-    gl.STATIC_DRAW
-  )
+  gl.bufferData(gl.ARRAY_BUFFER, assets.stripVertsU8, gl.STATIC_DRAW)
   const stripIbo = gl.createBuffer()
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripIbo)
-  gl.bufferData(
-    gl.ELEMENT_ARRAY_BUFFER,
-    mem.subU8(manifest.stripIndicesPtr, manifest.stripIndexCount * 2),
-    gl.STATIC_DRAW
-  )
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, assets.stripIndicesU8, gl.STATIC_DRAW)
 
   const stripLodVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, stripLodVbo)
-  gl.bufferData(
-    gl.ARRAY_BUFFER,
-    mem.subU8(
-      manifest.stripLodVertsPtr,
-      manifest.stripLodVertexCount * manifest.stripVertexStrideBytes
-    ),
-    gl.STATIC_DRAW
-  )
+  gl.bufferData(gl.ARRAY_BUFFER, assets.stripLodVertsU8, gl.STATIC_DRAW)
   const stripLodIbo = gl.createBuffer()
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripLodIbo)
-  gl.bufferData(
-    gl.ELEMENT_ARRAY_BUFFER,
-    mem.subU8(manifest.stripLodIndicesPtr, manifest.stripLodIndexCount * 2),
-    gl.STATIC_DRAW
-  )
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, assets.stripLodIndicesU8, gl.STATIC_DRAW)
 
   // Static procedural Stroke Cloud VBO + pre-allocated dynamic stroke VBO
   const strokesVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
-  const strokesByteLen = Math.max(
-    STROKE_STRIDE_BYTES,
-    manifest.totalStrokeCount * manifest.strokeStrideBytes
-  )
-  gl.bufferData(
-    gl.ARRAY_BUFFER,
-    mem.subU8(manifest.strokesPtr, strokesByteLen),
-    gl.STATIC_DRAW
-  )
+  gl.bufferData(gl.ARRAY_BUFFER, assets.strokesU8, gl.STATIC_DRAW)
 
   const dynamicStrokesVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, dynamicStrokesVbo)
@@ -1681,6 +2245,9 @@ async function boot() {
     manifest.maxDynamicStrokes * manifest.strokeStrideBytes,
     gl.DYNAMIC_DRAW
   )
+
+  // Release references to transferred ArrayBuffers immediately after GPU upload
+  bootData.assets = null
 
   const INSTANCE_ATTRS = [
     [2, 4, 0],
@@ -1749,9 +2316,8 @@ async function boot() {
   }
 
   // Pre-create dedicated 6x2 & 2x1 VAOs for all registered static slices + dynamic slice at boot
-  for (let i = 0; i < manifest.registeredBatchCount; i++) {
-    const firstStroke = exports.ignition_registered_slice_first(enginePtr, i) >>> 0
-    registerSliceVaos(false, firstStroke)
+  for (let i = 0; i < staticSliceFirsts.length; i++) {
+    registerSliceVaos(false, staticSliceFirsts[i] >>> 0)
   }
   registerSliceVaos(true, 0)
 
@@ -1809,8 +2375,9 @@ async function boot() {
     window.scrollTo(0, targetY)
   }
 
-  function resize() {
-    pixelRatio = Math.min(window.devicePixelRatio || 1, 2)
+  function resize(force = false) {
+    const rawDpr = window.devicePixelRatio || 1
+    pixelRatio = Math.min(rawDpr, activeProfile.dprCap) * activeProfile.renderScale
     viewportW = Math.max(1, window.innerWidth || canvas.clientWidth || 1280)
     viewportH = Math.max(1, window.innerHeight || canvas.clientHeight || 720)
     const fbW = Math.max(2, Math.floor(viewportW * pixelRatio))
@@ -1823,16 +2390,30 @@ async function boot() {
       window.scrollTo(0, targetY)
     }
 
-    if (targets && targets.w === fbW && targets.h === fbH) return
+    if (!force && targets && targets.w === fbW && targets.h === fbH) return
 
     canvas.width = fbW
     canvas.height = fbH
     disposeRenderTargets(gl, targets)
-    targets = createRenderTargets(gl, fbW, fbH, hasFloatRt)
+    targets = createRenderTargets(gl, fbW, fbH, capabilities, activeProfile)
+    canvas.dataset.samples = String(targets.samples)
   }
 
-  resize()
-  window.addEventListener('resize', resize)
+  resize(true)
+  window.addEventListener('resize', () => resize(false))
+
+  // Closed-loop rolling-window one-way step-down (strictly disabled whenever ?tier= is in URL)
+  const stepDownMonitor = createFrameStepDownMonitor({
+    enabled: !query.tierLockedByUrl,
+    initialTier: activeTier,
+    onStepDown(nextTier) {
+      activeTier = nextTier
+      activeProfile = getTierProfile(activeTier, capabilities)
+      canvas.dataset.tier = activeProfile.name
+      applyBrushAnisotropy(activeProfile.anisoCap)
+      resize(true)
+    },
+  })
 
   window.addEventListener(
     'scroll',
@@ -2005,6 +2586,7 @@ async function boot() {
   })
   window.addEventListener('blur', clearAllDragState)
   document.addEventListener('visibilitychange', () => {
+    stepDownMonitor.resetGap()
     if (document.hidden) clearAllDragState()
   })
 
@@ -2074,9 +2656,12 @@ async function boot() {
       prevTimeMs = nowMs - 16.6667
     }
     const timeSec = (nowMs - startTimeMs) * 0.001
-    const rawDt = (nowMs - prevTimeMs) * 0.001
+    const rawDtMs = nowMs - prevTimeMs
+    const rawDt = rawDtMs * 0.001
     const dtSec = Math.min(0.1, Math.max(0.001, rawDt))
     prevTimeMs = nowMs
+
+    stepDownMonitor.recordFrame(rawDtMs, document.hidden)
 
     // Write v2 FrameInput directly into WASM linear memory
     syncFrameViews()
@@ -2094,7 +2679,7 @@ async function boot() {
     inU32[11] = isDragging
     inU32[12] = guardFlags
     inU32[13] = pendingKeyAction
-    inU32[14] = QUALITY_TIER_HIGH
+    inU32[14] = activeTier
     inU32[15] = 0
     inU32[16] = 0
     inU32[17] = 0
@@ -2118,6 +2703,11 @@ async function boot() {
     syncFrameViews()
 
     const batchCount = Math.min(MAX_DRAW_BATCHES, pU32[PLAN_BATCH_COUNT_WORD] >>> 0)
+    const activeStyleId = pU32[PLAN_ACTIVE_STYLE_ID_WORD] >>> 0
+    if (activeStyleId !== lastStyleId) {
+      lastStyleId = activeStyleId
+      canvas.dataset.style = STYLE_NAMES[activeStyleId] || 'impasto'
+    }
     lastNavPhase = pU32[PLAN_NAV_PHASE_WORD] >>> 0
     const dynamicStrokeCount = Math.min(
       manifest.maxDynamicStrokes,
@@ -2129,7 +2719,7 @@ async function boot() {
       gl.bufferSubData(
         gl.ARRAY_BUFFER,
         0,
-        mem.subU8(manifest.dynamicStrokesPtr, dynamicStrokeCount * STROKE_STRIDE_BYTES)
+        mem.subU8(dynamicStrokesPtr, dynamicStrokeCount * STROKE_STRIDE_BYTES)
       )
     }
 
@@ -2424,6 +3014,7 @@ async function boot() {
     gl.uniform1f(cu.uExposure, pF32[164])
     gl.uniform1f(cu.uWarmPaper, pF32[165])
     gl.uniform2f(cu.uWeaveOffset, pF32[166], pF32[167])
+    gl.uniform1f(cu.uColorHasAlpha, targets.colorHasAlpha ? 1.0 : 0.0)
 
     gl.drawArrays(gl.TRIANGLES, 0, 3)
 

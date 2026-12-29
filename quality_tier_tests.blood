@@ -1,0 +1,365 @@
+namespace painted_ignition
+
+// Tests for Ticket 02: Hardware Quality Tiers (High / Balanced / Low),
+// compact 1024x512 Low-tier Brush Tip atlas & 512x256 RG8 gradient map,
+// deterministic ~30% Low-tier Painted Sky Dome reduction with 100% gap-free coverage,
+// initial_style_id (?style=) initialization, and zero-allocation steady-state frames across tiers.
+
+priv fn qt_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn qt_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+priv fn qt_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "compact 1024x512 Low-tier brush atlas and 512x256 RG8 gradient map obey solid-core and zero-bleed invariants" {
+    let atlas_a = generate_brush_atlas_low()
+    let atlas_b: Vec<u8> = Vec.filled(ATLAS_LOW_BYTE_LEN.to_u64(), 0u8)
+    generate_brush_atlas_low_into(mut atlas_b.slice_mut(0u64, ATLAS_LOW_BYTE_LEN.to_u64()))
+    assert atlas_a.len() == ATLAS_LOW_BYTE_LEN.to_u64()
+    assert qt_bytes_equal(atlas_a, atlas_b)
+
+    let aw: u64 = ATLAS_LOW_WIDTH.to_u64()
+    let tw: u64 = ATLAS_LOW_TIP_WIDTH.to_u64()
+    let th: u64 = ATLAS_LOW_TIP_HEIGHT.to_u64()
+
+    for brush_idx in 0u32..16u32 {
+        let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
+        let row: u64 = (brush_idx / ATLAS_COLS).to_u64()
+        let x0 = col * tw
+        let y0 = row * th
+
+        let covered: u64 = 0u64
+        let solid: u64 = 0u64
+        let nonzero_h: u64 = 0u64
+        for ty in 0u64..th {
+            let row_off = (y0 + ty) * aw + x0
+            for tx in 0u64..tw {
+                let ai = (row_off + tx) * 4u64
+                let r = atlas_a[ai]
+                let g = atlas_a[ai + 1u64]
+                let a = atlas_a[ai + 3u64]
+                assert a == 255u8
+                if tx == 0u64 || tx == tw - 1u64 || ty == 0u64 || ty == th - 1u64 {
+                    assert g == 0u8
+                    assert r == 0u8
+                }
+                if g > 0u8 { covered += 1u64 }
+                if g == 255u8 { solid += 1u64 }
+                if r > 0u8 { nonzero_h += 1u64 }
+            }
+        }
+        // 4x fewer pixels than full-res 512x256 tip; perimeter-to-area doubles at half-res so solid-core remains high
+        assert covered > 2_500u64
+        assert nonzero_h > 2_500u64
+        assert solid * 100u64 >= covered * 72u64
+        if brush_idx != BRUSH_FAN && brush_idx != BRUSH_DRY_FLAT && brush_idx != BRUSH_DRY_ROUND && brush_idx != BRUSH_LINER {
+            assert solid * 100u64 >= covered * 86u64
+        }
+        if brush_idx == BRUSH_ROUND || brush_idx == BRUSH_FLAT || brush_idx == BRUSH_KNIFE || brush_idx == BRUSH_DAB {
+            assert solid * 100u64 >= covered * 91u64
+        }
+    }
+
+    // 512x256 RG8 gradient map from compact atlas
+    let grad_a: Vec<u8> = Vec.filled(GRAD_LOW_BYTE_LEN.to_u64(), 0u8)
+    let grad_b: Vec<u8> = Vec.filled(GRAD_LOW_BYTE_LEN.to_u64(), 0u8)
+    generate_brush_grad_low_into(atlas_a, mut grad_a.slice_mut(0u64, GRAD_LOW_BYTE_LEN.to_u64()))
+    generate_brush_grad_low_into(atlas_a, mut grad_b.slice_mut(0u64, GRAD_LOW_BYTE_LEN.to_u64()))
+    assert qt_bytes_equal(grad_a, grad_b)
+
+    let gw: u64 = GRAD_LOW_WIDTH.to_u64()
+    let gtip_w: u64 = gw / ATLAS_COLS.to_u64()
+    let gtip_h: u64 = GRAD_LOW_HEIGHT.to_u64() / ATLAS_ROWS.to_u64()
+
+    for brush_idx in 0u32..16u32 {
+        let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
+        let row: u64 = (brush_idx / ATLAS_COLS).to_u64()
+        let gx0 = col * gtip_w
+        let gy0 = row * gtip_h
+
+        let min_du: u8 = 255u8
+        let max_du: u8 = 0u8
+        let min_dv: u8 = 255u8
+        let max_dv: u8 = 0u8
+
+        for gy in 0u64..gtip_h {
+            let row_off = (gy0 + gy) * gw + gx0
+            for gx in 0u64..gtip_w {
+                let gi = (row_off + gx) * 2u64
+                let du = grad_a[gi]
+                let dv = grad_a[gi + 1u64]
+                if gx == 0u64 || gx == gtip_w - 1u64 || gy == 0u64 || gy == gtip_h - 1u64 {
+                    assert du == 128u8
+                    assert dv == 128u8
+                }
+                if du < min_du { min_du = du }
+                if du > max_du { max_du = du }
+                if dv < min_dv { min_dv = dv }
+                if dv > max_dv { max_dv = dv }
+            }
+        }
+        assert min_du < 118u8 && max_du > 138u8
+        assert min_dv < 118u8 && max_dv > 138u8
+    }
+
+    // Mutate tile 1 in compact atlas and prove tile 0 gradients have zero cross-tile bleed
+    let atlas_mut: Vec<u8> = Vec.filled(ATLAS_LOW_BYTE_LEN.to_u64(), 0u8)
+    for i in 0u64..ATLAS_LOW_BYTE_LEN.to_u64() {
+        atlas_mut[i] = atlas_a[i]
+    }
+    for ty in 0u64..th {
+        for tx in 0u64..tw {
+            let ai = (ty * aw + tw + tx) * 4u64
+            atlas_mut[ai] = 255u8
+        }
+    }
+    let grad_mut: Vec<u8> = Vec.filled(GRAD_LOW_BYTE_LEN.to_u64(), 0u8)
+    generate_brush_grad_low_into(atlas_mut, mut grad_mut.slice_mut(0u64, GRAD_LOW_BYTE_LEN.to_u64()))
+    for gy in 0u64..gtip_h {
+        let row_off = gy * gw
+        for gx in 0u64..gtip_w {
+            let gi = (row_off + gx) * 2u64
+            assert grad_mut[gi] == grad_a[gi]
+            assert grad_mut[gi + 1u64] == grad_a[gi + 1u64]
+        }
+    }
+
+    // Undersized buffer degrades safely without trapping
+    let tiny: Vec<u8> = Vec.filled(32u64, 5u8)
+    generate_brush_atlas_low_into(mut tiny.slice_mut(0u64, 32u64))
+    generate_brush_grad_low_into(atlas_a, mut tiny.slice_mut(0u64, 32u64))
+    assert tiny[0u64] == 5u8
+}
+
+test "Low-tier Painted Sky Dome reduces stroke count by ~30% with compensating size and 100% gap-free coverage" {
+    let hi = build_sky_and_celestial_buffers_for_tier(QUALITY_TIER_HIGH)
+    let bal = build_sky_and_celestial_buffers_for_tier(QUALITY_TIER_BALANCED)
+    let lo = build_sky_and_celestial_buffers_for_tier(QUALITY_TIER_LOW)
+
+    // Balanced keeps 100% sky strokes identical to High
+    assert bal.inner_solid.count == hi.inner_solid.count
+    assert bal.inner_additive.count == hi.inner_additive.count
+    assert bal.exterior_solid.count == hi.exterior_solid.count
+    assert bal.exterior_additive.count == hi.exterior_additive.count
+
+    // Low reduces both exterior and inner Painted Sky Dome vaults by ~30% (~70% surviving)
+    let hi_sky = hi.exterior_solid.count + hi.exterior_additive.count + hi.inner_solid.count + hi.inner_additive.count
+    let lo_sky = lo.exterior_solid.count + lo.exterior_additive.count + lo.inner_solid.count + lo.inner_additive.count
+    let ratio = lo_sky.to_f32() / hi_sky.to_f32()
+    assert ratio >= 0.68 && ratio <= 0.72
+    assert lo.inner_solid.count * 100u32 >= hi.inner_solid.count * 69u32
+    assert lo.inner_solid.count * 100u32 <= hi.inner_solid.count * 71u32
+
+    // Corridor wisps and Celestial Bodies remain untouched on Low tier
+    assert lo.corridor_wisps_additive.count == hi.corridor_wisps_additive.count
+    assert lo.celestial_solid.count == hi.celestial_solid.count
+    assert lo.celestial_additive.count == hi.celestial_additive.count
+
+    // Verify compensating ~1.195x length/width scaling and finite attributes on Low inner sky strokes
+    let hi_len_sum: f32 = 0.0
+    let hi_wid_sum: f32 = 0.0
+    for i in 0u32..hi.inner_solid.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        hi_len_sum += hi.inner_solid.data[base + 7u64]
+        hi_wid_sum += hi.inner_solid.data[base + 11u64]
+    }
+    let hi_len_avg = hi_len_sum / hi.inner_solid.count.to_f32()
+    let hi_wid_avg = hi_wid_sum / hi.inner_solid.count.to_f32()
+
+    let lo_len_sum: f32 = 0.0
+    let lo_wid_sum: f32 = 0.0
+    for i in 0u32..lo.inner_solid.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        for k in 0u64..STROKE_FLOATS.to_u64() {
+            assert std.f32.is_finite(lo.inner_solid.data[base + k])
+        }
+        lo_len_sum += lo.inner_solid.data[base + 7u64]
+        lo_wid_sum += lo.inner_solid.data[base + 11u64]
+    }
+    let lo_len_avg = lo_len_sum / lo.inner_solid.count.to_f32()
+    let lo_wid_avg = lo_wid_sum / lo.inner_solid.count.to_f32()
+
+    assert qt_approx_eq(lo_len_avg / hi_len_avg, SKY_LOW_STROKE_SCALE, 0.03)
+    assert qt_approx_eq(lo_wid_avg / hi_wid_avg, SKY_LOW_STROKE_SCALE, 0.03)
+
+    // Gap-free 100% full-sphere coverage across cardinal axes + 180 Fibonacci probe directions
+    let low_coverage = measure_dome_spherical_coverage(lo.inner_solid, 180u32)
+    assert qt_approx_eq(low_coverage, 1.0, 1e-4)
+
+    // Deterministic across repeated builds
+    let lo2 = build_sky_and_celestial_buffers_for_tier(QUALITY_TIER_LOW)
+    assert lo2.inner_solid.count == lo.inner_solid.count
+    assert qt_approx_eq(lo2.inner_solid.data[7u64], lo.inner_solid.data[7u64], 1e-6)
+}
+
+test "ignition_init configures High, Balanced, and Low manifests, initial_style_id, and zero-alloc tier stepping" {
+    let weave = Vec.filled<u8>(WEAVE_BYTE_LEN.to_u64(), 0u8)
+    let verts = Vec.filled<f32>(STRIP_VERTICES_FLOAT_LEN.to_u64(), 0.0)
+    let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 0u16)
+    let lod_verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), 0.0)
+    let lod_indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 0u16)
+    let strokes = Vec.filled<f32>(36_000u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    // 1. Balanced tier with initial_style_id = WATERCOLOUR (3)
+    let atlas_full = Vec.filled<u8>(ATLAS_BYTE_LEN.to_u64(), 0u8)
+    let grad_full = Vec.filled<u8>(GRAD_BYTE_LEN.to_u64(), 0u8)
+    let eng_bal = EngineState {}
+    let man_bal = InitManifest {}
+    let ok_bal = ignition_init(
+        mut eng_bal,
+        mut man_bal,
+        mut atlas_full.slice_mut(0u64, atlas_full.len()),
+        mut grad_full.slice_mut(0u64, grad_full.len()),
+        mut weave.slice_mut(0u64, weave.len()),
+        mut verts.slice_mut(0u64, verts.len()),
+        mut indices.slice_mut(0u64, indices.len()),
+        mut lod_verts.slice_mut(0u64, lod_verts.len()),
+        mut lod_indices.slice_mut(0u64, lod_indices.len()),
+        mut strokes.slice_mut(0u64, strokes.len()),
+        BufferPointers {
+            quality_tier: QUALITY_TIER_BALANCED,
+            initial_style_id: PAINT_STYLE_WATERCOLOUR,
+        },
+    )
+    assert ok_bal == 1u32
+    assert man_bal.magic == ABI_MAGIC
+    assert man_bal.quality_tier == QUALITY_TIER_BALANCED
+    assert man_bal.initial_style_id == PAINT_STYLE_WATERCOLOUR
+    assert man_bal.atlas_width == ATLAS_WIDTH
+    assert man_bal.atlas_height == ATLAS_HEIGHT
+    assert man_bal.atlas_byte_len == ATLAS_BYTE_LEN
+    assert man_bal.grad_width == GRAD_WIDTH
+    assert man_bal.grad_height == GRAD_HEIGHT
+    assert man_bal.grad_byte_len == GRAD_BYTE_LEN
+    assert man_bal.registered_batch_count == 14u32
+
+    let plan = FramePlan {}
+    assert ignition_frame(
+        mut eng_bal,
+        FrameInput { time_sec: 0.0, dt_sec: 1.0 / 60.0, quality_tier: QUALITY_TIER_BALANCED },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.active_style_id == PAINT_STYLE_WATERCOLOUR
+    assert qt_approx_eq(plan.stroke_style[6u64], 1.0, 1e-4)
+    assert qt_approx_eq(plan.composite_style[13u64], 1.0, 1e-4)
+    assert plan.quality_tier == QUALITY_TIER_BALANCED
+    assert plan.ray_step_count == 12u32
+
+    // 2. Low tier with compact 1024x512 atlas & 512x256 RG8 grad buffers + GOLD_LEAF (4) initial style
+    let atlas_low = Vec.filled<u8>(ATLAS_LOW_BYTE_LEN.to_u64(), 0u8)
+    let grad_low = Vec.filled<u8>(GRAD_LOW_BYTE_LEN.to_u64(), 0u8)
+    let eng_low = EngineState {}
+    let man_low = InitManifest {}
+    let ok_low = ignition_init(
+        mut eng_low,
+        mut man_low,
+        mut atlas_low.slice_mut(0u64, atlas_low.len()),
+        mut grad_low.slice_mut(0u64, grad_low.len()),
+        mut weave.slice_mut(0u64, weave.len()),
+        mut verts.slice_mut(0u64, verts.len()),
+        mut indices.slice_mut(0u64, indices.len()),
+        mut lod_verts.slice_mut(0u64, lod_verts.len()),
+        mut lod_indices.slice_mut(0u64, lod_indices.len()),
+        mut strokes.slice_mut(0u64, strokes.len()),
+        BufferPointers {
+            atlas_ptr: 0x1000u32,
+            grad_ptr: 0x2000u32,
+            quality_tier: QUALITY_TIER_LOW,
+            initial_style_id: PAINT_STYLE_GOLD_LEAF,
+        },
+    )
+    assert ok_low == 1u32
+    assert man_low.magic == ABI_MAGIC
+    assert man_low.quality_tier == QUALITY_TIER_LOW
+    assert man_low.initial_style_id == PAINT_STYLE_GOLD_LEAF
+    assert man_low.atlas_width == ATLAS_LOW_WIDTH
+    assert man_low.atlas_height == ATLAS_LOW_HEIGHT
+    assert man_low.atlas_byte_len == ATLAS_LOW_BYTE_LEN
+    assert man_low.grad_width == GRAD_LOW_WIDTH
+    assert man_low.grad_height == GRAD_LOW_HEIGHT
+    assert man_low.grad_byte_len == GRAD_LOW_BYTE_LEN
+    assert man_low.registered_batch_count == 14u32
+    assert man_low.total_stroke_count < man_bal.total_stroke_count
+    assert man_bal.total_stroke_count - man_low.total_stroke_count > 3_500u32
+
+    // Verify compact atlas & gradient pixels populated in Low buffers
+    let low_center_px: u64 = (64u64 * ATLAS_LOW_WIDTH.to_u64() + 128u64) * 4u64
+    assert atlas_low[low_center_px + 1u64] == 255u8
+    assert grad_low[0u64] == 128u8
+    assert grad_low[1u64] == 128u8
+
+    // Out-of-range quality_tier + initial_style_id clamp cleanly to High + Impasto (and reject undersized compact buffer for High)
+    let eng_bad = EngineState {}
+    let man_bad = InitManifest {}
+    let ok_bad = ignition_init(
+        mut eng_bad,
+        mut man_bad,
+        mut atlas_low.slice_mut(0u64, atlas_low.len()),
+        mut grad_low.slice_mut(0u64, grad_low.len()),
+        mut weave.slice_mut(0u64, weave.len()),
+        mut verts.slice_mut(0u64, verts.len()),
+        mut indices.slice_mut(0u64, indices.len()),
+        mut lod_verts.slice_mut(0u64, lod_verts.len()),
+        mut lod_indices.slice_mut(0u64, lod_indices.len()),
+        mut strokes.slice_mut(0u64, strokes.len()),
+        BufferPointers {
+            quality_tier: 99u32,
+            initial_style_id: 99u32,
+        },
+    )
+    assert ok_bad == 0u32
+    assert man_bad.magic == 0u32
+
+    // 3. Steady-state zero-alloc frames across High -> Balanced -> Low transitions
+    let allocs_before = std.perf.heap_allocs()
+    let dyn_slice = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+    let dt: f32 = 1.0 / 60.0
+    let ok_frames = qt_run_zero_alloc() {
+        let count: u32 = 0u32
+        for i in 0u32..60u32 {
+            let tier = if i < 20u32 {
+                QUALITY_TIER_HIGH
+            } else if i < 40u32 {
+                QUALITY_TIER_BALANCED
+            } else {
+                QUALITY_TIER_LOW
+            }
+            count += ignition_frame(
+                mut eng_low,
+                FrameInput {
+                    time_sec: i.to_f32() * dt,
+                    dt_sec: dt,
+                    scroll_delta: 0.015,
+                    quality_tier: tier,
+                },
+                mut plan,
+                mut dyn_slice,
+            )
+        }
+        count
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert ok_frames == 60u32
+    assert plan.active_style_id == PAINT_STYLE_GOLD_LEAF
+    assert qt_approx_eq(plan.stroke_style[9u64], 1.0, 1e-4)
+    assert plan.quality_tier == QUALITY_TIER_LOW
+    assert plan.ray_step_count == 12u32
+}

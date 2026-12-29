@@ -101,6 +101,8 @@ priv struct SatDroplet {
 }
 
 priv struct TipScratch {
+    tip_w: u64
+    tip_h: u64
     raw_h: Vec<f32>
     raw_a: Vec<f32>
     raw_b: Vec<f32>
@@ -113,20 +115,27 @@ priv struct TipScratch {
     along_var: Vec<f64>
 }
 
-priv fn TipScratch.new() -> TipScratch {
-    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+priv fn TipScratch.with_size(tw: u64, th: u64) -> TipScratch {
+    let px_count = tw * th
+    let bristle_table_len = MAX_BRISTLES * tw
     TipScratch {
-        raw_h: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
-        raw_a: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
-        raw_b: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
-        blur_tmp: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
+        tip_w: tw,
+        tip_h: th,
+        raw_h: Vec.filled(px_count, 0.0f32),
+        raw_a: Vec.filled(px_count, 0.0f32),
+        raw_b: Vec.filled(px_count, 0.0f32),
+        blur_tmp: Vec.filled(px_count, 0.0f32),
         eff_half_w_pos: Vec.filled(tw, 0.5),
         eff_half_w_neg: Vec.filled(tw, 0.5),
         split_amt: Vec.filled(tw, 0.0),
-        long_body: Vec.filled(BRISTLE_TABLE_LEN, 1.0),
-        end_bead_base: Vec.filled(BRISTLE_TABLE_LEN, 0.0),
-        along_var: Vec.filled(BRISTLE_TABLE_LEN, 0.0),
+        long_body: Vec.filled(bristle_table_len, 1.0),
+        end_bead_base: Vec.filled(bristle_table_len, 0.0),
+        along_var: Vec.filled(bristle_table_len, 0.0),
     }
+}
+
+priv fn TipScratch.new() -> TipScratch {
+    TipScratch.with_size(BRUSH_TIP_WIDTH.to_u64(), BRUSH_TIP_HEIGHT.to_u64())
 }
 
 priv fn clamp01(x: f64) -> f64 {
@@ -485,8 +494,8 @@ priv fn brush_profile(brush_idx: u32) -> BrushProfile {
 }
 
 priv fn build_organic_tip(kind: BrushKind, b_seed: i32, mut scratch: TipScratch) {
-    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
-    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let tw: u64 = scratch.tip_w
+    let th: u64 = scratch.tip_h
     let tw_f = tw.to_f64()
     let th_f = th.to_f64()
 
@@ -604,8 +613,8 @@ priv fn build_tip_buffers(brush_idx: u32, seed: i32, mut scratch: TipScratch) {
         return
     }
 
-    let cw: u64 = BRUSH_TIP_WIDTH.to_u64()
-    let ch: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let cw: u64 = scratch.tip_w
+    let ch: u64 = scratch.tip_h
     let cw_f = cw.to_f64()
     let ch_f = ch.to_f64()
 
@@ -816,14 +825,22 @@ priv fn pack_tip_to_rgba(
     x0: u64,
     y0: u64,
 ) {
-    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
-    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
-    let fade_lut: [f64; 6] = [
+    let tw: u64 = scratch.tip_w
+    let th: u64 = scratch.tip_h
+    let use_compact_fade = tw <= 256u64
+    let fade_span: u64 = if use_compact_fade { 3u64 } else { 5u64 }
+    let fade_lut_full: [f64; 6] = [
         smoothstep_f64(0.0, 5.0, 0.0),
         smoothstep_f64(0.0, 5.0, 1.0),
         smoothstep_f64(0.0, 5.0, 2.0),
         smoothstep_f64(0.0, 5.0, 3.0),
         smoothstep_f64(0.0, 5.0, 4.0),
+        1.0,
+    ]
+    let fade_lut_compact: [f64; 4] = [
+        smoothstep_f64(0.0, 3.0, 0.0),
+        smoothstep_f64(0.0, 3.0, 1.0),
+        smoothstep_f64(0.0, 3.0, 2.0),
         1.0,
     ]
 
@@ -837,7 +854,13 @@ priv fn pack_tip_to_rgba(
             let dist_x_other = tw - 1u64 - tx
             let dist_x = if tx < dist_x_other { tx } else { dist_x_other }
             let edge_dist = if dist_x < dist_y { dist_x } else { dist_y }
-            let border_fade = if edge_dist >= 5u64 { 1.0 } else { fade_lut[edge_dist] }
+            let border_fade = if edge_dist >= fade_span {
+                1.0
+            } else if use_compact_fade {
+                fade_lut_compact[edge_dist]
+            } else {
+                fade_lut_full[edge_dist]
+            }
 
             let ti = tip_row + tx
             let g = clamp01(scratch.raw_a[ti].to_f64() * border_fade)
@@ -863,18 +886,19 @@ priv fn generate_tip_with_scratch(
     x0: u64,
     y0: u64,
 ) {
-    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
-    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let tw: u64 = scratch.tip_w
+    let th: u64 = scratch.tip_h
+    let px_count: u64 = tw * th
     build_tip_buffers(brush_idx, seed, mut scratch)
     blur_3x3_121_in_place(
-        mut scratch.raw_a.slice_mut(0u64, TIP_PIXEL_COUNT),
-        mut scratch.blur_tmp.slice_mut(0u64, TIP_PIXEL_COUNT),
+        mut scratch.raw_a.slice_mut(0u64, px_count),
+        mut scratch.blur_tmp.slice_mut(0u64, px_count),
         tw,
         th,
     )
     blur_3x3_121_in_place(
-        mut scratch.raw_h.slice_mut(0u64, TIP_PIXEL_COUNT),
-        mut scratch.blur_tmp.slice_mut(0u64, TIP_PIXEL_COUNT),
+        mut scratch.raw_h.slice_mut(0u64, px_count),
+        mut scratch.blur_tmp.slice_mut(0u64, px_count),
         tw,
         th,
     )
@@ -897,14 +921,20 @@ pub fn generate_brush_tip_into(brush_idx: u32, mut tip_rgba: [u8]) {
     )
 }
 
-pub fn generate_brush_atlas_into(mut atlas_rgba: [u8]) {
-    if atlas_rgba.len() < ATLAS_BYTE_LEN.to_u64() {
+/// Generates a 4x4 procedural Brush Tip atlas at the specified per-tip dimensions
+/// (`512x256` -> `2048x1024` High/Balanced, or `256x128` -> `1024x512` Low tier).
+pub fn generate_brush_atlas_sized_into(mut atlas_rgba: [u8], tip_width: u32, tip_height: u32) {
+    if tip_width < 8u32 || tip_height < 8u32 {
         return
     }
-    let scratch = TipScratch.new()
-    let aw: u64 = ATLAS_WIDTH.to_u64()
-    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
-    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let tw: u64 = tip_width.to_u64()
+    let th: u64 = tip_height.to_u64()
+    let aw: u64 = tw * ATLAS_COLS.to_u64()
+    let ah: u64 = th * ATLAS_ROWS.to_u64()
+    if atlas_rgba.len() < aw * ah * 4u64 {
+        return
+    }
+    let scratch = TipScratch.with_size(tw, th)
 
     for brush_idx in 0u32..16u32 {
         let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
@@ -921,10 +951,25 @@ pub fn generate_brush_atlas_into(mut atlas_rgba: [u8]) {
     }
 }
 
+pub fn generate_brush_atlas_into(mut atlas_rgba: [u8]) {
+    generate_brush_atlas_sized_into(mut atlas_rgba, BRUSH_TIP_WIDTH, BRUSH_TIP_HEIGHT)
+}
+
+pub fn generate_brush_atlas_low_into(mut atlas_rgba: [u8]) {
+    generate_brush_atlas_sized_into(mut atlas_rgba, ATLAS_LOW_TIP_WIDTH, ATLAS_LOW_TIP_HEIGHT)
+}
+
 pub fn generate_brush_atlas() -> Vec<u8> {
     let len = ATLAS_BYTE_LEN.to_u64()
     let atlas: Vec<u8> = Vec.filled(len, 0u8)
     generate_brush_atlas_into(mut atlas.slice_mut(0u64, len))
+    atlas
+}
+
+pub fn generate_brush_atlas_low() -> Vec<u8> {
+    let len = ATLAS_LOW_BYTE_LEN.to_u64()
+    let atlas: Vec<u8> = Vec.filled(len, 0u8)
+    generate_brush_atlas_low_into(mut atlas.slice_mut(0u64, len))
     atlas
 }
 
@@ -1009,6 +1054,10 @@ pub fn generate_brush_grad_from_atlas_into(
 
 pub fn generate_brush_grad_default_into(atlas_rgba: [u8], mut grad_rg: [u8]) {
     generate_brush_grad_from_atlas_into(atlas_rgba, ATLAS_WIDTH, ATLAS_HEIGHT, mut grad_rg)
+}
+
+pub fn generate_brush_grad_low_into(atlas_rgba: [u8], mut grad_rg: [u8]) {
+    generate_brush_grad_from_atlas_into(atlas_rgba, ATLAS_LOW_WIDTH, ATLAS_LOW_HEIGHT, mut grad_rg)
 }
 
 pub fn generate_canvas_weave_into(mut weave_rgba: [u8], size: u32, seed: i32) {

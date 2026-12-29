@@ -947,6 +947,7 @@ pub struct DomeScatterOptions {
     pub star_count: u32 = 160u32
     pub halo_star_count: u32 = 26u32
     pub seed: u32 = 5051u32
+    pub stroke_scale: f32 = 1.0
 }
 
 /// Scatters swirling Painted Sky Dome brushstrokes, painted nebula banks, and concentric star Halo rings
@@ -969,6 +970,11 @@ pub fn scatter_dome_strokes(
     ]
 
     let rng = SeededRng.new(opts.seed)
+    let stroke_scale = if opts.stroke_scale > 0.0 && std.f32.is_finite(opts.stroke_scale) {
+        opts.stroke_scale
+    } else {
+        1.0
+    }
     let sky_flags = StrokeFlags {
         facing: STROKE_FACING_SURFACE,
         unlit: true,
@@ -995,8 +1001,8 @@ pub fn scatter_dome_strokes(
         let elev = std.f32.abs(u)
         let pal_t = std.f32.clamp((1.0 - elev) * 0.65 + next_f32(mut rng) * 0.35, 0.0, 0.999)
         let col = hex_to_linear_rgb(pick_palette_hex(sky_palette, pal_t, mut rng), 0.0)
-        let len = 34.0 + next_f32(mut rng) * 44.0
-        let wid = 8.5 + next_f32(mut rng) * 14.5
+        let len = (34.0 + next_f32(mut rng) * 44.0) * stroke_scale
+        let wid = (8.5 + next_f32(mut rng) * 14.5) * stroke_scale
         let brush = if (i % 5u32) == 0u32 {
             BRUSH_DRY_FLAT
         } else if (i % 3u32) == 0u32 {
@@ -1061,8 +1067,8 @@ pub fn scatter_dome_strokes(
             pos: dir.scale(r),
             dir: tang,
             normal: dir.neg(),
-            len: 28.0 + next_f32(mut rng) * 42.0,
-            wid: 11.0 + next_f32(mut rng) * 18.0,
+            len: (28.0 + next_f32(mut rng) * 42.0) * stroke_scale,
+            wid: (11.0 + next_f32(mut rng) * 18.0) * stroke_scale,
             color: col,
             emit: if is_add { 0.35 } else { 0.18 },
             brush: if (i % 2u32) == 0u32 { BRUSH_WASH } else { BRUSH_FAN },

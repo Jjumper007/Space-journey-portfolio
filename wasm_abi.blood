@@ -234,8 +234,17 @@ pub fn ignition_init(
 ) -> u32 {
     reset_engine_state(mut engine)
 
-    if atlas_rgba.len() < ATLAS_BYTE_LEN.to_u64()
-        || grad_rg.len() < GRAD_BYTE_LEN.to_u64()
+    let quality_tier = clamp_quality_tier(ptrs.quality_tier)
+    let is_low = quality_tier == QUALITY_TIER_LOW
+    let atlas_w = if is_low { ATLAS_LOW_WIDTH } else { ATLAS_WIDTH }
+    let atlas_h = if is_low { ATLAS_LOW_HEIGHT } else { ATLAS_HEIGHT }
+    let atlas_bytes = if is_low { ATLAS_LOW_BYTE_LEN } else { ATLAS_BYTE_LEN }
+    let grad_w = if is_low { GRAD_LOW_WIDTH } else { GRAD_WIDTH }
+    let grad_h = if is_low { GRAD_LOW_HEIGHT } else { GRAD_HEIGHT }
+    let grad_bytes = if is_low { GRAD_LOW_BYTE_LEN } else { GRAD_BYTE_LEN }
+
+    if atlas_rgba.len() < atlas_bytes.to_u64()
+        || grad_rg.len() < grad_bytes.to_u64()
         || weave_rgba.len() < WEAVE_BYTE_LEN.to_u64()
         || strip_verts.len() < STRIP_VERTICES_FLOAT_LEN.to_u64()
         || strip_indices.len() < STRIP_INDEX_COUNT.to_u64()
@@ -247,24 +256,28 @@ pub fn ignition_init(
         return 0u32
     }
 
-    let quality_tier = clamp_quality_tier(ptrs.quality_tier)
     let initial_style_id: u32 = if ptrs.initial_style_id < PAINT_STYLE_COUNT {
         ptrs.initial_style_id
     } else {
         PAINT_STYLE_IMPASTO
     }
 
-    generate_brush_atlas_into(mut atlas_rgba)
-    generate_brush_grad_default_into(atlas_rgba, mut grad_rg)
+    if is_low {
+        generate_brush_atlas_low_into(mut atlas_rgba)
+        generate_brush_grad_low_into(atlas_rgba, mut grad_rg)
+    } else {
+        generate_brush_atlas_into(mut atlas_rgba)
+        generate_brush_grad_default_into(atlas_rgba, mut grad_rg)
+    }
     generate_canvas_weave_default_into(mut weave_rgba)
     generate_stroke_strip_mesh_into(mut strip_verts, mut strip_indices)
     generate_stroke_strip_lod_mesh_into(mut strip_lod_verts, mut strip_lod_indices)
 
     // Build all 14 Entry Portal Universe Stroke Cloud buffers:
-    //   1. Dual-Threshold Painted Sky Dome + Celestial Bodies (7 batches)
+    //   1. Dual-Threshold Painted Sky Dome + Celestial Bodies (7 batches; ~30% sky reduction on Low)
     //   2. Entry Corridor 16 marker stones + drifting wayfinding wisps (2 batches)
     //   3. Entry Portal Anchor Monoliths, Event Horizon, Plasma, Alignment Beams (5 batches)
-    let sky_bufs = build_sky_and_celestial_buffers()
+    let sky_bufs = build_sky_and_celestial_buffers_for_tier(quality_tier)
     let corridor = build_entry_corridor_cloud()
     let portal = build_entry_portal_cloud()
 
@@ -330,13 +343,13 @@ pub fn ignition_init(
     manifest.magic = ABI_MAGIC
     manifest.version = ABI_VERSION
     manifest.atlas_ptr = ptrs.atlas_ptr
-    manifest.atlas_width = ATLAS_WIDTH
-    manifest.atlas_height = ATLAS_HEIGHT
-    manifest.atlas_byte_len = ATLAS_BYTE_LEN
+    manifest.atlas_width = atlas_w
+    manifest.atlas_height = atlas_h
+    manifest.atlas_byte_len = atlas_bytes
     manifest.grad_ptr = ptrs.grad_ptr
-    manifest.grad_width = GRAD_WIDTH
-    manifest.grad_height = GRAD_HEIGHT
-    manifest.grad_byte_len = GRAD_BYTE_LEN
+    manifest.grad_width = grad_w
+    manifest.grad_height = grad_h
+    manifest.grad_byte_len = grad_bytes
     manifest.weave_ptr = ptrs.weave_ptr
     manifest.weave_width = WEAVE_WIDTH
     manifest.weave_height = WEAVE_HEIGHT

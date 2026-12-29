@@ -23,6 +23,10 @@ pub const CELESTIAL_RINGED_OUTER_RADIUS: f32 = 132.0
 pub const CELESTIAL_GIANT_RADIUS: f32 = 58.0
 pub const CELESTIAL_GIANT_CORONA_SIZE: f32 = 212.0
 
+// Deterministic Low-tier Painted Sky Dome reduction (~30% fewer strokes, compensated by 1/sqrt(0.70)x size)
+pub const SKY_LOW_DENSITY_RATIO: f32 = 0.70
+pub const SKY_LOW_STROKE_SCALE: f32 = 1.1952286
+
 priv const SKY_DEG_TO_RAD: f32 = 0.0174532925
 priv const GOLDEN_ANGLE: f32 = 2.39996323
 priv const CORRIDOR_WISP_COUNT: u32 = 95u32
@@ -78,6 +82,7 @@ pub struct InnerSkyDomeOptions {
     pub star_count: u32 = 190u32
     pub halo_star_count: u32 = 24u32
     pub seed: u32 = 6109u32
+    pub stroke_scale: f32 = 1.0
 }
 
 priv fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -255,6 +260,24 @@ pub fn build_exterior_sky_dome() -> (StrokeBuffer, StrokeBuffer) {
         star_count: 180u32,
         halo_star_count: 28u32,
         seed: 5051u32,
+        stroke_scale: 1.0,
+    })
+    (solid, additive)
+}
+
+/// Generates the Low-tier exterior Painted Sky Dome (~30% deterministic stroke reduction
+/// compensated by SKY_LOW_STROKE_SCALE width/length boost).
+pub fn build_exterior_sky_dome_low() -> (StrokeBuffer, StrokeBuffer) {
+    let solid = StrokeBuffer.with_capacity(1350u32)
+    let additive = StrokeBuffer.with_capacity(600u32)
+    scatter_dome_strokes(mut solid, mut additive, DomeScatterOptions {
+        radius: PAINTED_SKY_DOME_RADIUS,
+        sky_count: 1085u32,
+        nebula_count: 224u32,
+        star_count: 126u32,
+        halo_star_count: 20u32,
+        seed: 5051u32,
+        stroke_scale: SKY_LOW_STROKE_SCALE,
     })
     (solid, additive)
 }
@@ -354,6 +377,11 @@ pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBu
     let ringed_dir = ringed_world_center().normalize_or_zero()
     let giant_dir = banded_giant_center().normalize_or_zero()
     let radius = opts.radius
+    let stroke_scale = if opts.stroke_scale > 0.0 && std.f32.is_finite(opts.stroke_scale) {
+        opts.stroke_scale
+    } else {
+        1.0
+    }
 
     // Layer 1: Gap-sealing Fibonacci full-sphere under-weave (zero bare canvas gaps)
     let under_flags = StrokeFlags {
@@ -374,8 +402,8 @@ pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBu
 
         let len_deg = 13.2 + next_f32(mut rng) * 2.2
         let wid_deg = 10.4 + next_f32(mut rng) * 1.4
-        let len = radius * len_deg * SKY_DEG_TO_RAD
-        let wid = radius * wid_deg * SKY_DEG_TO_RAD
+        let len = radius * len_deg * SKY_DEG_TO_RAD * stroke_scale
+        let wid = radius * wid_deg * SKY_DEG_TO_RAD * stroke_scale
 
         let elev = std.f32.abs(y)
         let az_wave = 0.5 + 0.5 * std.f32.sin(theta * 2.0 + y * 3.1)
@@ -426,8 +454,8 @@ pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBu
         let len_deg = 1.08 + next_f32(mut rng) * 0.78
         let wid_deg = len_deg * (0.32 + next_f32(mut rng) * 0.12)
         let r = radius - 6.0 - next_f32(mut rng) * 8.0
-        let len = r * len_deg * SKY_DEG_TO_RAD
-        let wid = r * wid_deg * SKY_DEG_TO_RAD
+        let len = r * len_deg * SKY_DEG_TO_RAD * stroke_scale
+        let wid = r * wid_deg * SKY_DEG_TO_RAD * stroke_scale
 
         let horizon_boost = std.f32.pow(1.0 - std.f32.abs(y), 1.45)
         let d_ringed = std.f32.clamp(dir.dot(ringed_dir), -1.0, 1.0)
@@ -514,8 +542,8 @@ pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBu
             pos: dir.scale(r),
             dir: tang,
             normal: dir.neg(),
-            len: r * len_deg * SKY_DEG_TO_RAD,
-            wid: r * wid_deg * SKY_DEG_TO_RAD,
+            len: r * len_deg * SKY_DEG_TO_RAD * stroke_scale,
+            wid: r * wid_deg * SKY_DEG_TO_RAD * stroke_scale,
             color: col,
             emit: if is_add { 0.22 } else { 0.08 },
             seed: seed,
@@ -619,6 +647,21 @@ pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBu
 /// Builds the default 100%-coverage inner Painted Sky Dome (~11,366 strokes).
 pub fn build_inner_sky_dome() -> (StrokeBuffer, StrokeBuffer) {
     build_inner_sky_dome_with_options(InnerSkyDomeOptions {})
+}
+
+/// Builds the Low-tier 100%-coverage inner Painted Sky Dome (~30% deterministic stroke reduction
+/// compensated by 1/sqrt(0.70)x stroke width/length boost for gap-free spherical coverage).
+pub fn build_inner_sky_dome_low() -> (StrokeBuffer, StrokeBuffer) {
+    build_inner_sky_dome_with_options(InnerSkyDomeOptions {
+        radius: PAINTED_SKY_DOME_RADIUS,
+        underweave_count: 1820u32,
+        fine_stroke_count: 5320u32,
+        nebula_count: 448u32,
+        star_count: 133u32,
+        halo_star_count: 17u32,
+        seed: 6109u32,
+        stroke_scale: SKY_LOW_STROKE_SCALE,
+    })
 }
 
 /// Measures spherical brushstroke coverage across the 6 cardinal axes (+Z, -Z, +/-X, +/-Y)
@@ -915,11 +958,20 @@ pub fn build_celestial_bodies() -> (StrokeBuffer, StrokeBuffer) {
     (solid, additive)
 }
 
-/// Builds all 7 Stroke Cloud buffers for the Dual-Threshold Painted Sky Dome and Celestial Bodies.
-pub fn build_sky_and_celestial_buffers() -> SkyAndCelestialBuffers {
-    let (ext_solid, ext_add) = build_exterior_sky_dome()
+/// Builds all 7 Stroke Cloud buffers for the Dual-Threshold Painted Sky Dome and Celestial Bodies,
+/// applying the deterministic Low-tier sky stroke reduction when `quality_tier == QUALITY_TIER_LOW`.
+pub fn build_sky_and_celestial_buffers_for_tier(quality_tier: u32) -> SkyAndCelestialBuffers {
+    let (ext_solid, ext_add) = if quality_tier == QUALITY_TIER_LOW {
+        build_exterior_sky_dome_low()
+    } else {
+        build_exterior_sky_dome()
+    }
     let corridor_wisps = build_corridor_nebula_wisps()
-    let (inner_solid, inner_add) = build_inner_sky_dome()
+    let (inner_solid, inner_add) = if quality_tier == QUALITY_TIER_LOW {
+        build_inner_sky_dome_low()
+    } else {
+        build_inner_sky_dome()
+    }
     let (cel_solid, cel_add) = build_celestial_bodies()
     SkyAndCelestialBuffers {
         exterior_solid: ext_solid,
@@ -930,6 +982,11 @@ pub fn build_sky_and_celestial_buffers() -> SkyAndCelestialBuffers {
         celestial_solid: cel_solid,
         celestial_additive: cel_add,
     }
+}
+
+/// Builds all 7 Stroke Cloud buffers for the Dual-Threshold Painted Sky Dome and Celestial Bodies.
+pub fn build_sky_and_celestial_buffers() -> SkyAndCelestialBuffers {
+    build_sky_and_celestial_buffers_for_tier(QUALITY_TIER_HIGH)
 }
 
 priv fn pack_one_buffer(buf: StrokeBuffer, mut dst_strokes: [f32], cursor: u32) -> (BatchSlice, u32) {
