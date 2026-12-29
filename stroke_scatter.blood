@@ -1,0 +1,1359 @@
+namespace painted_ignition
+
+// Deterministic seeded PRNG, reusable TriMesh builders (icosahedron, torus),
+// procedural Stroke Cloud scatter helpers, and the initial 3D tracer-bullet scene.
+
+// Surface tangent flow modes
+pub const FLOW_CONTOUR: u32 = 0u32
+pub const FLOW_UP: u32 = 1u32
+pub const FLOW_SLOPE: u32 = 2u32
+pub const FLOW_RANDOM: u32 = 3u32
+
+/// Deterministic Mulberry32 PRNG for reproducible Stroke Cloud scattering.
+@derive(Copy)
+pub struct SeededRng {
+    pub state: u32 = 1337u32
+}
+
+pub fn SeededRng.new(seed: u32) -> SeededRng {
+    SeededRng { state: seed }
+}
+
+@overflow(wrap)
+pub fn next_u32(mut rng: SeededRng) -> u32 {
+    let s: u32 = rng.state + 0x6D2B_79F5u32
+    rng.state = s
+    let t0: u32 = (s ^ (s >> 15u32)) * (1u32 | s)
+    let t1: u32 = (t0 + ((t0 ^ (t0 >> 7u32)) * (61u32 | t0))) ^ t0
+    t1 ^ (t1 >> 14u32)
+}
+
+/// Returns a deterministic pseudo-random f32 strictly in [0.0, 1.0).
+pub fn next_f32(mut rng: SeededRng) -> f32 {
+    let v = (next_u32(mut rng).to_f64() / 4294967296.0).to_f32()
+    if v >= 1.0 { 0.99999994 } else { v }
+}
+
+/// Returns a deterministic pseudo-random f32 in [lo, hi].
+pub fn range(mut rng: SeededRng, lo: f32, hi: f32) -> f32 {
+    lo + next_f32(mut rng) * (hi - lo)
+}
+
+/// Picks a deterministic element from a non-empty u32 slice (returns 0u32 if empty).
+pub fn pick_u32(mut rng: SeededRng, items: [u32]) -> u32 {
+    if items.len() == 0u64 {
+        return 0u32
+    }
+    let idx = (next_f32(mut rng) * items.len().to_f32()).to_u64()
+    let clamped = if idx >= items.len() { items.len() - 1u64 } else { idx }
+    items[clamped]
+}
+
+priv fn pick_palette_hex(palette: [u32], t: f32, mut rng: SeededRng) -> u32 {
+    if palette.len() == 0u64 {
+        return 0xD8_CFC0u32
+    }
+    let tc = std.f32.clamp(t, 0.0, 0.9999)
+    let idx = (tc * palette.len().to_f32()).to_u64()
+    if idx < palette.len() {
+        return palette[idx]
+    }
+    pick_u32(mut rng, palette)
+}
+
+priv fn pick_brush_array(brushes: [u32; 4], brush_count: u32, mut rng: SeededRng) -> u32 {
+    let n: u32 = if brush_count == 0u32 { 1u32 } else if brush_count > 4u32 { 4u32 } else { brush_count }
+    if n == 1u32 {
+        return brushes[0u64]
+    }
+    let idx = (next_f32(mut rng) * n.to_f32()).to_u64()
+    let clamped = if idx >= n.to_u64() { n.to_u64() - 1u64 } else { idx }
+    brushes[clamped]
+}
+
+/// Spatial Paint Front reveal delay in [0.02, 0.96].
+pub fn stroke_front_at(pos: math.Vec3, seed: f32, origin: math.Vec3, radius: f32) -> f32 {
+    let d = pos.sub(origin)
+    let r_norm = d.length() / std.f32.max(0.001, radius)
+    let vertical_bias = (d.y / std.f32.max(1.0, radius)) * 0.14
+    let organic = (std.f32.sin(pos.x * 0.31 + pos.z * 0.27 + seed * 12.566) * 0.5
+        + std.f32.cos(pos.y * 0.43 - pos.x * 0.19 + seed * 6.283) * 0.5) * 0.09
+    let jitter = (std.f32.fract(seed) - 0.5) * 0.10
+    let raw = r_norm * 0.76 + vertical_bias + organic + jitter + 0.06
+    std.f32.clamp(raw, 0.02, 0.96)
+}
+
+/// Indexed triangle mesh for procedural sculpting and surface brushstroke scattering.
+pub struct TriMesh {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+}
+
+priv fn edge_midpoint_index(
+    a: u32,
+    b: u32,
+    mut positions: Vec<math.Vec3>,
+    mut cache: Map<u64, u32>,
+) -> u32 {
+    let lo: u64 = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi: u64 = if a < b { b.to_u64() } else { a.to_u64() }
+    let key: u64 = (lo << 32u64) | hi
+    if cache.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let mid = positions[a.to_u64()].add(positions[b.to_u64()]).scale(0.5).normalize_or_zero()
+    let idx: u32 = positions.len().to_u32()
+    positions.push(mid)
+    cache.insert(key, idx)
+    idx
+}
+
+/// Recomputes area-weighted smooth vertex normals from triangle indices.
+pub fn recompute_vertex_normals(mut mesh: TriMesh) {
+    let n_verts = mesh.positions.len()
+    mesh.normals = Vec.filled<math.Vec3>(n_verts, math.Vec3.ZERO)
+    let tri_count = mesh.indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue
+        }
+        let e1 = mesh.positions[i1].sub(mesh.positions[i0])
+        let e2 = mesh.positions[i2].sub(mesh.positions[i0])
+        let fn_vec = e1.cross(e2)
+        mesh.normals[i0] = mesh.normals[i0].add(fn_vec)
+        mesh.normals[i1] = mesh.normals[i1].add(fn_vec)
+        mesh.normals[i2] = mesh.normals[i2].add(fn_vec)
+    }
+    for i in 0u64..n_verts {
+        let n = mesh.normals[i]
+        let len_sq = n.length_sq()
+        if len_sq > 1e-12 {
+            mesh.normals[i] = n.scale(1.0 / std.f32.sqrt(len_sq))
+        } else {
+            mesh.normals[i] = math.Vec3.Y
+        }
+    }
+}
+
+/// Builds a subdivided unit icosahedron mesh projected onto the unit sphere.
+/// detail = 0: 12 verts / 20 tris; detail = 1: 42 verts / 80 tris; detail = 2: 162 verts / 320 tris.
+pub fn build_icosahedron_mesh(detail: u32) -> TriMesh {
+    let phi: f32 = (1.0 + std.f32.sqrt(5.0)) * 0.5
+    let raw_verts: [math.Vec3; 12] = [
+        math.Vec3.new(-1.0, phi, 0.0),
+        math.Vec3.new(1.0, phi, 0.0),
+        math.Vec3.new(-1.0, -phi, 0.0),
+        math.Vec3.new(1.0, -phi, 0.0),
+        math.Vec3.new(0.0, -1.0, phi),
+        math.Vec3.new(0.0, 1.0, phi),
+        math.Vec3.new(0.0, -1.0, -phi),
+        math.Vec3.new(0.0, 1.0, -phi),
+        math.Vec3.new(phi, 0.0, -1.0),
+        math.Vec3.new(phi, 0.0, 1.0),
+        math.Vec3.new(-phi, 0.0, -1.0),
+        math.Vec3.new(-phi, 0.0, 1.0),
+    ]
+
+    let positions = Vec.with_capacity<math.Vec3>(12u64)
+    for v in raw_verts {
+        positions.push(v.normalize_or_zero())
+    }
+
+    let base_indices: [u32; 60] = [
+        0u32, 11u32, 5u32,
+        0u32, 5u32, 1u32,
+        0u32, 1u32, 7u32,
+        0u32, 7u32, 10u32,
+        0u32, 10u32, 11u32,
+        1u32, 5u32, 9u32,
+        5u32, 11u32, 4u32,
+        11u32, 10u32, 2u32,
+        10u32, 7u32, 6u32,
+        7u32, 1u32, 8u32,
+        3u32, 9u32, 4u32,
+        3u32, 4u32, 2u32,
+        3u32, 2u32, 6u32,
+        3u32, 6u32, 8u32,
+        3u32, 8u32, 9u32,
+        4u32, 9u32, 5u32,
+        2u32, 4u32, 11u32,
+        6u32, 2u32, 10u32,
+        8u32, 6u32, 7u32,
+        9u32, 8u32, 1u32,
+    ]
+
+    let indices = Vec.with_capacity<u32>(60u64)
+    for idx in base_indices {
+        indices.push(idx)
+    }
+
+    let steps: u32 = if detail > 4u32 { 4u32 } else { detail }
+    for _ in 0u32..steps {
+        let tri_count = indices.len() / 3u64
+        let next_indices = Vec.with_capacity<u32>(tri_count * 12u64)
+        let cache = Map.new<u64, u32>()
+        for t in 0u64..tri_count {
+            let a = indices[t * 3u64]
+            let b = indices[t * 3u64 + 1u64]
+            let c = indices[t * 3u64 + 2u64]
+            let ab = edge_midpoint_index(a, b, mut positions, mut cache)
+            let bc = edge_midpoint_index(b, c, mut positions, mut cache)
+            let ca = edge_midpoint_index(c, a, mut positions, mut cache)
+
+            next_indices.push(a)
+            next_indices.push(ab)
+            next_indices.push(ca)
+
+            next_indices.push(b)
+            next_indices.push(bc)
+            next_indices.push(ab)
+
+            next_indices.push(c)
+            next_indices.push(ca)
+            next_indices.push(bc)
+
+            next_indices.push(ab)
+            next_indices.push(bc)
+            next_indices.push(ca)
+        }
+        indices = next_indices
+    }
+
+    let normals = Vec.with_capacity<math.Vec3>(positions.len())
+    for p in positions {
+        normals.push(p)
+    }
+
+    TriMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+    }
+}
+
+/// Builds a smooth indexed torus mesh centered at the origin in the XY plane.
+pub fn build_torus_mesh(major_r: f32, minor_r: f32, radial_segs: u32, tubular_segs: u32) -> TriMesh {
+    let r_segs: u32 = if radial_segs < 4u32 { 4u32 } else { radial_segs }
+    let t_segs: u32 = if tubular_segs < 6u32 { 6u32 } else { tubular_segs }
+    let vert_count: u64 = (r_segs + 1u32).to_u64() * (t_segs + 1u32).to_u64()
+    let positions = Vec.with_capacity<math.Vec3>(vert_count)
+    let normals = Vec.with_capacity<math.Vec3>(vert_count)
+    let indices = Vec.with_capacity<u32>(r_segs.to_u64() * t_segs.to_u64() * 6u64)
+
+    for j in 0u32..=r_segs {
+        let v = (j.to_f32() / r_segs.to_f32()) * std.f32.TAU
+        let cos_v = std.f32.cos(v)
+        let sin_v = std.f32.sin(v)
+        for i in 0u32..=t_segs {
+            let u = (i.to_f32() / t_segs.to_f32()) * std.f32.TAU
+            let cos_u = std.f32.cos(u)
+            let sin_u = std.f32.sin(u)
+            let ring_r = major_r + minor_r * cos_v
+            let px = ring_r * cos_u
+            let py = ring_r * sin_u
+            let pz = minor_r * sin_v
+            let cx = major_r * cos_u
+            let cy = major_r * sin_u
+            let n = math.Vec3.new(px - cx, py - cy, pz).normalize_or_zero()
+            positions.push(math.Vec3.new(px, py, pz))
+            normals.push(n)
+        }
+    }
+
+    let row_stride = t_segs + 1u32
+    for j in 0u32..r_segs {
+        for i in 0u32..t_segs {
+            let a = j * row_stride + i
+            let b = (j + 1u32) * row_stride + i
+            let c = (j + 1u32) * row_stride + (i + 1u32)
+            let d = j * row_stride + (i + 1u32)
+            indices.push(a)
+            indices.push(b)
+            indices.push(d)
+            indices.push(b)
+            indices.push(c)
+            indices.push(d)
+        }
+    }
+
+    TriMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+    }
+}
+
+pub struct SurfaceScatterOptions {
+    pub count: u32 = 600u32
+    pub seed: u32 = 401u32
+    pub brushes: [u32; 4] = [8u32, 8u32, 8u32, 8u32]
+    pub brush_count: u32 = 1u32
+    pub under_brush: u32 = 2u32
+    pub top_brush: u32 = 6u32
+    pub len_min: f32 = 0.65
+    pub len_max: f32 = 1.35
+    pub width_ratio: f32 = 0.42
+    pub facing: u32 = STROKE_FACING_SURFACE
+    pub flow_mode: u32 = FLOW_CONTOUR
+    pub under_pass: bool = true
+    pub top_pass: bool = false
+    pub under_scale: f32 = 1.75
+    pub top_scale: f32 = 0.55
+    pub under_chance: f32 = 0.55
+    pub top_chance: f32 = 0.25
+    pub transform: Option<math.Mat4> = .None
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    pub front_radius: f32 = 24.0
+    pub emit: f32 = 0.0
+    pub body: u32 = STROKE_BODY_STANDARD
+    pub motion: u32 = STROKE_MOTION_NONE
+    pub unlit: bool = false
+    pub nofog: bool = false
+    pub dome: bool = false
+    pub portal_clip: bool = false
+    pub lift: f32 = 0.03
+    pub bend_min: f32 = -0.14
+    pub bend_max: f32 = 0.14
+    pub ao_min: f32 = 0.65
+    pub ao_max: f32 = 1.12
+    pub value_shift: f32 = 0.0
+    pub sun_dir: math.Vec3 = math.Vec3.new(-0.42, 0.56, 0.71)
+    pub use_sun_vis: bool = true
+    pub bounce_dir: math.Vec3 = math.Vec3.NEG_Y
+    pub bounce_color_hex: u32 = 0x00_0000u32
+    pub bounce_strength: f32 = 0.0
+    pub part_id: f32 = 0.0
+}
+
+priv fn estimate_triangle_curvature(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    n0: math.Vec3,
+    n1: math.Vec3,
+    n2: math.Vec3,
+    tang: math.Vec3,
+    norm: math.Vec3,
+) -> (f32, f32) {
+    let bitang = norm.cross(tang).normalize_or_zero()
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let dn1 = n1.sub(n0)
+    let dn2 = n2.sub(n0)
+
+    let u1 = e1.dot(tang)
+    let v1 = e1.dot(bitang)
+    let u2 = e2.dot(tang)
+    let v2 = e2.dot(bitang)
+    let det = u1 * v2 - u2 * v1
+    if std.f32.abs(det) < 1e-6 {
+        return (0.0, 0.0)
+    }
+    let inv_det = 1.0 / det
+    let ka = (v2 * dn1.dot(tang) - v1 * dn2.dot(tang)) * inv_det
+    let kc = (-u2 * dn1.dot(bitang) + u1 * dn2.dot(bitang)) * inv_det
+    (std.f32.clamp(ka, -4.0, 4.0), std.f32.clamp(kc, -4.0, 4.0))
+}
+
+priv fn compute_normal_mat(m: math.Mat4) -> math.Mat3 {
+    let m3 = math.Mat3.from_mat4(m)
+    if m3.try_inverse() is .Some(inv) {
+        return inv.transpose()
+    }
+    m3
+}
+
+/// Area-weighted triangle surface scatterer with curvature estimation along/across tangent,
+/// optional Mat4 world transform, directional bounce pigment modulation, and layered passes.
+pub fn scatter_surface_strokes(
+    mut buf: StrokeBuffer,
+    mesh: TriMesh,
+    palette: [u32],
+    opts: SurfaceScatterOptions,
+) {
+    let n_verts = mesh.positions.len()
+    let tri_count = mesh.indices.len() / 3u64
+    if n_verts < 3u64 || tri_count == 0u64 || opts.count == 0u32 {
+        return
+    }
+    let has_normals = mesh.normals.len() == n_verts
+
+    let cdf = Vec.with_capacity<f32>(tri_count)
+    let total_area: f32 = 0.0
+    for i in 0u64..tri_count {
+        let i0 = mesh.indices[i * 3u64].to_u64()
+        let i1 = mesh.indices[i * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[i * 3u64 + 2u64].to_u64()
+        let area = if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+            let e1 = mesh.positions[i1].sub(mesh.positions[i0])
+            let e2 = mesh.positions[i2].sub(mesh.positions[i0])
+            e1.cross(e2).length() * 0.5
+        } else {
+            0.0
+        }
+        total_area += area
+        cdf.push(total_area)
+    }
+    if total_area <= 1e-8 {
+        return
+    }
+
+    let has_xform = opts.transform.is_some()
+    let xform = opts.transform ?? math.Mat4.IDENTITY
+    let norm_mat = if has_xform { compute_normal_mat(xform) } else { math.Mat3.IDENTITY }
+    let sun_n = opts.sun_dir.normalize_or_zero()
+    let bounce_n = opts.bounce_dir.normalize_or_zero()
+    let bounce_col = if opts.bounce_strength > 0.0 {
+        hex_to_linear_rgb(opts.bounce_color_hex, 0.0)
+    } else {
+        math.Vec3.ZERO
+    }
+
+    let rng = SeededRng.new(opts.seed)
+    let flags = StrokeFlags {
+        facing: opts.facing,
+        unlit: opts.unlit,
+        nofog: opts.nofog,
+        motion: opts.motion,
+        body: opts.body,
+        dome: opts.dome,
+        portal_clip: opts.portal_clip,
+    }
+
+    for _ in 0u32..opts.count {
+        let target = next_f32(mut rng) * total_area
+        let lo: u64 = 0u64
+        let hi: u64 = tri_count - 1u64
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            if cdf[mid] < target {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+
+        let i0 = mesh.indices[lo * 3u64].to_u64()
+        let i1 = mesh.indices[lo * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[lo * 3u64 + 2u64].to_u64()
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue
+        }
+
+        let r1 = next_f32(mut rng)
+        let r2 = next_f32(mut rng)
+        if r1 + r2 > 1.0 {
+            r1 = 1.0 - r1
+            r2 = 1.0 - r2
+        }
+        let r0 = 1.0 - r1 - r2
+
+        let p0 = if has_xform { xform.transform_point3(mesh.positions[i0]) } else { mesh.positions[i0] }
+        let p1 = if has_xform { xform.transform_point3(mesh.positions[i1]) } else { mesh.positions[i1] }
+        let p2 = if has_xform { xform.transform_point3(mesh.positions[i2]) } else { mesh.positions[i2] }
+
+        let pos = p0.scale(r0).add(p1.scale(r1)).add(p2.scale(r2))
+
+        let face_n = p1.sub(p0).cross(p2.sub(p0)).normalize_or_zero()
+        let n0 = if has_normals {
+            let raw = if has_xform { norm_mat.mul_vec3(mesh.normals[i0]) } else { mesh.normals[i0] }
+            raw.normalize_or_zero()
+        } else {
+            face_n
+        }
+        let n1 = if has_normals {
+            let raw = if has_xform { norm_mat.mul_vec3(mesh.normals[i1]) } else { mesh.normals[i1] }
+            raw.normalize_or_zero()
+        } else {
+            face_n
+        }
+        let n2 = if has_normals {
+            let raw = if has_xform { norm_mat.mul_vec3(mesh.normals[i2]) } else { mesh.normals[i2] }
+            raw.normalize_or_zero()
+        } else {
+            face_n
+        }
+
+        let norm = n0.scale(r0).add(n1.scale(r1)).add(n2.scale(r2)).normalize_or_zero()
+        if norm.length_sq() < 1e-6 {
+            norm = math.Vec3.Y
+        }
+
+        let ref_up = if std.f32.abs(norm.y) < 0.92 { math.Vec3.Y } else { math.Vec3.X }
+        let tang = if opts.flow_mode == FLOW_UP {
+            ref_up.sub(norm.scale(ref_up.dot(norm))).normalize_or_zero()
+        } else if opts.flow_mode == FLOW_SLOPE {
+            let projected = math.Vec3.Y.sub(norm.scale(norm.y))
+            if projected.length_sq() < 1e-4 { math.Vec3.X } else { projected.normalize_or_zero() }
+        } else if opts.flow_mode == FLOW_CONTOUR {
+            ref_up.cross(norm).normalize_or_zero()
+        } else {
+            let base_t = ref_up.cross(norm).normalize_or_zero()
+            let ang = next_f32(mut rng) * std.f32.TAU
+            math.Quat.from_axis_angle(norm, ang).mul_vec3(base_t).normalize_or_zero()
+        }
+
+        let (k_along, k_across) = if has_normals {
+            estimate_triangle_curvature(p0, p1, p2, n0, n1, n2, tang, norm)
+        } else {
+            (0.0f32, 0.0f32)
+        }
+
+        let len = range(mut rng, opts.len_min, opts.len_max)
+        let wid = len * opts.width_ratio * range(mut rng, 0.82, 1.18)
+        let bend = range(mut rng, opts.bend_min, opts.bend_max)
+        let stroke_seed = next_f32(mut rng)
+        let ao = range(mut rng, opts.ao_min, opts.ao_max)
+        let delay = stroke_front_at(pos, stroke_seed, opts.origin, opts.front_radius)
+
+        let hex_col = pick_palette_hex(palette, next_f32(mut rng), mut rng)
+        let col = hex_to_linear_rgb(hex_col, opts.value_shift)
+        if opts.bounce_strength > 0.0 {
+            let b_dot = std.f32.clamp(norm.dot(bounce_n) * 0.5 + 0.5, 0.0, 1.0)
+            let b_w = std.f32.clamp(b_dot * opts.bounce_strength, 0.0, 1.0)
+            col = col.lerp(bounce_col, b_w)
+        }
+
+        let sun_vis = if opts.use_sun_vis && !opts.unlit {
+            std.f32.clamp(norm.dot(sun_n) * 0.5 + 0.5, 0.12, 1.0)
+        } else {
+            1.0
+        }
+
+        let chosen_brush = pick_brush_array(opts.brushes, opts.brush_count, mut rng)
+        let spec = StrokeSpec {
+            pos: pos,
+            part_id: opts.part_id,
+            dir: tang,
+            len: len,
+            normal: norm,
+            wid: wid,
+            color: col,
+            emit: opts.emit,
+            seed: stroke_seed,
+            brush: chosen_brush,
+            flags: flags,
+            delay: delay,
+            ao: ao,
+            bend: bend,
+            lift: opts.lift + next_f32(mut rng) * 0.03,
+            kappa_along: k_along,
+            kappa_across: k_across,
+            sun_vis: sun_vis,
+        }
+
+        if opts.under_pass || opts.top_pass {
+            let do_under = opts.under_pass && next_f32(mut rng) < opts.under_chance
+            let do_top = opts.top_pass && next_f32(mut rng) < opts.top_chance
+            add_layered_stroke(mut buf, spec, LayeredStrokeOptions {
+                under: do_under,
+                top: do_top,
+                under_scale: opts.under_scale,
+                top_scale: opts.top_scale,
+                under_brush: opts.under_brush,
+                top_brush: opts.top_brush,
+                override_under_brush: true,
+            })
+        } else {
+            add_stroke(mut buf, spec)
+        }
+    }
+}
+
+pub struct CurveScatterOptions {
+    pub count: u32 = 120u32
+    pub seed: u32 = 809u32
+    pub brushes: [u32; 4] = [10u32, 10u32, 10u32, 10u32]
+    pub brush_count: u32 = 1u32
+    pub length_scale: f32 = 1.65
+    pub width: f32 = 0.22
+    pub jitter_radius: f32 = 0.06
+    pub facing: u32 = STROKE_FACING_RIBBON
+    pub emit: f32 = 0.65
+    pub unlit: bool = true
+    pub nofog: bool = false
+    pub motion: u32 = STROKE_MOTION_SWIRL
+    pub body: u32 = STROKE_BODY_STANDARD
+    pub portal_clip: bool = false
+    pub bend_amp: f32 = 0.08
+    pub sway: f32 = 0.3
+    pub part_u_min: f32 = 0.0
+    pub part_u_max: f32 = 1.0
+    pub catmull_rom: bool = true
+    pub closed: bool = false
+}
+
+priv fn eval_catmull_rom(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, t: f32) -> math.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let c0 = p1.scale(2.0)
+    let c1 = p2.sub(p0).scale(t)
+    let c2 = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3).scale(t2)
+    let c3 = p0.neg().add(p1.scale(3.0)).sub(p2.scale(3.0)).add(p3).scale(t3)
+    c0.add(c1).add(c2).add(c3).scale(0.5)
+}
+
+priv fn sample_curve_polyline(control_points: [math.Vec3], catmull_rom: bool, closed: bool) -> Vec<math.Vec3> {
+    let n = control_points.len()
+    let pts = Vec.new<math.Vec3>()
+    if n < 2u64 {
+        return pts
+    }
+    if !catmull_rom || n < 3u64 {
+        for i in 0u64..n {
+            pts.push(control_points[i])
+        }
+        if closed {
+            pts.push(control_points[0u64])
+        }
+        return pts
+    }
+
+    let segs: u64 = if closed { n } else { n - 1u64 }
+    let sub_steps: u64 = 12u64
+    for s in 0u64..segs {
+        let i1 = s % n
+        let i2 = (s + 1u64) % n
+        let i0 = if closed {
+            (s + n - 1u64) % n
+        } else if s == 0u64 {
+            0u64
+        } else {
+            s - 1u64
+        }
+        let i3 = if closed {
+            (s + 2u64) % n
+        } else if s + 2u64 >= n {
+            n - 1u64
+        } else {
+            s + 2u64
+        }
+        let p0 = control_points[i0]
+        let p1 = control_points[i1]
+        let p2 = control_points[i2]
+        let p3 = control_points[i3]
+        for k in 0u64..sub_steps {
+            let t = k.to_f32() / sub_steps.to_f32()
+            pts.push(eval_catmull_rom(p0, p1, p2, p3, t))
+        }
+    }
+    if closed {
+        pts.push(control_points[0u64])
+    } else {
+        pts.push(control_points[n - 1u64])
+    }
+    pts
+}
+
+/// Scatters tangent-aligned brushstrokes along a polyline or Catmull-Rom curve.
+pub fn scatter_curve_strokes(
+    mut buf: StrokeBuffer,
+    control_points: [math.Vec3],
+    palette: [u32],
+    opts: CurveScatterOptions,
+) {
+    if control_points.len() < 2u64 || opts.count == 0u32 {
+        return
+    }
+    let poly = sample_curve_polyline(control_points, opts.catmull_rom, opts.closed)
+    let m = poly.len()
+    if m < 2u64 {
+        return
+    }
+
+    let cum = Vec.with_capacity<f32>(m)
+    let total_len: f32 = 0.0
+    cum.push(0.0)
+    for i in 1u64..m {
+        total_len += poly[i].distance(poly[i - 1u64])
+        cum.push(total_len)
+    }
+    if total_len <= 1e-6 {
+        return
+    }
+
+    let rng = SeededRng.new(opts.seed)
+    let seg_len = (total_len / opts.count.to_f32()) * opts.length_scale
+    let flags = StrokeFlags {
+        facing: opts.facing,
+        unlit: opts.unlit,
+        nofog: opts.nofog,
+        motion: opts.motion,
+        body: opts.body,
+        portal_clip: opts.portal_clip,
+    }
+
+    for i in 0u32..opts.count {
+        let u_curve = (i.to_f32() + 0.5) / opts.count.to_f32()
+        let dist_target = u_curve * total_len
+
+        let lo: u64 = 0u64
+        let hi: u64 = m - 2u64
+        while lo < hi {
+            let mid = (lo + hi + 1u64) >> 1u64
+            if cum[mid] <= dist_target {
+                lo = mid
+            } else {
+                hi = mid - 1u64
+            }
+        }
+
+        let seg_d = cum[lo + 1u64] - cum[lo]
+        let frac = if seg_d > 1e-6 {
+            std.f32.clamp((dist_target - cum[lo]) / seg_d, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let pt = poly[lo].lerp(poly[lo + 1u64], frac)
+        let tan = poly[lo + 1u64].sub(poly[lo]).normalize_or_zero()
+        if tan.length_sq() < 1e-6 {
+            tan = math.Vec3.X
+        }
+
+        let ref_v = if std.f32.abs(tan.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+        let side_a = tan.cross(ref_v).normalize_or_zero()
+        let side_b = tan.cross(side_a).normalize_or_zero()
+
+        let jr = opts.jitter_radius * std.f32.sqrt(next_f32(mut rng))
+        let ja = next_f32(mut rng) * std.f32.TAU
+        let jittered_pt = pt.add(side_a.scale(std.f32.cos(ja) * jr)).add(side_b.scale(std.f32.sin(ja) * jr))
+
+        let col_hex = pick_palette_hex(palette, u_curve, mut rng)
+        let col = hex_to_linear_rgb(col_hex, 0.0)
+        let part_id = opts.part_u_min + (opts.part_u_max - opts.part_u_min) * u_curve
+        let chosen_brush = pick_brush_array(opts.brushes, opts.brush_count, mut rng)
+
+        add_stroke(mut buf, StrokeSpec {
+            pos: jittered_pt,
+            part_id: part_id,
+            dir: tan,
+            normal: side_a,
+            len: seg_len * range(mut rng, 0.82, 1.18),
+            wid: opts.width * range(mut rng, 0.78, 1.22),
+            color: col,
+            emit: opts.emit,
+            brush: chosen_brush,
+            flags: flags,
+            bend: (next_f32(mut rng) - 0.5) * 2.0 * opts.bend_amp,
+            sway: opts.sway * range(mut rng, 0.7, 1.3),
+            seed: next_f32(mut rng),
+            delay: std.f32.clamp(u_curve * 0.9, 0.02, 0.95),
+        })
+    }
+}
+
+pub struct RingScatterOptions {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub inner_radius: f32 = 42.0
+    pub outer_radius: f32 = 74.0
+    pub count: u32 = 420u32
+    pub seed: u32 = 907u32
+    pub brushes: [u32; 4] = [2u32, 4u32, 10u32, 2u32]
+    pub brush_count: u32 = 3u32
+    pub len_min: f32 = 4.5
+    pub len_max: f32 = 11.0
+    pub wid_min: f32 = 0.65
+    pub wid_max: f32 = 1.85
+    pub tilt: math.Vec3 = math.Vec3.new(1.22, 0.25, -0.18)
+    pub thickness: f32 = 0.6
+    pub spiral_pitch: f32 = 0.0
+    pub emit: f32 = 0.14
+    pub unlit: bool = true
+    pub nofog: bool = true
+    pub dome: bool = false
+    pub portal_clip: bool = false
+    pub facing: u32 = STROKE_FACING_SURFACE
+    pub body: u32 = STROKE_BODY_STANDARD
+    pub motion: u32 = STROKE_MOTION_SWIRL
+    pub gold_chance: f32 = 0.0
+}
+
+/// Scatters planar or tilted ring brushstrokes (rings, Event Horizon vortex bands, orbital ribbons).
+pub fn scatter_ring_strokes(mut buf: StrokeBuffer, palette: [u32], opts: RingScatterOptions) {
+    if opts.count == 0u32 {
+        return
+    }
+    let rng = SeededRng.new(opts.seed)
+    let quat = math.Quat.from_euler(math.EulerRot.Xyz, opts.tilt.x, opts.tilt.y, opts.tilt.z)
+    let world_n = quat.mul_vec3(math.Vec3.Z).normalize_or_zero()
+    let bend_sign: f32 = if opts.spiral_pitch >= 0.0 { 1.0 } else { -1.0 }
+
+    for _ in 0u32..opts.count {
+        let rn = next_f32(mut rng)
+        let r = opts.inner_radius + rn * (opts.outer_radius - opts.inner_radius)
+        let ang = next_f32(mut rng) * std.f32.TAU
+        let z_off = (next_f32(mut rng) - 0.5) * opts.thickness
+
+        let local_p = math.Vec3.new(std.f32.cos(ang) * r, std.f32.sin(ang) * r, z_off)
+        let world_p = opts.center.add(quat.mul_vec3(local_p))
+
+        let tx = -std.f32.sin(ang) - std.f32.cos(ang) * opts.spiral_pitch
+        let ty = std.f32.cos(ang) - std.f32.sin(ang) * opts.spiral_pitch
+        let world_t = quat.mul_vec3(math.Vec3.new(tx, ty, 0.0).normalize_or_zero()).normalize_or_zero()
+
+        let len = range(mut rng, opts.len_min, opts.len_max)
+        let wid = range(mut rng, opts.wid_min, opts.wid_max)
+        let col_t = std.f32.fract(rn * 0.8 + next_f32(mut rng) * 0.2)
+        let col = hex_to_linear_rgb(pick_palette_hex(palette, col_t, mut rng), 0.0)
+        let is_gold = opts.gold_chance > 0.0 && next_f32(mut rng) < opts.gold_chance
+        let chosen_brush = pick_brush_array(opts.brushes, opts.brush_count, mut rng)
+
+        add_stroke(mut buf, StrokeSpec {
+            pos: world_p,
+            dir: world_t,
+            normal: world_n,
+            len: len,
+            wid: wid,
+            color: col,
+            emit: if is_gold { opts.emit + 0.35 } else { opts.emit },
+            brush: chosen_brush,
+            flags: StrokeFlags {
+                facing: opts.facing,
+                unlit: opts.unlit,
+                nofog: opts.nofog,
+                motion: opts.motion,
+                body: if is_gold { STROKE_BODY_GOLD_LEAF } else { opts.body },
+                dome: opts.dome,
+                portal_clip: opts.portal_clip,
+            },
+            bend: (0.14 + next_f32(mut rng) * 0.14) * bend_sign,
+            lift: (next_f32(mut rng) - 0.5) * 0.25,
+            sway: 0.12 + next_f32(mut rng) * 0.24,
+            seed: next_f32(mut rng),
+            delay: 0.04,
+        })
+    }
+}
+
+pub struct SphereScatterOptions {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 32.0
+    pub count: u32 = 950u32
+    pub seed: u32 = 709u32
+    pub brushes: [u32; 4] = [2u32, 1u32, 8u32, 2u32]
+    pub brush_count: u32 = 3u32
+    pub len_min: f32 = 4.2
+    pub len_max: f32 = 8.6
+    pub width_ratio: f32 = 0.38
+    pub band_freq: f32 = 7.5
+    pub tilt: math.Vec3 = math.Vec3.new(0.22, 0.0, 0.32)
+    pub unlit: bool = false
+    pub nofog: bool = true
+    pub dome: bool = false
+    pub portal_clip: bool = false
+    pub emit: f32 = 0.08
+    pub gold_chance: f32 = 0.0
+    pub motion: u32 = STROKE_MOTION_SWIRL
+    pub under_pass: bool = true
+    pub under_scale: f32 = 1.55
+    pub sun_dir: math.Vec3 = math.Vec3.new(-0.42, 0.56, 0.71)
+}
+
+/// Scatters banded latitudinal brushstrokes across a sphere with analytic curvature and sunVis.
+pub fn scatter_sphere_strokes(mut buf: StrokeBuffer, palette: [u32], opts: SphereScatterOptions) {
+    if opts.count == 0u32 {
+        return
+    }
+    let rng = SeededRng.new(opts.seed)
+    let quat = math.Quat.from_euler(math.EulerRot.Xyz, opts.tilt.x, opts.tilt.y, opts.tilt.z)
+    let golden_angle = std.f32.PI * (3.0 - std.f32.sqrt(5.0))
+    let safe_r = std.f32.max(0.05, opts.radius)
+    let kappa = std.f32.clamp(1.0 / safe_r, -4.0, 4.0)
+    let sun_n = opts.sun_dir.normalize_or_zero()
+
+    for i in 0u32..opts.count {
+        let y_base = 1.0 - ((i.to_f32() + 0.5) / opts.count.to_f32()) * 2.0
+        let y = std.f32.clamp(y_base + (next_f32(mut rng) - 0.5) * 0.03, -0.985, 0.985)
+        let r_lat = std.f32.sqrt(std.f32.max(0.001, 1.0 - y * y))
+        let theta = i.to_f32() * golden_angle + (next_f32(mut rng) - 0.5) * 0.14
+
+        let local_pos = math.Vec3.new(std.f32.cos(theta) * r_lat, y, std.f32.sin(theta) * r_lat)
+        let local_tang = math.Vec3.new(
+            -std.f32.sin(theta),
+            std.f32.sin(theta * 2.0 + y * 5.0) * 0.16,
+            std.f32.cos(theta),
+        ).normalize_or_zero()
+
+        let world_norm = quat.mul_vec3(local_pos).normalize_or_zero()
+        let world_tang = quat.mul_vec3(local_tang).normalize_or_zero()
+        let world_pos = opts.center.add(world_norm.scale(safe_r))
+
+        let band_wave = 0.5 + 0.5 * std.f32.sin(y * opts.band_freq + std.f32.sin(theta * 2.0 + y * 3.0) * 0.9)
+        let color_t = std.f32.clamp(band_wave * 0.78 + next_f32(mut rng) * 0.22, 0.0, 0.999)
+        let col = hex_to_linear_rgb(pick_palette_hex(palette, color_t, mut rng), 0.0)
+        let is_gold = opts.gold_chance > 0.0 && next_f32(mut rng) < opts.gold_chance && band_wave > 0.65
+
+        let len = range(mut rng, opts.len_min, opts.len_max)
+        let wid = len * opts.width_ratio * range(mut rng, 0.85, 1.15)
+        let chosen_brush = pick_brush_array(opts.brushes, opts.brush_count, mut rng)
+        let sun_vis = if opts.unlit {
+            1.0
+        } else {
+            std.f32.clamp(world_norm.dot(sun_n) * 0.5 + 0.5, 0.12, 1.0)
+        }
+
+        let spec = StrokeSpec {
+            pos: world_pos,
+            dir: world_tang,
+            normal: world_norm,
+            len: len,
+            wid: wid,
+            color: col,
+            emit: if is_gold { opts.emit + 0.25 } else { opts.emit },
+            brush: chosen_brush,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_SURFACE,
+                unlit: opts.unlit,
+                nofog: opts.nofog,
+                motion: opts.motion,
+                body: if is_gold { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+                dome: opts.dome,
+                portal_clip: opts.portal_clip,
+            },
+            bend: (next_f32(mut rng) - 0.5) * 0.22,
+            lift: 0.12 + next_f32(mut rng) * 0.28,
+            sway: 0.15 + next_f32(mut rng) * 0.2,
+            seed: next_f32(mut rng),
+            delay: 0.04,
+            ao: 0.85 + 0.25 * band_wave,
+            kappa_along: kappa,
+            kappa_across: kappa,
+            sun_vis: sun_vis,
+        }
+
+        if opts.under_pass && (i % 3u32) == 0u32 {
+            add_layered_stroke(mut buf, spec, LayeredStrokeOptions {
+                under: true,
+                top: false,
+                under_scale: opts.under_scale,
+                under_brush: BRUSH_FLAT,
+                override_under_brush: true,
+            })
+        } else {
+            add_stroke(mut buf, spec)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct DomeScatterOptions {
+    pub radius: f32 = 390.0
+    pub sky_count: u32 = 1600u32
+    pub nebula_count: u32 = 340u32
+    pub star_count: u32 = 160u32
+    pub halo_star_count: u32 = 26u32
+    pub seed: u32 = 5051u32
+}
+
+/// Scatters swirling Painted Sky Dome brushstrokes, painted nebula banks, and concentric star Halo rings
+/// into solid (opaque) and additive StrokeBuffers.
+pub fn scatter_dome_strokes(
+    mut solid_buf: StrokeBuffer,
+    mut additive_buf: StrokeBuffer,
+    opts: DomeScatterOptions,
+) {
+    let sky_palette: [u32; 6] = [
+        0x0D_1324u32, 0x16_2038u32, 0x1E_2C4Bu32,
+        0x27_2642u32, 0x35_2236u32, 0x11_1829u32,
+    ]
+    let nebula_palette: [u32; 5] = [
+        0x2D_244Au32, 0x4B_2A42u32, 0x1D_3A54u32,
+        0x6B_3634u32, 0x31_446Bu32,
+    ]
+    let star_palette: [u32; 4] = [
+        0xFF_F2D4u32, 0xFF_D394u32, 0xC9_E2FFu32, 0xFF_9B70u32,
+    ]
+
+    let rng = SeededRng.new(opts.seed)
+    let sky_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        solid: true,
+        dome: true,
+    }
+
+    // 1. Layered swirling sky vault brushstrokes
+    for i in 0u32..opts.sky_count {
+        let u = next_f32(mut rng) * 2.0 - 1.0
+        let theta = next_f32(mut rng) * std.f32.TAU
+        let s = std.f32.sqrt(std.f32.max(0.001, 1.0 - u * u))
+        let dir = math.Vec3.new(s * std.f32.cos(theta), u, s * std.f32.sin(theta))
+
+        let swirl_pitch = std.f32.sin(theta * 3.0 + u * 4.5) * 0.55
+            + std.f32.cos(theta * 2.0 - u * 3.2) * 0.35
+        let raw_tang = math.Vec3.new(-std.f32.sin(theta), swirl_pitch, std.f32.cos(theta))
+        let tang = raw_tang.sub(dir.scale(raw_tang.dot(dir))).normalize_or_zero()
+
+        let r = opts.radius - next_f32(mut rng) * 22.0
+        let pos = dir.scale(r)
+        let elev = std.f32.abs(u)
+        let pal_t = std.f32.clamp((1.0 - elev) * 0.65 + next_f32(mut rng) * 0.35, 0.0, 0.999)
+        let col = hex_to_linear_rgb(pick_palette_hex(sky_palette, pal_t, mut rng), 0.0)
+        let len = 34.0 + next_f32(mut rng) * 44.0
+        let wid = 8.5 + next_f32(mut rng) * 14.5
+        let brush = if (i % 5u32) == 0u32 {
+            BRUSH_DRY_FLAT
+        } else if (i % 3u32) == 0u32 {
+            BRUSH_ROUND2
+        } else {
+            BRUSH_FLAT2
+        }
+
+        add_stroke(mut solid_buf, StrokeSpec {
+            pos: pos,
+            dir: tang,
+            normal: dir.neg(),
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 0.04,
+            brush: brush,
+            flags: sky_flags,
+            bend: (next_f32(mut rng) - 0.5) * 0.42,
+            sway: 0.08 + next_f32(mut rng) * 0.14,
+            seed: next_f32(mut rng),
+            delay: 0.01,
+            ao: 1.0,
+        })
+    }
+
+    // 2. Painted nebula banks sweeping across the sky vault
+    let nebula_centers: [math.Vec3; 5] = [
+        math.Vec3.new(-0.42, 0.24, -0.87).normalize_or_zero(),
+        math.Vec3.new(0.55, 0.18, -0.81).normalize_or_zero(),
+        math.Vec3.new(0.05, 0.48, -0.87).normalize_or_zero(),
+        math.Vec3.new(-0.72, -0.08, -0.68).normalize_or_zero(),
+        math.Vec3.new(0.12, -0.15, 0.98).normalize_or_zero(),
+    ]
+    let neb_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        dome: true,
+    }
+
+    for i in 0u32..opts.nebula_count {
+        let nc = nebula_centers[(i % 5u32).to_u64()]
+        let spread = 0.14 + next_f32(mut rng) * 0.48
+        let offset = math.Vec3.new(
+            (next_f32(mut rng) - 0.5) * spread,
+            (next_f32(mut rng) - 0.5) * spread * 0.6,
+            (next_f32(mut rng) - 0.5) * spread,
+        )
+        let dir = nc.add(offset).normalize_or_zero()
+        let raw_tang = dir.cross(math.Vec3.Y)
+        let base_tang = if raw_tang.length_sq() < 0.001 { math.Vec3.X } else { raw_tang.normalize_or_zero() }
+        let tang = math.Quat.from_axis_angle(dir, (next_f32(mut rng) - 0.5) * 0.9)
+            .mul_vec3(base_tang)
+            .normalize_or_zero()
+
+        let r = opts.radius - 26.0 - next_f32(mut rng) * 18.0
+        let col = hex_to_linear_rgb(pick_palette_hex(nebula_palette, next_f32(mut rng), mut rng), 0.0)
+        let is_add = (i % 3u32) == 0u32
+        let spec = StrokeSpec {
+            pos: dir.scale(r),
+            dir: tang,
+            normal: dir.neg(),
+            len: 28.0 + next_f32(mut rng) * 42.0,
+            wid: 11.0 + next_f32(mut rng) * 18.0,
+            color: col,
+            emit: if is_add { 0.35 } else { 0.18 },
+            brush: if (i % 2u32) == 0u32 { BRUSH_WASH } else { BRUSH_FAN },
+            flags: neb_flags,
+            bend: (next_f32(mut rng) - 0.5) * 0.48,
+            sway: 0.09 + next_f32(mut rng) * 0.12,
+            seed: next_f32(mut rng),
+            delay: 0.01,
+        }
+        if is_add {
+            add_stroke(mut additive_buf, spec)
+        } else {
+            add_stroke(mut solid_buf, spec)
+        }
+    }
+
+    // 3. Hand-painted star dots and concentric Halo dash rings
+    let double_halo_cutoff = (opts.halo_star_count.to_f32() * 0.45).to_u32()
+    for i in 0u32..opts.star_count {
+        let u = next_f32(mut rng) * 2.0 - 1.0
+        let theta = next_f32(mut rng) * std.f32.TAU
+        let s = std.f32.sqrt(std.f32.max(0.001, 1.0 - u * u))
+        let r = opts.radius - 45.0 - next_f32(mut rng) * 25.0
+        let pos = math.Vec3.new(s * std.f32.cos(theta) * r, u * r, s * std.f32.sin(theta) * r)
+        let col = hex_to_linear_rgb(pick_palette_hex(star_palette, next_f32(mut rng), mut rng), 0.0)
+        let is_major = i < opts.halo_star_count
+        let sz = if is_major { 2.6 + next_f32(mut rng) * 2.2 } else { 1.1 + next_f32(mut rng) * 1.8 }
+
+        add_stroke(mut additive_buf, StrokeSpec {
+            pos: pos,
+            dir: math.Vec3.X,
+            normal: math.Vec3.Z,
+            len: sz,
+            wid: sz,
+            color: col,
+            emit: if is_major { 1.25 } else { 0.75 },
+            brush: if is_major { BRUSH_DAB } else { BRUSH_DOT },
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                nofog: true,
+                body: if is_major { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+                dome: true,
+            },
+            seed: next_f32(mut rng),
+            delay: 0.01,
+        })
+
+        if is_major {
+            let halo_r1 = 5.4 + next_f32(mut rng) * 3.8
+            let halo_col = col.scale(0.72)
+            let dir_sign1: f32 = if next_f32(mut rng) > 0.5 { 1.0 } else { -1.0 }
+            add_halo_ring(mut additive_buf, HaloRingSpec {
+                center: pos,
+                radius: halo_r1,
+                count: 9u32,
+                color: halo_col,
+                emit: 0.62,
+                brush: BRUSH_ROUND,
+                width: 1.05 + next_f32(mut rng) * 0.65,
+                arc_fill: 0.56,
+                speed: dir_sign1 * (0.09 + next_f32(mut rng) * 0.14),
+                seed: next_f32(mut rng),
+                dome: true,
+                body: STROKE_BODY_GOLD_LEAF,
+            })
+
+            if i < double_halo_cutoff {
+                let dir_sign2: f32 = if next_f32(mut rng) > 0.5 { -1.0 } else { 1.0 }
+                add_halo_ring(mut additive_buf, HaloRingSpec {
+                    center: pos,
+                    radius: halo_r1 * 1.72,
+                    count: 13u32,
+                    color: halo_col,
+                    emit: 0.42,
+                    brush: BRUSH_DRY_ROUND,
+                    width: 0.85 + next_f32(mut rng) * 0.5,
+                    arc_fill: 0.48,
+                    speed: dir_sign2 * (0.06 + next_f32(mut rng) * 0.10),
+                    seed: next_f32(mut rng),
+                    dome: true,
+                })
+            }
+        }
+    }
+}
+
+/// Builds the initial 3D painterly tracer-bullet Stroke Cloud (~900+ strokes) at z = 0:
+/// a sculpted painted stone torus + faceted core with warm amber/crimson impasto brushwork,
+/// orbiting Gold Leaf halo rings, and glowing ember filaments & accents.
+pub fn build_tracer_bullet_scene() -> (StrokeBuffer, StrokeBuffer) {
+    let opaque = StrokeBuffer.with_capacity(900u32)
+    let additive = StrokeBuffer.with_capacity(320u32)
+
+    // 1. Sculpted painted stone torus framed by warm ochre, crimson, and slate-indigo impasto
+    let torus = build_torus_mesh(5.8, 1.85, 18u32, 36u32)
+    let torus_xform = math.Mat4.from_rotation_x(0.32).mul(math.Mat4.from_rotation_y(-0.24))
+    let torus_palette: [u32; 6] = [
+        0x2C_3144u32, // deep slate shadow
+        0x52_3642u32, // warm plum umber
+        0xA6_442Cu32, // burnt sienna crimson
+        0xD8_6E32u32, // vivid cadmium amber
+        0xF2_B263u32, // sunlit Naples ochre
+        0x48_5A78u32, // cool cobalt bounce
+    ]
+    scatter_surface_strokes(mut opaque, torus, torus_palette, SurfaceScatterOptions {
+        count: 340u32,
+        seed: 1011u32,
+        brushes: [BRUSH_KNIFE, BRUSH_FLAT, BRUSH_ROUND2, BRUSH_DRY_FLAT],
+        brush_count: 4u32,
+        under_brush: BRUSH_FLAT,
+        top_brush: BRUSH_DAB,
+        len_min: 1.05,
+        len_max: 2.15,
+        width_ratio: 0.44,
+        facing: STROKE_FACING_SURFACE,
+        flow_mode: FLOW_CONTOUR,
+        under_pass: true,
+        top_pass: true,
+        under_scale: 1.48,
+        top_scale: 0.54,
+        under_chance: 0.55,
+        top_chance: 0.28,
+        transform: .Some(torus_xform),
+        origin: math.Vec3.ZERO,
+        front_radius: 11.0,
+        lift: 0.04,
+        bounce_dir: math.Vec3.new(0.2, -0.85, 0.45),
+        bounce_color_hex: 0x35_496Bu32,
+        bounce_strength: 0.24,
+    })
+
+    // 2. Sculpted central faceted stone core (subdivided icosahedron, detail = 2)
+    let core = build_icosahedron_mesh(2u32)
+    let core_rng = SeededRng.new(2029u32)
+    for i in 0u64..core.positions.len() {
+        let p = core.positions[i]
+        let ridge = 1.0
+            + 0.14 * std.f32.sin(p.x * 4.2 + p.y * 3.1)
+            + 0.10 * std.f32.cos(p.z * 5.0 - p.y * 2.4)
+            + (next_f32(mut core_rng) - 0.5) * 0.05
+        core.positions[i] = p.scale(2.35 * ridge)
+    }
+    recompute_vertex_normals(mut core)
+
+    let core_palette: [u32; 5] = [
+        0xB8_3E2Au32, // deep vermilion
+        0xE0_6F32u32, // molten amber
+        0xF7_C873u32, // warm gold highlight
+        0x6E_343Cu32, // oxblood crevice
+        0xF5_DFB8u32, // cream impasto crest
+    ]
+    scatter_surface_strokes(mut opaque, core, core_palette, SurfaceScatterOptions {
+        count: 145u32,
+        seed: 2053u32,
+        brushes: [BRUSH_KNIFE, BRUSH_DAB, BRUSH_ROUND, BRUSH_FLAT2],
+        brush_count: 4u32,
+        under_brush: BRUSH_FLAT,
+        top_brush: BRUSH_DAB,
+        len_min: 0.72,
+        len_max: 1.45,
+        width_ratio: 0.48,
+        facing: STROKE_FACING_SURFACE,
+        flow_mode: FLOW_SLOPE,
+        under_pass: true,
+        top_pass: true,
+        under_scale: 1.42,
+        top_scale: 0.52,
+        under_chance: 0.50,
+        top_chance: 0.30,
+        origin: math.Vec3.ZERO,
+        front_radius: 5.5,
+        emit: 0.08,
+        lift: 0.03,
+        bounce_dir: math.Vec3.new(-0.3, -0.9, 0.2),
+        bounce_color_hex: 0x45_2A3Eu32,
+        bounce_strength: 0.20,
+    })
+
+    // 3. Orbiting Gold Leaf Halo rings & tilted gilded orbital band
+    add_halo_ring(mut additive, HaloRingSpec {
+        center: math.Vec3.ZERO,
+        radius: 8.6,
+        count: 24u32,
+        color: hex_to_linear_rgb(0xFF_D78Au32, 0.05),
+        emit: 0.92,
+        brush: BRUSH_ROUND,
+        width: 0.42,
+        arc_fill: 0.64,
+        speed: 0.22,
+        seed: 0.17,
+        body: STROKE_BODY_GOLD_LEAF,
+        bend: 0.16,
+    })
+    add_halo_ring(mut additive, HaloRingSpec {
+        center: math.Vec3.ZERO,
+        radius: 10.8,
+        count: 30u32,
+        color: hex_to_linear_rgb(0xFF_A45Cu32, 0.0),
+        emit: 0.68,
+        brush: BRUSH_DRY_ROUND,
+        width: 0.34,
+        arc_fill: 0.52,
+        speed: -0.15,
+        seed: 0.43,
+        body: STROKE_BODY_GOLD_LEAF,
+        bend: 0.12,
+        phase_offset: 0.25,
+    })
+
+    let ring_palette: [u32; 4] = [0xF6_CC7Cu32, 0xE8_8B47u32, 0xFF_E7B0u32, 0x9C_5842u32]
+    scatter_ring_strokes(mut opaque, ring_palette, RingScatterOptions {
+        center: math.Vec3.ZERO,
+        inner_radius: 7.4,
+        outer_radius: 9.6,
+        count: 96u32,
+        seed: 3011u32,
+        brushes: [BRUSH_FLAT, BRUSH_DRY_FLAT, BRUSH_LINER, BRUSH_ROUND],
+        brush_count: 4u32,
+        len_min: 1.25,
+        len_max: 2.8,
+        wid_min: 0.22,
+        wid_max: 0.52,
+        tilt: math.Vec3.new(1.18, 0.34, -0.22),
+        thickness: 0.45,
+        spiral_pitch: 0.08,
+        emit: 0.24,
+        unlit: false,
+        nofog: false,
+        body: STROKE_BODY_GOLD_LEAF,
+        gold_chance: 0.45,
+    })
+
+    // 4. Sweeping luminous ember arcs in additive StrokeBuffer
+    let arc_pts: [math.Vec3; 7] = [
+        math.Vec3.new(-9.5, -3.2, 2.2),
+        math.Vec3.new(-6.4, 3.6, 3.8),
+        math.Vec3.new(-1.8, 6.2, 1.4),
+        math.Vec3.new(3.2, 4.8, -2.2),
+        math.Vec3.new(7.4, 1.2, -3.1),
+        math.Vec3.new(9.2, -2.8, -0.8),
+        math.Vec3.new(5.6, -5.8, 2.4),
+    ]
+    let ember_palette: [u32; 4] = [0xFF_6E3Au32, 0xFF_A84Cu32, 0xFF_E394u32, 0xFF_7A54u32]
+    scatter_curve_strokes(mut additive, arc_pts, ember_palette, CurveScatterOptions {
+        count: 72u32,
+        seed: 4007u32,
+        brushes: [BRUSH_LINER, BRUSH_ROUND, BRUSH_LINER, BRUSH_ROUND],
+        brush_count: 2u32,
+        length_scale: 1.55,
+        width: 0.26,
+        jitter_radius: 0.28,
+        facing: STROKE_FACING_RIBBON,
+        emit: 1.05,
+        unlit: true,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_GOLD_LEAF,
+        bend_amp: 0.14,
+        sway: 0.38,
+    })
+
+    // 5. Floating glowing ember dabs orbiting the sculpture
+    let ember_rng = SeededRng.new(5021u32)
+    let ember_flags = StrokeFlags {
+        facing: STROKE_FACING_BILLBOARD,
+        unlit: true,
+        motion: STROKE_MOTION_PULSE,
+        body: STROKE_BODY_GOLD_LEAF,
+    }
+    for _ in 0u32..56u32 {
+        let ang = next_f32(mut ember_rng) * std.f32.TAU
+        let elev = (next_f32(mut ember_rng) - 0.5) * 8.4
+        let rad = range(mut ember_rng, 3.2, 11.4)
+        let pos = math.Vec3.new(std.f32.cos(ang) * rad, elev, std.f32.sin(ang) * rad)
+        let sz = range(mut ember_rng, 0.24, 0.68)
+        let col = hex_to_linear_rgb(pick_palette_hex(ember_palette, next_f32(mut ember_rng), mut ember_rng), 0.1)
+        add_stroke(mut additive, StrokeSpec {
+            pos: pos,
+            dir: math.Vec3.X,
+            normal: math.Vec3.Z,
+            len: sz,
+            wid: sz,
+            color: col,
+            emit: range(mut ember_rng, 0.85, 1.45),
+            brush: if next_f32(mut ember_rng) > 0.45 { BRUSH_DAB } else { BRUSH_DOT },
+            flags: ember_flags,
+            sway: range(mut ember_rng, 0.2, 0.65),
+            seed: next_f32(mut ember_rng),
+            delay: 0.03,
+        })
+    }
+
+    (opaque, additive)
+}

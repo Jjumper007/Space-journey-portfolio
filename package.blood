@@ -1,0 +1,18 @@
+Package {
+    name: "painted_ignition"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "ignition_engine_bytes",
+            "ignition_manifest_bytes",
+            "ignition_input_bytes",
+            "ignition_plan_bytes",
+            "ignition_max_strokes",
+            "ignition_init",
+            "ignition_frame",
+        ]
+    }
+}

@@ -1,0 +1,404 @@
+namespace painted_ignition
+
+// Tests for Ticket 03: Entry Portal Architecture —
+// Anchor Monoliths, Event Horizon, Perimeter Plasma, Alignment Beams, and Fiery Core Point Light.
+
+priv fn portal_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn assert_portal_strokes_finite(buf: StrokeBuffer) {
+    assert buf.count > 0u32
+    let expected_len = buf.count.to_u64() * STROKE_FLOATS.to_u64()
+    assert buf.data.len() == expected_len
+    for i in 0u64..expected_len {
+        assert std.f32.is_finite(buf.data[i])
+    }
+}
+
+priv fn assert_portal_buffers_identical(a: StrokeBuffer, b: StrokeBuffer) {
+    assert a.count == b.count
+    assert a.data.len() == b.data.len()
+    for i in 0u64..a.data.len() {
+        assert a.data[i] == b.data[i]
+    }
+}
+
+priv fn portal_find_batch_by_slot(plan: FramePlan, slot: PortalBatchSlot) -> Option<DrawBatch> {
+    let n = plan.batch_count.to_u64()
+    for i in 0u64..n {
+        let b = plan.batches[i]
+        if b.first_stroke == slot.first_stroke && b.stroke_count == slot.stroke_count {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+test "entry portal stroke cloud generation is deterministic and all floats are finite" {
+    let cloud_a = build_entry_portal_cloud()
+    let cloud_b = build_entry_portal_cloud()
+
+    assert_portal_strokes_finite(cloud_a.monolith_solid)
+    assert_portal_strokes_finite(cloud_a.vortex_solid)
+    assert_portal_strokes_finite(cloud_a.vortex_additive)
+    assert_portal_strokes_finite(cloud_a.rim_plasma_additive)
+    assert_portal_strokes_finite(cloud_a.alignment_beams_additive)
+
+    assert_portal_buffers_identical(cloud_a.monolith_solid, cloud_b.monolith_solid)
+    assert_portal_buffers_identical(cloud_a.vortex_solid, cloud_b.vortex_solid)
+    assert_portal_buffers_identical(cloud_a.vortex_additive, cloud_b.vortex_additive)
+    assert_portal_buffers_identical(cloud_a.rim_plasma_additive, cloud_b.rim_plasma_additive)
+    assert_portal_buffers_identical(cloud_a.alignment_beams_additive, cloud_b.alignment_beams_additive)
+
+    // Verify healthy stroke counts across all 5 Entry Portal batches
+    assert cloud_a.monolith_solid.count >= 1600u32
+    assert cloud_a.vortex_solid.count >= 700u32
+    assert cloud_a.vortex_additive.count >= 200u32
+    assert cloud_a.rim_plasma_additive.count >= 500u32
+    assert cloud_a.alignment_beams_additive.count >= 220u32
+}
+
+test "anchor monoliths sit on perimeter ring with central threshold clearance and front +Z runes" {
+    let monoliths = portal_anchor_monoliths()
+    assert monoliths.len() == 8u64
+
+    // 1. All 8 Anchor Monolith centers lie on the perimeter ring (10.5 <= hypot(x, y) <= 15.0)
+    for i in 0u64..8u64 {
+        let m = monoliths[i]
+        let r_xy = std.f32.hypot(m.pos.x, m.pos.y)
+        assert r_xy >= 10.5 && r_xy <= 15.0
+        assert m.seed >= 1103u32 && m.seed <= 8849u32
+    }
+
+    // 2. Faceted monolith mesh has detail=2 icosahedron topology (162 verts, 320 tris)
+    //    with clipped radii in [0.48, 1.06] and flat +Z tablet face.
+    let mesh = build_faceted_monolith_mesh(monoliths[0u64].seed)
+    assert mesh.positions.len() == 162u64
+    assert mesh.indices.len() == 960u64
+    let min_r: f32 = 10.0
+    let max_r: f32 = 0.0
+    let max_front_z: f32 = 0.0
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let r = p.length()
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if p.z > max_front_z { max_front_z = p.z }
+    }
+    assert min_r >= 0.47 && max_r <= 1.07
+    assert max_front_z <= 0.68
+
+    // 3. Monolith stone strokes leave the central threshold (rXY < 7.5) completely clear,
+    //    while all 48 carved GOLD_LEAF runic strokes lie on the front +Z tablet of their monolith.
+    let cloud = build_entry_portal_cloud()
+    let stride = STROKE_FLOATS.to_u64()
+    let gold_rune_count: u32 = 0u32
+    let inward_warm_count: u32 = 0u32
+    let front_sunlit_count: u32 = 0u32
+    let front_total_count: u32 = 0u32
+
+    for i in 0u64..cloud.monolith_solid.count.to_u64() {
+        let base = i * stride
+        let px = cloud.monolith_solid.data[base]
+        let py = cloud.monolith_solid.data[base + 1u64]
+        let pz = cloud.monolith_solid.data[base + 2u64]
+        let nx = cloud.monolith_solid.data[base + 8u64]
+        let ny = cloud.monolith_solid.data[base + 9u64]
+        let nz = cloud.monolith_solid.data[base + 10u64]
+        let col_r = cloud.monolith_solid.data[base + 12u64]
+        let col_b = cloud.monolith_solid.data[base + 14u64]
+        let sun_vis = cloud.monolith_solid.data[base + 30u64]
+        let flags = unpack_stroke_flags(cloud.monolith_solid.data[base + 19u64].to_u32())
+
+        let r_xy = std.f32.hypot(px, py)
+        assert r_xy >= 7.5
+
+        if flags.body == STROKE_BODY_GOLD_LEAF {
+            gold_rune_count += 1u32
+            // Find nearest Anchor Monolith and verify front +Z tablet placement
+            let p = math.Vec3.new(px, py, pz)
+            let best_idx: u64 = 0u64
+            let best_d2: f32 = 1e9
+            for m_idx in 0u64..8u64 {
+                let d2 = p.distance_sq(monoliths[m_idx].pos)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_idx = m_idx
+                }
+            }
+            let owner = monoliths[best_idx]
+            let q = math.Quat.from_euler(math.EulerRot.Xyz, owner.rot.x, owner.rot.y, owner.rot.z)
+            let front_n = q.mul_vec3(math.Vec3.Z).normalize_or_zero()
+            let stroke_n = math.Vec3.new(nx, ny, nz).normalize_or_zero()
+            assert stroke_n.dot(front_n) > 0.99
+            let offset = p.sub(owner.pos)
+            assert offset.dot(front_n) > 0.8
+            assert flags.facing == STROKE_FACING_SURFACE
+            assert flags.unlit
+        } else {
+            // Check warm crimson-amber inward bounce pigment on inward-facing facets
+            let inward_dot = -(px / r_xy) * nx - (py / r_xy) * ny
+            if inward_dot > 0.35 && col_r > col_b * 3.0 {
+                inward_warm_count += 1u32
+            }
+            // Front (+Z) facets must receive direct +Z sun_vis illumination from the Entry Corridor
+            if nz > 0.7 {
+                front_total_count += 1u32
+                if sun_vis > 0.65 {
+                    front_sunlit_count += 1u32
+                }
+            }
+        }
+    }
+
+    assert gold_rune_count == 48u32
+    assert inward_warm_count >= 40u32
+    assert front_total_count > 100u32
+    assert front_sunlit_count * 10u32 >= front_total_count * 8u32
+}
+
+test "event horizon, perimeter plasma, and alignment beams carry expected stroke motions and geometry" {
+    let cloud = build_entry_portal_cloud()
+    let stride = STROKE_FLOATS.to_u64()
+
+    // Event Horizon solid: SWIRL surface strokes within portal ring
+    let solid_swirl: u32 = 0u32
+    for i in 0u64..cloud.vortex_solid.count.to_u64() {
+        let base = i * stride
+        let r_xy = std.f32.hypot(cloud.vortex_solid.data[base], cloud.vortex_solid.data[base + 1u64])
+        assert r_xy <= ENTRY_PORTAL_RING_RADIUS + 0.5
+        let flags = unpack_stroke_flags(cloud.vortex_solid.data[base + 19u64].to_u32())
+        if flags.motion == STROKE_MOTION_SWIRL {
+            solid_swirl += 1u32
+        }
+    }
+    assert solid_swirl == cloud.vortex_solid.count
+
+    // Event Horizon additive: fiery swirl core + billboard star specks
+    let add_swirl: u32 = 0u32
+    let star_specks: u32 = 0u32
+    for i in 0u64..cloud.vortex_additive.count.to_u64() {
+        let base = i * stride
+        let flags = unpack_stroke_flags(cloud.vortex_additive.data[base + 19u64].to_u32())
+        if flags.motion == STROKE_MOTION_SWIRL {
+            add_swirl += 1u32
+        }
+        if flags.facing == STROKE_FACING_BILLBOARD {
+            star_specks += 1u32
+        }
+    }
+    assert add_swirl >= 150u32
+    assert star_specks == 65u32
+
+    // Perimeter plasma additive: PULSE arcs + sparks + molten rune glow
+    let pulse_count: u32 = 0u32
+    let spark_count: u32 = 0u32
+    for i in 0u64..cloud.rim_plasma_additive.count.to_u64() {
+        let base = i * stride
+        let flags = unpack_stroke_flags(cloud.rim_plasma_additive.data[base + 19u64].to_u32())
+        if flags.motion == STROKE_MOTION_PULSE {
+            pulse_count += 1u32
+            if flags.facing == STROKE_FACING_BILLBOARD {
+                spark_count += 1u32
+            }
+        }
+    }
+    assert pulse_count == 520u32
+    assert spark_count == 160u32
+
+    // Alignment Beams additive: vertical + horizontal axes + concentric diffraction halo rings
+    let vert_count: u32 = 0u32
+    let horiz_count: u32 = 0u32
+    let halo_count: u32 = 0u32
+    for i in 0u64..cloud.alignment_beams_additive.count.to_u64() {
+        let base = i * stride
+        let px = cloud.alignment_beams_additive.data[base]
+        let py = cloud.alignment_beams_additive.data[base + 1u64]
+        let dx = cloud.alignment_beams_additive.data[base + 4u64]
+        let dy = cloud.alignment_beams_additive.data[base + 5u64]
+        let flags = unpack_stroke_flags(cloud.alignment_beams_additive.data[base + 19u64].to_u32())
+        if flags.facing == STROKE_FACING_HALO {
+            halo_count += 1u32
+        } else if std.f32.abs(px) < 1e-4 && std.f32.abs(dy) > 0.99 {
+            vert_count += 1u32
+        } else if std.f32.abs(py) < 1e-4 && std.f32.abs(dx) > 0.99 {
+            horiz_count += 1u32
+        }
+    }
+    assert vert_count == 102u32
+    assert horiz_count == 102u32
+    assert halo_count == 42u32
+}
+
+test "reversible threshold uniforms across approach, crossing, and retreat" {
+    let cloud = build_entry_portal_cloud()
+    let total_needed = cloud.monolith_solid.count
+        + cloud.vortex_solid.count
+        + cloud.vortex_additive.count
+        + cloud.rim_plasma_additive.count
+        + cloud.alignment_beams_additive.count
+    let slab = Vec.filled<f32>(total_needed.to_u64() * STROKE_FLOATS.to_u64(), 0.0)
+    let (slots, next_cursor) = register_entry_portal_into_slab(cloud, mut slab.slice_mut(0u64, slab.len()), 0u32)
+    assert next_cursor == total_needed
+    assert slots.monolith_solid.first_stroke == 0u32
+    assert slots.monolith_solid.stroke_count == cloud.monolith_solid.count
+
+    // Approach stage 1: far in Entry Corridor (z = 36, closed iris, closed beams)
+    let plan_far = FramePlan {}
+    write_entry_portal_batches(slots, 2.5, 36.0, 0.0, 0.0, 0.0, mut plan_far)
+    assert plan_far.batch_count == 5u32
+
+    let .Some(far_mono) = portal_find_batch_by_slot(plan_far, slots.monolith_solid) else {
+        assert false
+        return
+    }
+    let .Some(far_vsolid) = portal_find_batch_by_slot(plan_far, slots.vortex_solid) else {
+        assert false
+        return
+    }
+    let .Some(far_vadd) = portal_find_batch_by_slot(plan_far, slots.vortex_additive) else {
+        assert false
+        return
+    }
+    let .Some(far_plasma) = portal_find_batch_by_slot(plan_far, slots.rim_plasma_additive) else {
+        assert false
+        return
+    }
+    let .Some(far_beams) = portal_find_batch_by_slot(plan_far, slots.alignment_beams_additive) else {
+        assert false
+        return
+    }
+
+    assert far_mono.blend_mode == BLEND_OPAQUE
+    assert far_vsolid.blend_mode == BLEND_OPAQUE
+    assert far_vadd.blend_mode == BLEND_ADDITIVE
+    assert far_plasma.blend_mode == BLEND_ADDITIVE
+    assert far_beams.blend_mode == BLEND_ADDITIVE
+    assert portal_approx_eq(far_vsolid.iris_radius, 0.0, 1e-5)
+    assert portal_approx_eq(far_vadd.iris_radius, 0.0, 1e-5)
+    assert portal_approx_eq(far_vsolid.opacity, 1.0, 1e-5)
+    assert portal_approx_eq(far_vadd.opacity, 1.0, 1e-5)
+    assert portal_approx_eq(far_beams.retract_radius, 0.0, 1e-5)
+    assert portal_approx_eq(far_beams.opacity, 1.0, 1e-5)
+    // Vortex solid & additive share the exact same Z-rotation matrix (-time * 0.16)
+    let expected_rot = mat4_to_cols_array(math.Mat4.from_rotation_z(-2.5 * 0.16))
+    for k in 0u64..16u64 {
+        assert portal_approx_eq(far_vsolid.model_matrix[k], expected_rot[k], 1e-5)
+        assert portal_approx_eq(far_vadd.model_matrix[k], expected_rot[k], 1e-5)
+    }
+
+    // Approach stage 2: mid corridor (z = 12, beams retracting, iris dilating)
+    let plan_mid = FramePlan {}
+    write_entry_portal_batches(slots, 3.0, 12.0, 0.45, 6.2, 0.50, mut plan_mid)
+    let .Some(mid_vsolid) = portal_find_batch_by_slot(plan_mid, slots.vortex_solid) else {
+        assert false
+        return
+    }
+    let .Some(mid_beams) = portal_find_batch_by_slot(plan_mid, slots.alignment_beams_additive) else {
+        assert false
+        return
+    }
+    assert mid_vsolid.iris_radius > far_vsolid.iris_radius
+    assert portal_approx_eq(mid_vsolid.iris_radius, 6.2, 1e-5)
+    assert mid_beams.retract_radius > 0.0
+    assert portal_approx_eq(mid_beams.retract_radius, 9.0, 1e-5)
+
+    // Approach stage 3: threshold lip (z = 1, iris wide open ~ 14.0, beams retracted >= 0.98)
+    let plan_lip = FramePlan {}
+    write_entry_portal_batches(slots, 3.5, 1.0, 0.92, 14.0, 0.98, mut plan_lip)
+    let .Some(lip_vsolid) = portal_find_batch_by_slot(plan_lip, slots.vortex_solid) else {
+        assert false
+        return
+    }
+    assert lip_vsolid.iris_radius > mid_vsolid.iris_radius
+    assert lip_vsolid.opacity < mid_vsolid.opacity
+    assert portal_find_batch_by_slot(plan_lip, slots.alignment_beams_additive).is_none()
+
+    // Crossing stage: beyond portal (z = -5 -> -15, aperture > 16.5 => Event Horizon completely faded/culled)
+    let plan_cross = FramePlan {}
+    write_entry_portal_batches(slots, 4.0, -5.0, 1.0, 18.0, 1.0, mut plan_cross)
+    assert portal_find_batch_by_slot(plan_cross, slots.vortex_solid).is_none()
+    assert portal_find_batch_by_slot(plan_cross, slots.vortex_additive).is_none()
+    assert portal_find_batch_by_slot(plan_cross, slots.alignment_beams_additive).is_none()
+    assert portal_find_batch_by_slot(plan_cross, slots.monolith_solid).is_some()
+    assert portal_find_batch_by_slot(plan_cross, slots.rim_plasma_additive).is_some()
+
+    let plan_deep = FramePlan {}
+    write_entry_portal_batches(slots, 4.5, -15.0, 1.0, 22.0, 1.0, mut plan_deep)
+    assert portal_find_batch_by_slot(plan_deep, slots.vortex_solid).is_none()
+    assert portal_find_batch_by_slot(plan_deep, slots.monolith_solid).is_some()
+
+    // Reversible retreat back into Entry Corridor (z = -15 -> 36): Event Horizon & Alignment Beams fully restore
+    let plan_retreat = FramePlan {}
+    write_entry_portal_batches(slots, 2.5, 36.0, 0.0, 0.0, 0.0, mut plan_retreat)
+    assert plan_retreat.batch_count == 5u32
+    let .Some(ret_vsolid) = portal_find_batch_by_slot(plan_retreat, slots.vortex_solid) else {
+        assert false
+        return
+    }
+    let .Some(ret_beams) = portal_find_batch_by_slot(plan_retreat, slots.alignment_beams_additive) else {
+        assert false
+        return
+    }
+    assert portal_approx_eq(ret_vsolid.iris_radius, 0.0, 1e-5)
+    assert portal_approx_eq(ret_vsolid.opacity, 1.0, 1e-5)
+    assert portal_approx_eq(ret_beams.retract_radius, 0.0, 1e-5)
+    assert portal_approx_eq(ret_beams.opacity, 1.0, 1e-5)
+
+    // Distant fade-out beyond 165u culls all Entry Portal batches cleanly
+    let plan_culled = FramePlan {}
+    write_entry_portal_batches(slots, 5.0, -170.0, 1.0, 22.0, 1.0, mut plan_culled)
+    assert plan_culled.batch_count == 0u32
+}
+
+test "fiery core point light scales with iris progress, subtle flicker, and distance fade" {
+    let near_cam = math.Vec3.new(0.0, 1.2, 24.0)
+    let (pos0, col0) = compute_entry_portal_point_light(near_cam, 0.0, 0.0)
+    let (pos1, col1) = compute_entry_portal_point_light(near_cam, 0.0, 1.0)
+
+    assert portal_approx_eq(pos0.x, 0.0, 1e-5)
+    assert portal_approx_eq(pos0.y, 0.0, 1e-5)
+    assert portal_approx_eq(pos0.z, 0.8, 1e-5)
+    assert portal_approx_eq(pos0.w, 1.0 / (28.0 * 28.0), 1e-6)
+    assert portal_approx_eq(pos1.w, pos0.w, 1e-6)
+
+    assert portal_approx_eq(col0.x, 1.0, 1e-5)
+    assert portal_approx_eq(col0.y, 0.34, 1e-5)
+    assert portal_approx_eq(col0.z, 0.14, 1e-5)
+    assert col1.w > col0.w
+    assert portal_approx_eq(col0.w, 2.2, 1e-4)
+    assert portal_approx_eq(col1.w, 2.8, 1e-4)
+
+    // Subtle flicker stays positive and bounded around baseline
+    let (_, col_flicker) = compute_entry_portal_point_light(near_cam, 1.25, 0.5)
+    assert col_flicker.w > 2.0 && col_flicker.w < 3.0
+
+    // Distance fade decreases past 96u and reaches 0 at >= 158u
+    let (_, col_mid_dist) = compute_entry_portal_point_light(math.Vec3.new(0.0, 0.0, 127.0), 0.0, 0.5)
+    let (_, col_far_dist) = compute_entry_portal_point_light(math.Vec3.new(0.0, 0.0, 160.0), 0.0, 0.5)
+    assert col_mid_dist.w > 0.0 && col_mid_dist.w < col0.w
+    assert portal_approx_eq(col_far_dist.w, 0.0, 1e-6)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn portal_run_zero_alloc_frame(slots: EntryPortalBatchSlots, mut plan: FramePlan) -> (math.Vec4, math.Vec4) {
+    plan.batch_count = 0u32
+    write_entry_portal_batches(slots, 1.75, 18.0, 0.35, 4.8, 0.40, mut plan)
+    compute_entry_portal_point_light(math.Vec3.new(0.0, 1.4, 18.0), 1.75, 0.35)
+}
+
+test "entry portal per-frame batch writer and point light perform zero heap allocations" {
+    let slots = EntryPortalBatchSlots {
+        monolith_solid: PortalBatchSlot { first_stroke: 0u32, stroke_count: 100u32, bounding_sphere: [0.0, 0.0, 0.0, 18.0] },
+        vortex_solid: PortalBatchSlot { first_stroke: 100u32, stroke_count: 80u32, bounding_sphere: [0.0, 0.0, 0.0, 15.0] },
+        vortex_additive: PortalBatchSlot { first_stroke: 180u32, stroke_count: 50u32, bounding_sphere: [0.0, 0.0, 0.0, 15.0] },
+        rim_plasma_additive: PortalBatchSlot { first_stroke: 230u32, stroke_count: 70u32, bounding_sphere: [0.0, 0.0, 0.0, 17.0] },
+        alignment_beams_additive: PortalBatchSlot { first_stroke: 300u32, stroke_count: 40u32, bounding_sphere: [0.0, 0.0, 0.0, 30.0] },
+    }
+    let plan = FramePlan {}
+    let (p_pos, p_col) = portal_run_zero_alloc_frame(slots, mut plan)
+    assert plan.batch_count == 5u32
+    assert p_pos.w > 0.0
+    assert p_col.w > 2.0
+}

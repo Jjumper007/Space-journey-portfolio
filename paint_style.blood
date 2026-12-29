@@ -1,0 +1,495 @@
+namespace painted_ignition
+
+// Five canonical Paint Style presets, smooth exponential parameter interpolation,
+// keyboard style switching (P / 1-5), and crepuscular light-shaft screen projection.
+
+pub const PAINT_STYLE_COUNT: u32 = 5u32
+pub const PAINT_STYLE_IMPASTO: u32 = 0u32
+pub const PAINT_STYLE_SWIRL: u32 = 1u32
+pub const PAINT_STYLE_PALETTE_KNIFE: u32 = 2u32
+pub const PAINT_STYLE_WATERCOLOUR: u32 = 3u32
+pub const PAINT_STYLE_GOLD_LEAF: u32 = 4u32
+
+pub const BLOOM_THRESHOLD: f32 = 0.72
+
+priv const STYLE_DAMP_RATE: f32 = 4.5
+priv const STYLE_SNAP_EPS: f32 = 0.0001
+priv const MAX_STEP_DT: f32 = 0.1
+priv const INNER_SUN_DISTANCE: f32 = 600.0
+
+// Canonical 12 stroke uniforms + 14 composite uniforms matching FramePlan layout.
+@repr(C) @derive(Copy)
+pub struct PaintStyleParams {
+    // Stroke uniforms (FramePlan.stroke_style[0..12])
+    pub height: f32 = 0.92
+    pub relief: f32 = 1.05
+    pub micro: f32 = 0.34
+    pub gloss: f32 = 0.36
+    pub two_tone: f32 = 0.42
+    pub streak: f32 = 0.28
+    pub wash: f32 = 0.0
+    pub knife_bias: f32 = 0.0
+    pub swirl_amp: f32 = 0.24
+    pub gold_boost: f32 = 0.14
+    pub dab_scale: f32 = 1.0
+    pub ink_line: f32 = 0.22
+    // Composite uniforms (FramePlan.composite_style[0..14])
+    pub canvas_r: f32 = 0.068
+    pub canvas_g: f32 = 0.062
+    pub canvas_b: f32 = 0.072
+    pub weave_strength: f32 = 0.26
+    pub weave_scale: f32 = 1.0
+    pub impasto_relief: f32 = 0.96
+    pub crevice_ao: f32 = 0.26
+    pub composite_gloss: f32 = 0.24
+    pub bloom_strength: f32 = 0.50
+    pub ray_strength: f32 = 0.24
+    pub contour_strength: f32 = 0.08
+    pub saturation: f32 = 1.12
+    pub exposure: f32 = 1.05
+    pub warm_paper: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct PaintStyleRuntime {
+    pub active_style_id: u32 = PAINT_STYLE_IMPASTO
+    pub current: PaintStyleParams = PaintStyleParams {}
+    pub blend_progress: f32 = 1.0
+}
+
+@repr(C) @derive(Copy)
+pub struct LightShaftProjection {
+    pub screen_uv_x: f32 = 0.5
+    pub screen_uv_y: f32 = 0.5
+    pub ray_active: f32 = 0.0
+    pub ray_color_r: f32 = 1.0
+    pub ray_color_g: f32 = 0.62
+    pub ray_color_b: f32 = 0.34
+}
+
+pub fn paint_style_preset(style_id: u32) -> PaintStyleParams {
+    match style_id {
+        PAINT_STYLE_SWIRL => PaintStyleParams {
+            height: 1.02,
+            relief: 1.18,
+            micro: 0.38,
+            gloss: 0.34,
+            two_tone: 0.62,
+            streak: 0.42,
+            wash: 0.0,
+            knife_bias: 0.0,
+            swirl_amp: 0.85,
+            gold_boost: 0.20,
+            dab_scale: 1.03,
+            ink_line: 0.44,
+            canvas_r: 0.055,
+            canvas_g: 0.062,
+            canvas_b: 0.095,
+            weave_strength: 0.30,
+            weave_scale: 1.08,
+            impasto_relief: 1.10,
+            crevice_ao: 0.30,
+            composite_gloss: 0.26,
+            bloom_strength: 0.60,
+            ray_strength: 0.30,
+            contour_strength: 0.18,
+            saturation: 1.22,
+            exposure: 1.07,
+            warm_paper: 0.0,
+        },
+        PAINT_STYLE_PALETTE_KNIFE => PaintStyleParams {
+            height: 1.14,
+            relief: 1.26,
+            micro: 0.36,
+            gloss: 0.46,
+            two_tone: 0.76,
+            streak: 0.48,
+            wash: 0.0,
+            knife_bias: 1.0,
+            swirl_amp: 0.10,
+            gold_boost: 0.16,
+            dab_scale: 1.05,
+            ink_line: 0.32,
+            canvas_r: 0.078,
+            canvas_g: 0.068,
+            canvas_b: 0.064,
+            weave_strength: 0.22,
+            weave_scale: 0.94,
+            impasto_relief: 1.24,
+            crevice_ao: 0.36,
+            composite_gloss: 0.34,
+            bloom_strength: 0.44,
+            ray_strength: 0.20,
+            contour_strength: 0.14,
+            saturation: 1.15,
+            exposure: 1.06,
+            warm_paper: 0.0,
+        },
+        PAINT_STYLE_WATERCOLOUR => PaintStyleParams {
+            height: 0.26,
+            relief: 0.22,
+            micro: 0.12,
+            gloss: 0.08,
+            two_tone: 0.34,
+            streak: 0.16,
+            wash: 1.0,
+            knife_bias: 0.0,
+            swirl_amp: 0.22,
+            gold_boost: 0.04,
+            dab_scale: 1.08,
+            ink_line: 0.68,
+            canvas_r: 0.22,
+            canvas_g: 0.195,
+            canvas_b: 0.162,
+            weave_strength: 0.48,
+            weave_scale: 1.28,
+            impasto_relief: 0.20,
+            crevice_ao: 0.12,
+            composite_gloss: 0.04,
+            bloom_strength: 0.34,
+            ray_strength: 0.18,
+            contour_strength: 0.30,
+            saturation: 1.08,
+            exposure: 1.10,
+            warm_paper: 1.0,
+        },
+        PAINT_STYLE_GOLD_LEAF => PaintStyleParams {
+            height: 1.00,
+            relief: 1.12,
+            micro: 0.34,
+            gloss: 0.64,
+            two_tone: 0.48,
+            streak: 0.32,
+            wash: 0.0,
+            knife_bias: 0.22,
+            swirl_amp: 0.26,
+            gold_boost: 1.0,
+            dab_scale: 1.0,
+            ink_line: 0.26,
+            canvas_r: 0.064,
+            canvas_g: 0.052,
+            canvas_b: 0.044,
+            weave_strength: 0.28,
+            weave_scale: 1.02,
+            impasto_relief: 1.04,
+            crevice_ao: 0.30,
+            composite_gloss: 0.42,
+            bloom_strength: 0.64,
+            ray_strength: 0.34,
+            contour_strength: 0.12,
+            saturation: 1.16,
+            exposure: 1.07,
+            warm_paper: 0.0,
+        },
+        _ => PaintStyleParams {},
+    }
+}
+
+pub fn PaintStyleRuntime.new() -> PaintStyleRuntime {
+    PaintStyleRuntime {
+        active_style_id: PAINT_STYLE_IMPASTO,
+        current: paint_style_preset(PAINT_STYLE_IMPASTO),
+        blend_progress: 1.0,
+    }
+}
+
+pub fn apply_paint_style_key_action(mut rt: PaintStyleRuntime, key_action: u32) {
+    let cur_id: u32 = if rt.active_style_id < PAINT_STYLE_COUNT {
+        rt.active_style_id
+    } else {
+        PAINT_STYLE_IMPASTO
+    }
+
+    let next_id: u32 = match key_action {
+        KEY_ACTION_NEXT_STYLE => (cur_id + 1u32) % PAINT_STYLE_COUNT,
+        KEY_ACTION_STYLE_1 => PAINT_STYLE_IMPASTO,
+        KEY_ACTION_STYLE_2 => PAINT_STYLE_SWIRL,
+        KEY_ACTION_STYLE_3 => PAINT_STYLE_PALETTE_KNIFE,
+        KEY_ACTION_STYLE_4 => PAINT_STYLE_WATERCOLOUR,
+        KEY_ACTION_STYLE_5 => PAINT_STYLE_GOLD_LEAF,
+        _ => cur_id,
+    }
+
+    if next_id != rt.active_style_id {
+        rt.active_style_id = next_id
+        rt.blend_progress = 0.0
+    }
+}
+
+priv fn damp_scalar(cur: f32, target: f32, k: f32) -> f32 {
+    cur + (target - cur) * k
+}
+
+priv fn damp_params(cur: PaintStyleParams, target: PaintStyleParams, k: f32) -> PaintStyleParams {
+    PaintStyleParams {
+        height: damp_scalar(cur.height, target.height, k),
+        relief: damp_scalar(cur.relief, target.relief, k),
+        micro: damp_scalar(cur.micro, target.micro, k),
+        gloss: damp_scalar(cur.gloss, target.gloss, k),
+        two_tone: damp_scalar(cur.two_tone, target.two_tone, k),
+        streak: damp_scalar(cur.streak, target.streak, k),
+        wash: damp_scalar(cur.wash, target.wash, k),
+        knife_bias: damp_scalar(cur.knife_bias, target.knife_bias, k),
+        swirl_amp: damp_scalar(cur.swirl_amp, target.swirl_amp, k),
+        gold_boost: damp_scalar(cur.gold_boost, target.gold_boost, k),
+        dab_scale: damp_scalar(cur.dab_scale, target.dab_scale, k),
+        ink_line: damp_scalar(cur.ink_line, target.ink_line, k),
+        canvas_r: damp_scalar(cur.canvas_r, target.canvas_r, k),
+        canvas_g: damp_scalar(cur.canvas_g, target.canvas_g, k),
+        canvas_b: damp_scalar(cur.canvas_b, target.canvas_b, k),
+        weave_strength: damp_scalar(cur.weave_strength, target.weave_strength, k),
+        weave_scale: damp_scalar(cur.weave_scale, target.weave_scale, k),
+        impasto_relief: damp_scalar(cur.impasto_relief, target.impasto_relief, k),
+        crevice_ao: damp_scalar(cur.crevice_ao, target.crevice_ao, k),
+        composite_gloss: damp_scalar(cur.composite_gloss, target.composite_gloss, k),
+        bloom_strength: damp_scalar(cur.bloom_strength, target.bloom_strength, k),
+        ray_strength: damp_scalar(cur.ray_strength, target.ray_strength, k),
+        contour_strength: damp_scalar(cur.contour_strength, target.contour_strength, k),
+        saturation: damp_scalar(cur.saturation, target.saturation, k),
+        exposure: damp_scalar(cur.exposure, target.exposure, k),
+        warm_paper: damp_scalar(cur.warm_paper, target.warm_paper, k),
+    }
+}
+
+priv fn max_param_diff(a: PaintStyleParams, b: PaintStyleParams) -> f32 {
+    let m0: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.height - b.height), std.f32.abs(a.relief - b.relief)),
+        std.f32.max(std.f32.abs(a.micro - b.micro), std.f32.abs(a.gloss - b.gloss)),
+    )
+    let m1: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.two_tone - b.two_tone), std.f32.abs(a.streak - b.streak)),
+        std.f32.max(std.f32.abs(a.wash - b.wash), std.f32.abs(a.knife_bias - b.knife_bias)),
+    )
+    let m2: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.swirl_amp - b.swirl_amp), std.f32.abs(a.gold_boost - b.gold_boost)),
+        std.f32.max(std.f32.abs(a.dab_scale - b.dab_scale), std.f32.abs(a.ink_line - b.ink_line)),
+    )
+    let m3: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.canvas_r - b.canvas_r), std.f32.abs(a.canvas_g - b.canvas_g)),
+        std.f32.max(std.f32.abs(a.canvas_b - b.canvas_b), std.f32.abs(a.weave_strength - b.weave_strength)),
+    )
+    let m4: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.weave_scale - b.weave_scale), std.f32.abs(a.impasto_relief - b.impasto_relief)),
+        std.f32.max(std.f32.abs(a.crevice_ao - b.crevice_ao), std.f32.abs(a.composite_gloss - b.composite_gloss)),
+    )
+    let m5: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(a.bloom_strength - b.bloom_strength), std.f32.abs(a.ray_strength - b.ray_strength)),
+        std.f32.max(std.f32.abs(a.contour_strength - b.contour_strength), std.f32.abs(a.saturation - b.saturation)),
+    )
+    let m6: f32 = std.f32.max(std.f32.abs(a.exposure - b.exposure), std.f32.abs(a.warm_paper - b.warm_paper))
+    std.f32.max(
+        std.f32.max(std.f32.max(m0, m1), std.f32.max(m2, m3)),
+        std.f32.max(std.f32.max(m4, m5), m6),
+    )
+}
+
+pub fn step_paint_style(mut rt: PaintStyleRuntime, key_action: u32, dt: f32, reduced_motion: bool) {
+    apply_paint_style_key_action(mut rt, key_action)
+    let target = paint_style_preset(rt.active_style_id)
+
+    if reduced_motion {
+        rt.current = target
+        rt.blend_progress = 1.0
+        return
+    }
+
+    let clamped_dt: f32 = if !std.f32.is_finite(dt) || dt <= 0.0 {
+        0.0
+    } else if dt > MAX_STEP_DT {
+        MAX_STEP_DT
+    } else {
+        dt
+    }
+
+    if clamped_dt <= 0.0 {
+        return
+    }
+
+    let k: f32 = 1.0 - std.f32.exp(-clamped_dt * STYLE_DAMP_RATE)
+    let next_params = damp_params(rt.current, target, k)
+    let next_blend: f32 = ps_clamp01(damp_scalar(rt.blend_progress, 1.0, k))
+
+    if max_param_diff(next_params, target) < STYLE_SNAP_EPS {
+        rt.current = target
+        rt.blend_progress = 1.0
+    } else {
+        rt.current = next_params
+        rt.blend_progress = next_blend
+    }
+}
+
+priv fn ps_clamp01(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn ps_clamp_range(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= lo {
+        lo
+    } else if x >= hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_nonneg(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+priv fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span: f32 = edge1 - edge0
+    if span <= 0.00001 {
+        if x >= edge1 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        let t: f32 = ps_clamp01((x - edge0) / span)
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+pub fn compute_light_shaft_projection(
+    cam_pos: math.Vec3,
+    cam_forward: math.Vec3,
+    view_proj: math.Mat4,
+    sun_dir: math.Vec3,
+    sun_color: math.Vec3,
+    portal_iris_progress: f32,
+) -> LightShaftProjection {
+    let iris: f32 = ps_clamp01(portal_iris_progress)
+
+    let raw_sun_unit = sun_dir.normalize_or_zero()
+    let sun_unit = if raw_sun_unit.length_sq() > 0.0001 {
+        raw_sun_unit
+    } else {
+        math.Vec3.new(-0.42, 0.72, -0.55).normalize_or_zero()
+    }
+
+    // Approach (z > 2.0): 100% anchored to Entry Portal core [0, 0, 0].
+    // Crossing (z: 2.0 -> -4.0): smoothly blend to distant inner celestial sun anchor.
+    let inner_t: f32 = ps_clamp01((2.0 - cam_pos.z) / 6.0)
+    let inner_blend: f32 = inner_t * inner_t * (3.0 - 2.0 * inner_t)
+
+    let portal_anchor = math.Vec3.ZERO
+    let sun_anchor = cam_pos.add(sun_unit.scale(INNER_SUN_DISTANCE))
+    let world_source = portal_anchor.lerp(sun_anchor, inner_blend)
+
+    // Warm fiery amber-vermilion tint on portal approach, transitioning to inner sun color.
+    let portal_ray_col = math.Vec3.new(1.0, 0.44 + 0.24 * iris, 0.18 + 0.20 * iris)
+    let sun_ray_col = math.Vec3.new(
+        clamp_nonneg(sun_color.x),
+        clamp_nonneg(sun_color.y),
+        clamp_nonneg(sun_color.z),
+    )
+    let ray_col = portal_ray_col.lerp(sun_ray_col, inner_blend)
+
+    let to_source = world_source.sub(cam_pos).normalize_or_zero()
+    let fwd = cam_forward.normalize_or_zero()
+    let facing_dot: f32 = to_source.dot(fwd)
+
+    let clip = view_proj.mul_vec4(math.Vec4.new(world_source.x, world_source.y, world_source.z, 1.0))
+    if !clip.is_finite() || clip.w <= 0.001 || facing_dot <= 0.0 {
+        return LightShaftProjection {
+            screen_uv_x: 0.5,
+            screen_uv_y: 0.5,
+            ray_active: 0.0,
+            ray_color_r: ray_col.x,
+            ray_color_g: ray_col.y,
+            ray_color_b: ray_col.z,
+        }
+    }
+
+    let inv_w: f32 = 1.0 / clip.w
+    let ndc_x: f32 = clip.x * inv_w
+    let ndc_y: f32 = clip.y * inv_w
+
+    let raw_uv_x: f32 = ndc_x * 0.5 + 0.5
+    let raw_uv_y: f32 = ndc_y * 0.5 + 0.5
+
+    let facing_atten: f32 = smoothstep_range(0.0, 0.25, facing_dot)
+    let offscreen_dist: f32 = std.f32.hypot(raw_uv_x - 0.5, raw_uv_y - 0.5)
+    let offscreen_atten: f32 = 1.0 - smoothstep_range(0.55, 1.35, offscreen_dist)
+
+    let portal_env: f32 = 0.65 + 0.35 * iris
+    let env: f32 = std.f32.lerp(portal_env, 1.0, inner_blend)
+    let ray_active: f32 = ps_clamp01(facing_atten * offscreen_atten * env)
+
+    let uv_x: f32 = ps_clamp_range(raw_uv_x, -1.0, 2.0)
+    let uv_y: f32 = ps_clamp_range(raw_uv_y, -1.0, 2.0)
+
+    LightShaftProjection {
+        screen_uv_x: uv_x,
+        screen_uv_y: uv_y,
+        ray_active: ray_active,
+        ray_color_r: ray_col.x,
+        ray_color_g: ray_col.y,
+        ray_color_b: ray_col.z,
+    }
+}
+
+pub fn write_paint_style_and_post_fx_to_plan(
+    rt: PaintStyleRuntime,
+    shafts: LightShaftProjection,
+    bloom_enabled: bool,
+    light_shafts_enabled: bool,
+    mut plan: FramePlan,
+) {
+    let p = rt.current
+
+    plan.stroke_style[0] = p.height
+    plan.stroke_style[1] = p.relief
+    plan.stroke_style[2] = p.micro
+    plan.stroke_style[3] = p.gloss
+    plan.stroke_style[4] = p.two_tone
+    plan.stroke_style[5] = p.streak
+    plan.stroke_style[6] = p.wash
+    plan.stroke_style[7] = p.knife_bias
+    plan.stroke_style[8] = p.swirl_amp
+    plan.stroke_style[9] = p.gold_boost
+    plan.stroke_style[10] = p.dab_scale
+    plan.stroke_style[11] = p.ink_line
+
+    // Write composite_style[0..14] while strictly preserving weave_offset in [14..16]
+    plan.composite_style[0] = p.canvas_r
+    plan.composite_style[1] = p.canvas_g
+    plan.composite_style[2] = p.canvas_b
+    plan.composite_style[3] = p.weave_strength
+    plan.composite_style[4] = p.weave_scale
+    plan.composite_style[5] = p.impasto_relief
+    plan.composite_style[6] = p.crevice_ao
+    plan.composite_style[7] = p.composite_gloss
+    plan.composite_style[8] = p.bloom_strength
+    plan.composite_style[9] = p.ray_strength
+    plan.composite_style[10] = p.contour_strength
+    plan.composite_style[11] = p.saturation
+    plan.composite_style[12] = p.exposure
+    plan.composite_style[13] = p.warm_paper
+
+    plan.post_fx[0] = if bloom_enabled { 1.0 } else { 0.0 }
+    plan.post_fx[1] = BLOOM_THRESHOLD
+    plan.post_fx[2] = if light_shafts_enabled { 1.0 } else { 0.0 }
+    plan.post_fx[3] = shafts.screen_uv_x
+    plan.post_fx[4] = shafts.screen_uv_y
+    plan.post_fx[5] = if light_shafts_enabled { shafts.ray_active } else { 0.0 }
+    plan.post_fx[6] = shafts.ray_color_r
+    plan.post_fx[7] = shafts.ray_color_g
+
+    // Preserve clear_r, clear_g, clear_b in post_fx_extra[1..4]
+    plan.post_fx_extra[0] = shafts.ray_color_b
+
+    plan.active_style_id = rt.active_style_id
+    plan.sun_color_pad[3] = rt.active_style_id.to_f32()
+    plan.sky_color_pad[3] = rt.blend_progress
+}

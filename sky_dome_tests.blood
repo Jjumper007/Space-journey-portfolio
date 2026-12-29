@@ -1,0 +1,403 @@
+namespace painted_ignition
+
+// TDD tests for Dual-Threshold Painted Sky Dome and Celestial Bodies (Ticket 04).
+
+priv fn sky_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_sky_frame_pass(
+    slots: SkyDomeBatchSlots,
+    cam_z: f32,
+    aperture: f32,
+    mut plan: FramePlan,
+) -> (SkyThresholdState, u32) {
+    let state = compute_sky_threshold_state(cam_z, aperture)
+    plan.batch_count = 0u32
+    write_sky_and_celestial_batches(slots, math.Vec3.new(0.0, 1.4, cam_z), aperture, mut plan)
+    (state, plan.batch_count)
+}
+
+test "compute_sky_threshold_state in sealed Entry Corridor" {
+    let s = compute_sky_threshold_state(36.0, 0.0)
+    assert s.exterior_visible
+    assert sky_approx_eq(s.exterior_opacity, 1.0, 1e-6)
+    assert !s.exterior_masked_in_iris
+    assert s.corridor_wisps_visible
+    assert s.corridor_wisps_opacity > 0.85
+    assert !s.inner_visible
+    assert sky_approx_eq(s.inner_opacity, 0.0, 1e-6)
+    assert !s.inner_clipped
+    assert !s.celestial_bodies_visible
+    assert !s.celestial_portal_clip_active
+
+    // Exact sealed radius boundary (<= 0.05) stays sealed
+    let boundary = compute_sky_threshold_state(12.0, INNER_SKY_PORTAL_SEALED_RADIUS)
+    assert boundary.exterior_visible
+    assert !boundary.exterior_masked_in_iris
+    assert !boundary.inner_visible
+    assert !boundary.inner_clipped
+    assert !boundary.celestial_bodies_visible
+    assert !boundary.celestial_portal_clip_active
+}
+
+test "compute_sky_threshold_state with open iris in Entry Corridor" {
+    let s = compute_sky_threshold_state(12.0, 8.5)
+    assert s.exterior_visible
+    assert sky_approx_eq(s.exterior_opacity, 1.0, 1e-6)
+    assert s.exterior_masked_in_iris
+    assert s.corridor_wisps_visible
+    assert s.corridor_wisps_opacity > 0.85
+    assert s.inner_visible
+    assert sky_approx_eq(s.inner_opacity, 1.0, 1e-6)
+    assert s.inner_clipped
+    assert s.celestial_bodies_visible
+    assert s.celestial_portal_clip_active
+}
+
+test "compute_sky_threshold_state across crossing threshold z = 0.25 to -1.75" {
+    // Just crossed threshold (z = 0.20): inner unclipped 360, exterior starting smooth fade
+    let crossed = compute_sky_threshold_state(0.20, 25.0)
+    assert crossed.inner_visible
+    assert sky_approx_eq(crossed.inner_opacity, 1.0, 1e-6)
+    assert !crossed.inner_clipped
+    assert crossed.celestial_bodies_visible
+    assert !crossed.celestial_portal_clip_active
+    assert crossed.exterior_visible
+    assert crossed.exterior_opacity > 0.90 && crossed.exterior_opacity < 1.0
+    assert !crossed.exterior_masked_in_iris
+    assert crossed.corridor_wisps_visible
+
+    // Midpoint of fade window (z = -0.75) -> smoothstep(-1.75, 0.25, -0.75) == 0.5
+    let mid = compute_sky_threshold_state(-0.75, 25.0)
+    assert sky_approx_eq(mid.exterior_opacity, 0.5, 1e-4)
+    assert sky_approx_eq(mid.corridor_wisps_opacity, 0.45, 1e-4)
+    assert mid.exterior_visible
+    assert mid.corridor_wisps_visible
+    assert mid.inner_visible && !mid.inner_clipped
+
+    // Past fade end (z = -2.0): exterior & corridor wisps culled, inner & celestial bodies full 360
+    let deep = compute_sky_threshold_state(-2.0, 25.0)
+    assert !deep.exterior_visible
+    assert sky_approx_eq(deep.exterior_opacity, 0.0, 1e-6)
+    assert !deep.exterior_masked_in_iris
+    assert !deep.corridor_wisps_visible
+    assert sky_approx_eq(deep.corridor_wisps_opacity, 0.0, 1e-6)
+    assert deep.inner_visible
+    assert sky_approx_eq(deep.inner_opacity, 1.0, 1e-6)
+    assert !deep.inner_clipped
+    assert deep.celestial_bodies_visible
+    assert !deep.celestial_portal_clip_active
+
+    // Even if aperture closes after crossing, inner sky and celestial bodies remain unclipped 360
+    let deep_closed = compute_sky_threshold_state(-2.0, 0.0)
+    assert deep_closed.inner_visible
+    assert !deep_closed.inner_clipped
+    assert deep_closed.celestial_bodies_visible
+    assert !deep_closed.celestial_portal_clip_active
+
+    // Monotonic exterior fade from 0.25 down to -1.75
+    let prev = 1.0001f32
+    for step in 0u32..=20u32 {
+        let z = INNER_SKY_PORTAL_CROSSING_Z - (step.to_f32() / 20.0) * 2.0
+        let cur = compute_sky_threshold_state(z, 25.0).exterior_opacity
+        assert cur <= prev + 1e-6
+        prev = cur
+    }
+    assert sky_approx_eq(prev, 0.0, 1e-6)
+}
+
+test "evaluate_sky_portal_fragment_gate enforces dual-threshold iris raycast" {
+    let cam_xy = math.Vec2.ZERO
+    // Sealed corridor: exterior rendered, inner discarded
+    assert evaluate_sky_portal_fragment_gate(1.0, 36.0, 0.0, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+    assert !evaluate_sky_portal_fragment_gate(2.0, 36.0, 0.0, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+
+    // Open iris in corridor: straight ahead (-Z) is inside iris -> exterior masked out, inner kept
+    assert !evaluate_sky_portal_fragment_gate(1.0, 12.0, 8.5, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+    assert evaluate_sky_portal_fragment_gate(2.0, 12.0, 8.5, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+
+    // Open iris in corridor: wide peripheral stroke hits z=0 well outside radius 8.5 -> exterior kept, inner discarded
+    assert evaluate_sky_portal_fragment_gate(1.0, 12.0, 8.5, cam_xy, math.Vec3.new(600.0, 0.0, -400.0))
+    assert !evaluate_sky_portal_fragment_gate(2.0, 12.0, 8.5, cam_xy, math.Vec3.new(600.0, 0.0, -400.0))
+
+    // Behind camera (+Z) in corridor: exterior kept, inner discarded
+    assert evaluate_sky_portal_fragment_gate(1.0, 12.0, 8.5, cam_xy, math.Vec3.new(0.0, 0.0, 720.0))
+    assert !evaluate_sky_portal_fragment_gate(2.0, 12.0, 8.5, cam_xy, math.Vec3.new(0.0, 0.0, 720.0))
+
+    // Crossed threshold (z = -2.0): inner sky survives in all 360 directions (including +Z behind portal)
+    assert evaluate_sky_portal_fragment_gate(2.0, -2.0, 25.0, cam_xy, math.Vec3.new(0.0, 0.0, 720.0))
+    assert evaluate_sky_portal_fragment_gate(2.0, -2.0, 25.0, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+    assert !evaluate_sky_portal_fragment_gate(1.0, -2.0, 25.0, cam_xy, math.Vec3.new(0.0, 0.0, -720.0))
+}
+
+test "exterior Painted Sky Dome and 95 corridor nebula wisps are deterministic and valid" {
+    let (ext_solid_a, ext_add_a) = build_exterior_sky_dome()
+    let (ext_solid_b, ext_add_b) = build_exterior_sky_dome()
+
+    assert ext_solid_a.count == ext_solid_b.count
+    assert ext_add_a.count == ext_add_b.count
+    assert ext_solid_a.count >= 1700u32
+    assert ext_add_a.count >= 600u32
+    assert sky_approx_eq(ext_solid_a.data[0u64], ext_solid_b.data[0u64], 1e-6)
+    assert sky_approx_eq(ext_add_a.data[12u64], ext_add_b.data[12u64], 1e-6)
+
+    // Verify dome radius & flags on exterior solid strokes
+    for i in 0u32..ext_solid_a.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        let p = math.Vec3.new(ext_solid_a.data[base], ext_solid_a.data[base + 1u64], ext_solid_a.data[base + 2u64])
+        let r = p.length()
+        assert r >= 650.0 && r <= 730.0
+        let flags = unpack_stroke_flags(ext_solid_a.data[base + 19u64].to_u32())
+        assert flags.dome
+        assert flags.nofog
+        assert flags.unlit
+    }
+
+    // Verify 95 deterministic crimson-umber corridor nebula wisps
+    let wisps_a = build_corridor_nebula_wisps()
+    let wisps_b = build_corridor_nebula_wisps()
+    assert wisps_a.count == 95u32
+    assert wisps_b.count == 95u32
+    assert sky_approx_eq(wisps_a.data[0u64], wisps_b.data[0u64], 1e-6)
+
+    for i in 0u32..wisps_a.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        let px = wisps_a.data[base]
+        let py = wisps_a.data[base + 1u64]
+        let pz = wisps_a.data[base + 2u64]
+        let r_xy = std.f32.hypot(px, py)
+        assert pz <= -11.9 && pz >= -28.1
+        assert r_xy >= 13.5 && r_xy <= 54.0
+        let flags = unpack_stroke_flags(wisps_a.data[base + 19u64].to_u32())
+        assert flags.nofog
+        assert flags.unlit
+        assert flags.facing == STROKE_FACING_BILLBOARD
+    }
+}
+
+test "inner Painted Sky Dome covers all 8 octants with nocturnal luminance and coherent tangent flow" {
+    let (inner_solid, inner_add) = build_inner_sky_dome()
+    let total = inner_solid.count + inner_add.count
+    assert total >= 8000u32
+    assert total <= 12_500u32
+    assert inner_solid.count >= 8000u32
+    assert inner_add.count >= 400u32
+
+    // Verify all 8 octants of the 360-degree vault are densely populated,
+    // all solid strokes are dome/unlit/nofog with tangent perpendicular to normal,
+    // and sRGB luminance stays in nocturnal background bounds (ADR-0002).
+    let octant_counts: [u32; 8] = [0u32; 8]
+    let max_solid_luma: f32 = 0.0
+    for i in 0u32..inner_solid.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        let px = inner_solid.data[base]
+        let py = inner_solid.data[base + 1u64]
+        let pz = inner_solid.data[base + 2u64]
+        let p = math.Vec3.new(px, py, pz)
+        let r = p.length()
+        assert r >= 680.0 && r <= 725.0
+
+        let oct: u64 = (if px >= 0.0 { 1u64 } else { 0u64 })
+            | (if py >= 0.0 { 2u64 } else { 0u64 })
+            | (if pz >= 0.0 { 4u64 } else { 0u64 })
+        octant_counts[oct] += 1u32
+
+        let dir = math.Vec3.new(inner_solid.data[base + 4u64], inner_solid.data[base + 5u64], inner_solid.data[base + 6u64])
+        let norm = math.Vec3.new(inner_solid.data[base + 8u64], inner_solid.data[base + 9u64], inner_solid.data[base + 10u64])
+        assert std.f32.abs(dir.dot(norm)) < 1e-3
+
+        let sr = linear_channel_to_srgb(inner_solid.data[base + 12u64])
+        let sg = linear_channel_to_srgb(inner_solid.data[base + 13u64])
+        let sb = linear_channel_to_srgb(inner_solid.data[base + 14u64])
+        let luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+        if luma > max_solid_luma {
+            max_solid_luma = luma
+        }
+        assert luma >= 0.10 && luma <= 0.36
+
+        let flags = unpack_stroke_flags(inner_solid.data[base + 19u64].to_u32())
+        assert flags.dome
+        assert flags.nofog
+        assert flags.unlit
+    }
+
+    for oct in 0u64..8u64 {
+        assert octant_counts[oct] >= 800u32
+    }
+    assert max_solid_luma <= 0.36
+
+    // Verify 100% spherical coverage across canonical cardinal axes (+Z, -Z, +/-X, +/-Y)
+    // and 180 Fibonacci probe directions using conservative inner opaque stroke footprints
+    let coverage = measure_dome_spherical_coverage(inner_solid, 180u32)
+    assert sky_approx_eq(coverage, 1.0, 1e-4)
+}
+
+test "both Celestial Bodies exist at canonical coordinates with portal_clip and nofog" {
+    let (cel_solid_a, cel_add_a) = build_celestial_bodies()
+    let (cel_solid_b, cel_add_b) = build_celestial_bodies()
+
+    assert cel_solid_a.count == cel_solid_b.count
+    assert cel_add_a.count == cel_add_b.count
+    assert cel_solid_a.count >= 2000u32
+    assert cel_add_a.count >= 50u32
+
+    let ringed_center = math.Vec3.new(-64.0, 152.0, -488.0)
+    let giant_center = math.Vec3.new(338.0, 164.0, -488.0)
+
+    let ringed_sphere_hits: u32 = 0u32
+    let ringed_ring_hits: u32 = 0u32
+    let giant_sphere_hits: u32 = 0u32
+
+    for i in 0u32..cel_solid_a.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        let p = math.Vec3.new(cel_solid_a.data[base], cel_solid_a.data[base + 1u64], cel_solid_a.data[base + 2u64])
+        let flags = unpack_stroke_flags(cel_solid_a.data[base + 19u64].to_u32())
+        assert flags.portal_clip
+        assert flags.nofog
+
+        let d_ringed = p.distance(ringed_center)
+        let d_giant = p.distance(giant_center)
+        if d_ringed >= 58.0 && d_ringed <= 66.0 {
+            ringed_sphere_hits += 1u32
+        } else if d_ringed >= 77.0 && d_ringed <= 134.0 {
+            ringed_ring_hits += 1u32
+        } else if d_giant >= 54.0 && d_giant <= 62.0 {
+            giant_sphere_hits += 1u32
+        }
+    }
+
+    assert ringed_sphere_hits >= 900u32
+    assert ringed_ring_hits >= 450u32
+    assert giant_sphere_hits >= 750u32
+
+    let ringed_halo_hits: u32 = 0u32
+    let giant_halo_hits: u32 = 0u32
+    let gold_leaf_hits: u32 = 0u32
+    for i in 0u32..cel_add_a.count {
+        let base = i.to_u64() * STROKE_FLOATS.to_u64()
+        let p = math.Vec3.new(cel_add_a.data[base], cel_add_a.data[base + 1u64], cel_add_a.data[base + 2u64])
+        let flags = unpack_stroke_flags(cel_add_a.data[base + 19u64].to_u32())
+        assert flags.portal_clip
+        assert flags.nofog
+        if flags.body == STROKE_BODY_GOLD_LEAF {
+            gold_leaf_hits += 1u32
+        }
+        if p.distance(ringed_center) <= 75.0 {
+            ringed_halo_hits += 1u32
+        }
+        if p.distance(giant_center) <= 75.0 {
+            giant_halo_hits += 1u32
+        }
+    }
+
+    assert ringed_halo_hits >= 20u32
+    assert giant_halo_hits >= 30u32
+    assert gold_leaf_hits >= 30u32
+}
+
+test "pack_sky_and_celestial_into_slab and zero-alloc batch emission across thresholds" {
+    let buffers = build_sky_and_celestial_buffers()
+    let total_needed = buffers.exterior_solid.count
+        + buffers.exterior_additive.count
+        + buffers.corridor_wisps_additive.count
+        + buffers.inner_solid.count
+        + buffers.inner_additive.count
+        + buffers.celestial_solid.count
+        + buffers.celestial_additive.count
+
+    assert total_needed == 16_812u32
+    assert buffers.exterior_solid.count == 1763u32
+    assert buffers.exterior_additive.count == 695u32
+    assert buffers.corridor_wisps_additive.count == 95u32
+    assert buffers.inner_solid.count == 10_680u32
+    assert buffers.inner_additive.count == 686u32
+    assert buffers.celestial_solid.count == 2805u32
+    assert buffers.celestial_additive.count == 88u32
+    assert total_needed < MAX_STROKES
+
+    let slab = Vec.filled<f32>(total_needed.to_u64() * STROKE_FLOATS.to_u64(), 0.0)
+    let (slots, written) = pack_sky_and_celestial_into_slab(buffers, mut slab.slice_mut(0u64, slab.len()), 0u32)
+    assert written == total_needed
+    assert slots.corridor_wisps_additive.stroke_count == 95u32
+    assert slots.inner_solid.stroke_count >= 8000u32
+    assert slots.celestial_solid.stroke_count >= 2000u32
+
+    let plan = FramePlan {}
+
+    // 1. Sealed corridor (z = 36, aperture = 0): 3 batches (exterior solid, exterior additive, corridor wisps)
+    let (s_sealed, n_sealed) = run_zero_alloc_sky_frame_pass(slots, 36.0, 0.0, mut plan)
+    assert !s_sealed.inner_visible
+    assert !s_sealed.celestial_bodies_visible
+    assert n_sealed == 3u32
+    assert sky_approx_eq(plan.batches[0u64].sky_portal_mode, 1.0, 1e-6)
+    assert (plan.batches[0u64].flags & BATCH_FLAG_DEPTH_WRITE) == 0u32
+    assert sky_approx_eq(plan.batches[1u64].sky_portal_mode, 1.0, 1e-6)
+    assert plan.batches[1u64].blend_mode == BLEND_ADDITIVE
+    assert sky_approx_eq(plan.batches[2u64].sky_portal_mode, 0.0, 1e-6)
+    assert plan.batches[2u64].stroke_count == 95u32
+
+    // 2. Open iris in corridor (z = 12, aperture = 8.5): all 7 batches in draw order, celestial portal-clipped
+    let (s_open, n_open) = run_zero_alloc_sky_frame_pass(slots, 12.0, 8.5, mut plan)
+    assert s_open.inner_visible && s_open.inner_clipped
+    assert s_open.celestial_bodies_visible && s_open.celestial_portal_clip_active
+    assert n_open == 7u32
+    assert sky_approx_eq(plan.batches[0u64].sky_portal_mode, 2.0, 1e-6)
+    assert sky_approx_eq(plan.batches[0u64].sky_palette_tint, 0.24, 1e-5)
+    assert (plan.batches[0u64].flags & BATCH_FLAG_DEPTH_WRITE) == 0u32
+    assert sky_approx_eq(plan.batches[1u64].sky_portal_mode, 1.0, 1e-6)
+    assert sky_approx_eq(plan.batches[2u64].sky_portal_mode, 2.0, 1e-6)
+    assert sky_approx_eq(plan.batches[3u64].sky_portal_mode, 1.0, 1e-6)
+    assert plan.batches[4u64].stroke_count == 95u32
+    assert (plan.batches[5u64].flags & BATCH_FLAG_PORTAL_CLIP) != 0u32
+    assert (plan.batches[5u64].flags & BATCH_FLAG_DEPTH_WRITE) != 0u32
+    assert (plan.batches[6u64].flags & BATCH_FLAG_PORTAL_CLIP) != 0u32
+    assert (plan.batches[6u64].flags & BATCH_FLAG_DEPTH_WRITE) == 0u32
+
+    // 3. Mid-crossing fade (z = -0.25, aperture = 25.0): exterior fades translucently while inner & celestial are unclipped
+    let (s_fade, n_fade) = run_zero_alloc_sky_frame_pass(slots, -0.25, 25.0, mut plan)
+    assert s_fade.exterior_visible && s_fade.exterior_opacity > 0.5 && s_fade.exterior_opacity < 0.99
+    assert s_fade.inner_visible && !s_fade.inner_clipped
+    assert s_fade.celestial_bodies_visible && !s_fade.celestial_portal_clip_active
+    assert n_fade == 7u32
+    assert plan.batches[1u64].blend_mode == BLEND_TRANSLUCENT
+    assert (plan.batches[5u64].flags & BATCH_FLAG_PORTAL_CLIP) == 0u32
+    assert (plan.batches[6u64].flags & BATCH_FLAG_PORTAL_CLIP) == 0u32
+
+    // 4. Crossed into inner vault (z = -2.0, aperture = 25.0): 4 batches (inner solid/add + unclipped celestial solid/add)
+    let (s_inner, n_inner) = run_zero_alloc_sky_frame_pass(slots, -2.0, 25.0, mut plan)
+    assert !s_inner.exterior_visible
+    assert !s_inner.corridor_wisps_visible
+    assert s_inner.inner_visible && !s_inner.inner_clipped
+    assert s_inner.celestial_bodies_visible && !s_inner.celestial_portal_clip_active
+    assert n_inner == 4u32
+    assert sky_approx_eq(plan.batches[0u64].sky_portal_mode, 2.0, 1e-6)
+    assert sky_approx_eq(plan.batches[1u64].sky_portal_mode, 2.0, 1e-6)
+    assert (plan.batches[2u64].flags & BATCH_FLAG_PORTAL_CLIP) == 0u32
+    assert (plan.batches[3u64].flags & BATCH_FLAG_PORTAL_CLIP) == 0u32
+}
+
+test "compute_sky_flow_tangent is unit, orthogonal, pole-safe, and coherent" {
+    let ringed_dir = math.Vec3.new(-64.0, 152.0, -488.0).normalize_or_zero()
+    let giant_dir = math.Vec3.new(338.0, 164.0, -488.0).normalize_or_zero()
+
+    let poles = [
+        math.Vec3.new(0.0, 1.0, 0.0),
+        math.Vec3.new(0.0, -1.0, 0.0),
+        math.Vec3.new(0.0, 0.0, -1.0),
+        math.Vec3.new(0.0, 0.0, 1.0),
+    ]
+    for p in poles {
+        let t = compute_sky_flow_tangent(p, ringed_dir, giant_dir)
+        assert sky_approx_eq(t.length(), 1.0, 1e-4)
+        assert std.f32.abs(t.dot(p)) < 1e-4
+    }
+
+    // Coherent low-turbulence flow: neighboring directions on horizon agree closely
+    let d_a = math.Vec3.new(0.20, 0.12, -0.97).normalize_or_zero()
+    let d_b = math.Vec3.new(0.22, 0.12, -0.965).normalize_or_zero()
+    let t_a = compute_sky_flow_tangent(d_a, ringed_dir, giant_dir)
+    let t_b = compute_sky_flow_tangent(d_b, ringed_dir, giant_dir)
+    assert t_a.dot(t_b) > 0.98
+}

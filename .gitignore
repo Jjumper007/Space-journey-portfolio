@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_rewrite
+/painted_ignition
+web/painted_ignition.wasm
+web/sanctuaries/*.bin

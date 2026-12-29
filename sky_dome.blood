@@ -1,0 +1,1120 @@
+namespace painted_ignition
+
+// Dual-Threshold Painted Sky Dome and distant Celestial Bodies (Ticket 04).
+//
+// Adheres strictly to ADR-0002 (Painterly Figure-Ground Separation Without Depth-of-Field Blur):
+// - Exterior sparse Painted Sky Dome (sky_portal_mode = 1.0) + 95 Entry Corridor crimson-umber wisps.
+// - Inner dense 100%-coverage Painted Sky Dome (sky_portal_mode = 2.0): Fibonacci under-weave,
+//   coherent low-turbulence directional sky currents curling around both Celestial Bodies,
+//   nocturnal nebula filaments, and concentric orbiting star halos in rich nocturnal pigments
+//   (~12%-32% sRGB luminance, well below foreground Sanctuary highlights).
+// - Both distant Celestial Bodies rendered purely as portal-clipped, fog-free Stroke Clouds:
+//   1. Backlit Ringed World at [-64, 152, -488] (radius 62, tilted rings 78..132, Gold Leaf halo).
+//   2. Banded Celestial Giant at [338, 164, -488] (radius 58, storm eye, luminous corona 212).
+
+pub const PAINTED_SKY_DOME_RADIUS: f32 = 720.0
+pub const INNER_SKY_PORTAL_CROSSING_Z: f32 = 0.25
+pub const INNER_SKY_EXTERIOR_FADE_END_Z: f32 = -1.75
+pub const INNER_SKY_PORTAL_SEALED_RADIUS: f32 = 0.05
+
+pub const CELESTIAL_RINGED_RADIUS: f32 = 62.0
+pub const CELESTIAL_RINGED_INNER_RADIUS: f32 = 78.0
+pub const CELESTIAL_RINGED_OUTER_RADIUS: f32 = 132.0
+pub const CELESTIAL_GIANT_RADIUS: f32 = 58.0
+pub const CELESTIAL_GIANT_CORONA_SIZE: f32 = 212.0
+
+priv const SKY_DEG_TO_RAD: f32 = 0.0174532925
+priv const GOLDEN_ANGLE: f32 = 2.39996323
+priv const CORRIDOR_WISP_COUNT: u32 = 95u32
+
+@repr(C) @derive(Copy)
+pub struct SkyThresholdState {
+    pub exterior_visible: bool = true
+    pub exterior_opacity: f32 = 1.0
+    pub exterior_masked_in_iris: bool = false
+    pub corridor_wisps_visible: bool = true
+    pub corridor_wisps_opacity: f32 = 0.9
+    pub inner_visible: bool = false
+    pub inner_opacity: f32 = 0.0
+    pub inner_clipped: bool = false
+    pub celestial_bodies_visible: bool = false
+    pub celestial_portal_clip_active: bool = false
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchSlice {
+    pub first_stroke: u32 = 0u32
+    pub stroke_count: u32 = 0u32
+    pub bounding_sphere: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+@repr(C) @derive(Copy)
+pub struct SkyDomeBatchSlots {
+    pub exterior_solid: BatchSlice = BatchSlice {}
+    pub exterior_additive: BatchSlice = BatchSlice {}
+    pub corridor_wisps_additive: BatchSlice = BatchSlice {}
+    pub inner_solid: BatchSlice = BatchSlice {}
+    pub inner_additive: BatchSlice = BatchSlice {}
+    pub celestial_solid: BatchSlice = BatchSlice {}
+    pub celestial_additive: BatchSlice = BatchSlice {}
+}
+
+pub struct SkyAndCelestialBuffers {
+    pub exterior_solid: StrokeBuffer
+    pub exterior_additive: StrokeBuffer
+    pub corridor_wisps_additive: StrokeBuffer
+    pub inner_solid: StrokeBuffer
+    pub inner_additive: StrokeBuffer
+    pub celestial_solid: StrokeBuffer
+    pub celestial_additive: StrokeBuffer
+}
+
+@derive(Copy)
+pub struct InnerSkyDomeOptions {
+    pub radius: f32 = PAINTED_SKY_DOME_RADIUS
+    pub underweave_count: u32 = 2600u32
+    pub fine_stroke_count: u32 = 7600u32
+    pub nebula_count: u32 = 640u32
+    pub star_count: u32 = 190u32
+    pub halo_star_count: u32 = 24u32
+    pub seed: u32 = 6109u32
+}
+
+priv fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge0 == edge1 {
+        return if x < edge0 { 0.0 } else { 1.0 }
+    }
+    let t = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn pick_hex_by_t(palette: [u32], t: f32) -> u32 {
+    if palette.len() == 0u64 {
+        return 0x18_305Cu32
+    }
+    let tc = std.f32.clamp(t, 0.0, 0.9999)
+    let idx = (tc * palette.len().to_f32()).to_u64()
+    if idx >= palette.len() {
+        palette[palette.len() - 1u64]
+    } else {
+        palette[idx]
+    }
+}
+
+priv fn ringed_world_center() -> math.Vec3 {
+    math.Vec3.new(-64.0, 152.0, -488.0)
+}
+
+priv fn banded_giant_center() -> math.Vec3 {
+    math.Vec3.new(338.0, 164.0, -488.0)
+}
+
+/// Pure dual-threshold controller governing visibility, opacity, and Entry Portal iris clipping
+/// for both Painted Sky Dome vaults, the Entry Corridor crimson-umber wisps, and Celestial Bodies.
+pub fn compute_sky_threshold_state(camera_z: f32, aperture_radius: f32) -> SkyThresholdState {
+    let is_corridor_side = camera_z > INNER_SKY_PORTAL_CROSSING_Z
+    let portal_open = aperture_radius > INNER_SKY_PORTAL_SEALED_RADIUS
+
+    let exterior_opacity = if is_corridor_side {
+        1.0
+    } else {
+        smoothstep_f32(INNER_SKY_EXTERIOR_FADE_END_Z, INNER_SKY_PORTAL_CROSSING_Z, camera_z)
+    }
+    let exterior_visible = exterior_opacity > 0.005
+    let exterior_masked_in_iris = is_corridor_side && portal_open
+
+    let corridor_wisps_opacity = exterior_opacity * 0.9
+    let corridor_wisps_visible = corridor_wisps_opacity > 0.005
+
+    let inner_visible = !is_corridor_side || portal_open
+    let inner_opacity = if inner_visible { 1.0 } else { 0.0 }
+    let inner_clipped = is_corridor_side && portal_open
+
+    let celestial_bodies_visible = !is_corridor_side || portal_open
+    let celestial_portal_clip_active = is_corridor_side && portal_open
+
+    SkyThresholdState {
+        exterior_visible: exterior_visible,
+        exterior_opacity: exterior_opacity,
+        exterior_masked_in_iris: exterior_masked_in_iris,
+        corridor_wisps_visible: corridor_wisps_visible,
+        corridor_wisps_opacity: corridor_wisps_opacity,
+        inner_visible: inner_visible,
+        inner_opacity: inner_opacity,
+        inner_clipped: inner_clipped,
+        celestial_bodies_visible: celestial_bodies_visible,
+        celestial_portal_clip_active: celestial_portal_clip_active,
+    }
+}
+
+/// Exact CPU mirror of the STROKE_CLOUD_FRAGMENT dual-threshold Entry Portal iris raycast gate.
+/// Returns true if a sky fragment at `world_pos` survives rendering, false if discarded.
+pub fn evaluate_sky_portal_fragment_gate(
+    sky_portal_mode: f32,
+    portal_cam_z: f32,
+    portal_aperture_radius: f32,
+    camera_xy: math.Vec2,
+    world_pos: math.Vec3,
+) -> bool {
+    if sky_portal_mode <= 0.5 {
+        return true
+    }
+    let is_exterior_sky = sky_portal_mode < 1.5
+    if portal_cam_z > INNER_SKY_PORTAL_CROSSING_Z {
+        let portal_open = portal_aperture_radius > INNER_SKY_PORTAL_SEALED_RADIUS
+        let in_front_of_portal = world_pos.z < 0.0 && world_pos.z < portal_cam_z
+        let inside_iris = false
+        if portal_open && in_front_of_portal {
+            let denom = std.f32.max(0.0001, portal_cam_z - world_pos.z)
+            let t_plane = portal_cam_z / denom
+            let hit_x = camera_xy.x + (world_pos.x - camera_xy.x) * t_plane
+            let hit_y = camera_xy.y + (world_pos.y - camera_xy.y) * t_plane
+            inside_iris = std.f32.hypot(hit_x, hit_y) <= portal_aperture_radius
+        }
+        if is_exterior_sky && inside_iris {
+            return false
+        }
+        if !is_exterior_sky && !inside_iris {
+            return false
+        }
+    } else if is_exterior_sky && portal_aperture_radius > INNER_SKY_PORTAL_SEALED_RADIUS && world_pos.z < 0.0 {
+        return false
+    }
+    true
+}
+
+priv fn apply_celestial_swirl(
+    dir: math.Vec3,
+    center_dir: math.Vec3,
+    spread_rad: f32,
+    weight: f32,
+    sign: f32,
+    base_t: math.Vec3,
+) -> math.Vec3 {
+    let d = std.f32.clamp(dir.dot(center_dir), -1.0, 1.0)
+    let ang = std.f32.acos(d)
+    let ratio = ang / spread_rad
+    let w = std.f32.exp(-(ratio * ratio)) * weight
+    if w < 1e-4 {
+        return base_t
+    }
+    let swirl_raw = center_dir.cross(dir).scale(sign)
+    let s_len_sq = swirl_raw.length_sq()
+    if s_len_sq < 1e-10 {
+        return base_t
+    }
+    let s_unit = swirl_raw.scale(1.0 / std.f32.sqrt(s_len_sq))
+    base_t.scale(1.0 - w).add(s_unit.scale(w))
+}
+
+/// Coherent low-turbulence directional flow field on the unit sky sphere:
+/// sweeps smoothly across the horizon with gentle low-frequency vertical undulation
+/// and curls calmly around both distant Celestial Bodies.
+pub fn compute_sky_flow_tangent(
+    dir: math.Vec3,
+    ringed_dir: math.Vec3,
+    giant_dir: math.Vec3,
+) -> math.Vec3 {
+    let horiz_len = std.f32.hypot(dir.x, dir.z)
+    let base_t = if horiz_len > 1e-4 {
+        let az = std.f32.atan2(dir.x, -dir.z)
+        let gentle_wave = std.f32.sin(az * 2.0 + dir.y * 2.2) * 0.22
+            + std.f32.cos(az * 3.0 - dir.y * 1.8) * 0.10
+        math.Vec3.new(
+            -dir.z / horiz_len,
+            gentle_wave * (1.0 - std.f32.abs(dir.y) * 0.65),
+            dir.x / horiz_len,
+        )
+    } else {
+        math.Vec3.X
+    }
+
+    let t1 = apply_celestial_swirl(dir, ringed_dir, 0.44, 0.86, 1.0, base_t)
+    let t2 = apply_celestial_swirl(dir, giant_dir, 0.42, 0.84, -1.0, t1)
+
+    // Project strictly onto the unit-sphere tangent plane perpendicular to dir
+    let projected = t2.sub(dir.scale(t2.dot(dir)))
+    let p_len_sq = projected.length_sq()
+    if p_len_sq < 1e-12 {
+        if horiz_len > 1e-4 {
+            return math.Vec3.new(-dir.z / horiz_len, 0.0, dir.x / horiz_len)
+        }
+        return math.Vec3.X
+    }
+    projected.scale(1.0 / std.f32.sqrt(p_len_sq))
+}
+
+/// Generates the exterior sparse Painted Sky Dome (`sky_portal_mode = 1.0`) for the Entry Corridor.
+pub fn build_exterior_sky_dome() -> (StrokeBuffer, StrokeBuffer) {
+    let solid = StrokeBuffer.with_capacity(1900u32)
+    let additive = StrokeBuffer.with_capacity(800u32)
+    scatter_dome_strokes(mut solid, mut additive, DomeScatterOptions {
+        radius: PAINTED_SKY_DOME_RADIUS,
+        sky_count: 1550u32,
+        nebula_count: 320u32,
+        star_count: 180u32,
+        halo_star_count: 28u32,
+        seed: 5051u32,
+    })
+    (solid, additive)
+}
+
+/// Generates the 95 warm crimson-umber painted nebula wisps framing the Entry Portal
+/// from the +Z Entry Corridor side.
+pub fn build_corridor_nebula_wisps() -> StrokeBuffer {
+    let wisps = StrokeBuffer.with_capacity(CORRIDOR_WISP_COUNT + 8u32)
+    let rng = SeededRng.new(7721u32)
+    let col_dark = hex_to_linear_rgb(0x7C_1812u32, 0.0)
+    let col_warm = hex_to_linear_rgb(0xB8_2E16u32, 0.0)
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_BILLBOARD,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+    }
+
+    for i in 0u32..CORRIDOR_WISP_COUNT {
+        let ang = next_f32(mut rng) * std.f32.TAU
+        let r = 16.0 + std.f32.pow(next_f32(mut rng), 0.72) * 30.0
+        let x = std.f32.cos(ang) * r * 1.15
+        let y = std.f32.sin(ang) * r * 0.88
+        let z = -12.0 - next_f32(mut rng) * 16.0
+        let len = 5.5 + next_f32(mut rng) * 8.5
+        let wid = 2.2 + next_f32(mut rng) * 3.8
+        let col = if next_f32(mut rng) > 0.45 { col_dark } else { col_warm }
+        let bend = (next_f32(mut rng) - 0.5) * 0.35
+        let sway = 0.14 + next_f32(mut rng) * 0.16
+        let seed = next_f32(mut rng)
+
+        add_stroke(mut wisps, StrokeSpec {
+            pos: math.Vec3.new(x, y, z),
+            dir: math.Vec3.new(-std.f32.sin(ang), std.f32.cos(ang), 0.0),
+            normal: math.Vec3.Z,
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 0.42,
+            seed: seed,
+            brush: if (i % 2u32) == 0u32 { BRUSH_WASH } else { BRUSH_FAN },
+            flags: flags,
+            delay: 0.01,
+            bend: bend,
+            sway: sway,
+            aux: ang,
+        })
+    }
+
+    wisps
+}
+
+/// Generates the 100%-brushstroke-covered inner Painted Sky Dome (`sky_portal_mode = 2.0`):
+/// 1. Gap-sealing Fibonacci under-weave in deep nocturnal cobalts, ultramarines, teals, and violets.
+/// 2. Coherent low-turbulence fine directional sky-current brushstrokes (~1.1-1.9 deg).
+/// 3. Sweeping nocturnal nebula filaments aligned to the sky currents.
+/// 4. Hand-painted star flecks and concentric orbiting Starry Night halos.
+pub fn build_inner_sky_dome_with_options(opts: InnerSkyDomeOptions) -> (StrokeBuffer, StrokeBuffer) {
+    let underweave_palette: [u32; 6] = [
+        0x14_2344u32, // abyssal indigo (~13.4% sRGB luma)
+        0x17_2A52u32, // deep cobalt (~15.8%)
+        0x1B_2654u32, // midnight ultramarine (~15.1%)
+        0x14_3347u32, // deep nocturnal teal (~17.7%)
+        0x23_214Au32, // deep nocturnal violet (~14.4%)
+        0x18_2D58u32, // nocturnal cobalt (~17.0%)
+    ]
+    let brushwork_palette: [u32; 9] = [
+        0x18_305Cu32, // deep cobalt (~18.0%)
+        0x1C_2D68u32, // midnight ultramarine (~17.9%)
+        0x24_3C7Au32, // rich ultramarine (~23.3%)
+        0x14_3A4Cu32, // deep nocturnal teal (~20.1%)
+        0x1D_4D5Eu32, // nocturnal teal (~26.7%)
+        0x2E_2658u32, // muted nocturnal violet (~17.0%)
+        0x3B_3066u32, // dusk indigo-violet (~21.2%)
+        0x27_4F6Eu32, // horizon cobalt-teal (~28.5%)
+        0x2E_557Du32, // luminous horizon cobalt (~31.2%)
+    ]
+    let nebula_palette: [u32; 4] = [
+        0x2A_3D7Au32, // cobalt nebula veil (~23.9%)
+        0x21_5168u32, // nocturnal teal ribbon (~28.5%)
+        0x3E_316Eu32, // violet stardust current (~21.9%)
+        0x2C_4C78u32, // twilight ultramarine mist (~28.1%)
+    ]
+    let star_palette: [u32; 4] = [
+        0xFF_E9C2u32,
+        0xCD_E0FFu32,
+        0xFF_D09Au32,
+        0xE2_D4FFu32,
+    ]
+
+    let solid_cap = opts.underweave_count + opts.fine_stroke_count + opts.nebula_count + 64u32
+    let add_cap = opts.nebula_count / 3u32 + opts.star_count + opts.halo_star_count * 24u32 + 64u32
+    let solid = StrokeBuffer.with_capacity(solid_cap)
+    let additive = StrokeBuffer.with_capacity(add_cap)
+
+    let rng = SeededRng.new(opts.seed)
+    let ringed_dir = ringed_world_center().normalize_or_zero()
+    let giant_dir = banded_giant_center().normalize_or_zero()
+    let radius = opts.radius
+
+    // Layer 1: Gap-sealing Fibonacci full-sphere under-weave (zero bare canvas gaps)
+    let under_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        solid: true,
+        dome: true,
+    }
+    let uw_f = std.f32.max(1.0, opts.underweave_count.to_f32())
+    for i in 0u32..opts.underweave_count {
+        let y = 1.0 - ((i.to_f32() + 0.5) / uw_f) * 2.0
+        let r_lat = std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y))
+        let theta = i.to_f32() * GOLDEN_ANGLE
+        let dir = math.Vec3.new(std.f32.cos(theta) * r_lat, y, std.f32.sin(theta) * r_lat)
+        let tang = compute_sky_flow_tangent(dir, ringed_dir, giant_dir)
+
+        let len_deg = 13.2 + next_f32(mut rng) * 2.2
+        let wid_deg = 10.4 + next_f32(mut rng) * 1.4
+        let len = radius * len_deg * SKY_DEG_TO_RAD
+        let wid = radius * wid_deg * SKY_DEG_TO_RAD
+
+        let elev = std.f32.abs(y)
+        let az_wave = 0.5 + 0.5 * std.f32.sin(theta * 2.0 + y * 3.1)
+        let pal_t = std.f32.clamp((1.0 - elev) * 0.55 + az_wave * 0.25 + next_f32(mut rng) * 0.20, 0.0, 0.999)
+        let col = hex_to_linear_rgb(pick_hex_by_t(underweave_palette, pal_t), 0.0)
+        let bend = (next_f32(mut rng) - 0.5) * 0.14
+        let sway = 0.04 + next_f32(mut rng) * 0.05
+        let seed = next_f32(mut rng)
+
+        add_stroke(mut solid, StrokeSpec {
+            pos: dir.scale(radius),
+            dir: tang,
+            normal: dir.neg(),
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 0.02,
+            seed: seed,
+            brush: if (i % 2u32) == 0u32 { BRUSH_FLAT } else { BRUSH_FLAT2 },
+            flags: under_flags,
+            delay: 0.01,
+            ao: 1.0,
+            layer_pass: 0.0,
+            bend: bend,
+            sway: sway,
+        })
+    }
+
+    // Layer 2: Crisp fine directional brushwork following coherent low-turbulence sky currents
+    let fine_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        solid: false,
+        dome: true,
+    }
+    let fine_f = std.f32.max(1.0, opts.fine_stroke_count.to_f32())
+    let jitter_y_span = 2.6 / std.f32.sqrt(fine_f)
+    for i in 0u32..opts.fine_stroke_count {
+        let y_base = 1.0 - ((i.to_f32() + 0.5) / fine_f) * 2.0
+        let y = std.f32.clamp(y_base + (next_f32(mut rng) - 0.5) * jitter_y_span, -0.999, 0.999)
+        let r_lat = std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y))
+        let theta = i.to_f32() * GOLDEN_ANGLE + (next_f32(mut rng) - 0.5) * 0.08
+        let dir = math.Vec3.new(std.f32.cos(theta) * r_lat, y, std.f32.sin(theta) * r_lat)
+        let tang = compute_sky_flow_tangent(dir, ringed_dir, giant_dir)
+
+        let len_deg = 1.08 + next_f32(mut rng) * 0.78
+        let wid_deg = len_deg * (0.32 + next_f32(mut rng) * 0.12)
+        let r = radius - 6.0 - next_f32(mut rng) * 8.0
+        let len = r * len_deg * SKY_DEG_TO_RAD
+        let wid = r * wid_deg * SKY_DEG_TO_RAD
+
+        let horizon_boost = std.f32.pow(1.0 - std.f32.abs(y), 1.45)
+        let d_ringed = std.f32.clamp(dir.dot(ringed_dir), -1.0, 1.0)
+        let d_giant = std.f32.clamp(dir.dot(giant_dir), -1.0, 1.0)
+        let ang_r = std.f32.acos(d_ringed) / 0.38
+        let ang_g = std.f32.acos(d_giant) / 0.36
+        let celestial_aura = std.f32.exp(-(ang_r * ang_r)) * 0.22
+            + std.f32.exp(-(ang_g * ang_g)) * 0.22
+        let current_ribbon = 0.5 + 0.5 * std.f32.sin(theta * 2.5 + y * 4.0)
+        let pal_t = std.f32.clamp(
+            horizon_boost * 0.42 + current_ribbon * 0.26 + celestial_aura + next_f32(mut rng) * 0.24,
+            0.0,
+            0.999,
+        )
+        let col = hex_to_linear_rgb(pick_hex_by_t(brushwork_palette, pal_t), 0.0)
+        let brush = if (i % 7u32) == 0u32 {
+            BRUSH_DRY_FLAT
+        } else if (i % 5u32) == 0u32 {
+            BRUSH_ROUND2
+        } else if (i % 3u32) == 0u32 {
+            BRUSH_FLAT
+        } else {
+            BRUSH_FLAT2
+        }
+        let bend = (next_f32(mut rng) - 0.5) * 0.24
+        let sway = 0.05 + next_f32(mut rng) * 0.07
+        let seed = next_f32(mut rng)
+
+        add_stroke(mut solid, StrokeSpec {
+            pos: dir.scale(r),
+            dir: tang,
+            normal: dir.neg(),
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 0.03 + celestial_aura * 0.08,
+            seed: seed,
+            brush: brush,
+            flags: fine_flags,
+            delay: 0.01,
+            ao: 1.0,
+            layer_pass: 1.0,
+            bend: bend,
+            sway: sway,
+        })
+    }
+
+    // Layer 3: Sweeping painted nocturnal nebula filaments aligned to the sky currents
+    let nebula_anchors: [math.Vec3; 6] = [
+        math.Vec3.new(-0.36, 0.22, -0.90).normalize_or_zero(),
+        math.Vec3.new(0.52, 0.19, -0.83).normalize_or_zero(),
+        math.Vec3.new(0.04, 0.44, -0.89).normalize_or_zero(),
+        math.Vec3.new(-0.68, -0.06, -0.73).normalize_or_zero(),
+        math.Vec3.new(0.16, 0.14, 0.97).normalize_or_zero(),
+        math.Vec3.new(-0.55, 0.18, 0.81).normalize_or_zero(),
+    ]
+    let neb_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        dome: true,
+    }
+    for i in 0u32..opts.nebula_count {
+        let anchor = nebula_anchors[(i % 6u32).to_u64()]
+        let spread = 0.12 + next_f32(mut rng) * 0.36
+        let jitter = math.Vec3.new(
+            (next_f32(mut rng) - 0.5) * spread,
+            (next_f32(mut rng) - 0.5) * spread * 0.55,
+            (next_f32(mut rng) - 0.5) * spread,
+        )
+        let dir = anchor.add(jitter).normalize_or_zero()
+        let tang = compute_sky_flow_tangent(dir, ringed_dir, giant_dir)
+        let r = radius - 16.0 - next_f32(mut rng) * 12.0
+        let len_deg = 1.65 + next_f32(mut rng) * 1.45
+        let wid_deg = len_deg * (0.36 + next_f32(mut rng) * 0.16)
+        let col = hex_to_linear_rgb(pick_hex_by_t(nebula_palette, next_f32(mut rng)), 0.0)
+        let is_add = (i % 4u32) == 0u32
+        let bend = (next_f32(mut rng) - 0.5) * 0.26
+        let sway = 0.06 + next_f32(mut rng) * 0.08
+        let seed = next_f32(mut rng)
+
+        let spec = StrokeSpec {
+            pos: dir.scale(r),
+            dir: tang,
+            normal: dir.neg(),
+            len: r * len_deg * SKY_DEG_TO_RAD,
+            wid: r * wid_deg * SKY_DEG_TO_RAD,
+            color: col,
+            emit: if is_add { 0.22 } else { 0.08 },
+            seed: seed,
+            brush: if (i % 2u32) == 0u32 { BRUSH_WASH } else { BRUSH_FAN },
+            flags: neb_flags,
+            delay: 0.01,
+            layer_pass: 2.0,
+            bend: bend,
+            sway: sway,
+        }
+        if is_add {
+            add_stroke(mut additive, spec)
+        } else {
+            add_stroke(mut solid, spec)
+        }
+    }
+
+    // Layer 4: Delicate hand-painted star flecks and concentric orbiting Starry Night halos
+    let star_f = std.f32.max(1.0, opts.star_count.to_f32())
+    let double_halo_cutoff = (opts.halo_star_count.to_f32() * 0.42).to_u32()
+    for i in 0u32..opts.star_count {
+        let y = 1.0 - ((i.to_f32() + 0.5) / star_f) * 2.0
+        let r_lat = std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y))
+        let theta = i.to_f32() * GOLDEN_ANGLE + (next_f32(mut rng) - 0.5) * 0.35
+        let r = radius - 34.0 - next_f32(mut rng) * 24.0
+        let pos = math.Vec3.new(std.f32.cos(theta) * r_lat * r, y * r, std.f32.sin(theta) * r_lat * r)
+        let col = hex_to_linear_rgb(pick_hex_by_t(star_palette, next_f32(mut rng)), 0.0)
+        let is_major = i < opts.halo_star_count
+        let sz = if is_major { 2.4 + next_f32(mut rng) * 1.8 } else { 1.0 + next_f32(mut rng) * 1.4 }
+        let seed = next_f32(mut rng)
+
+        add_stroke(mut additive, StrokeSpec {
+            pos: pos,
+            dir: math.Vec3.X,
+            normal: math.Vec3.Z,
+            len: sz,
+            wid: sz,
+            color: col,
+            emit: if is_major { 1.05 } else { 0.65 },
+            seed: seed,
+            brush: if is_major { BRUSH_DAB } else { BRUSH_DOT },
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                nofog: true,
+                body: if is_major { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+                dome: true,
+            },
+            delay: 0.01,
+        })
+
+        if is_major {
+            let halo_r1 = 5.2 + next_f32(mut rng) * 3.2
+            let halo_col = col.scale(0.68)
+            let dir1: f32 = if next_f32(mut rng) > 0.5 { 1.0 } else { -1.0 }
+            let speed1 = dir1 * (0.07 + next_f32(mut rng) * 0.10)
+            let wid1 = 0.85 + next_f32(mut rng) * 0.45
+            let seed1 = next_f32(mut rng)
+
+            add_halo_ring(mut additive, HaloRingSpec {
+                center: pos,
+                radius: halo_r1,
+                count: 9u32,
+                color: halo_col,
+                emit: 0.48,
+                brush: BRUSH_ROUND,
+                width: wid1,
+                arc_fill: 0.54,
+                speed: speed1,
+                seed: seed1,
+                dome: true,
+                body: STROKE_BODY_GOLD_LEAF,
+            })
+
+            if i < double_halo_cutoff {
+                let dir2: f32 = if next_f32(mut rng) > 0.5 { -1.0 } else { 1.0 }
+                let speed2 = dir2 * (0.05 + next_f32(mut rng) * 0.08)
+                let wid2 = 0.72 + next_f32(mut rng) * 0.38
+                let seed2 = next_f32(mut rng)
+
+                add_halo_ring(mut additive, HaloRingSpec {
+                    center: pos,
+                    radius: halo_r1 * 1.65,
+                    count: 12u32,
+                    color: halo_col,
+                    emit: 0.32,
+                    brush: BRUSH_DRY_ROUND,
+                    width: wid2,
+                    arc_fill: 0.46,
+                    speed: speed2,
+                    seed: seed2,
+                    dome: true,
+                })
+            }
+        }
+    }
+
+    (solid, additive)
+}
+
+/// Builds the default 100%-coverage inner Painted Sky Dome (~11,366 strokes).
+pub fn build_inner_sky_dome() -> (StrokeBuffer, StrokeBuffer) {
+    build_inner_sky_dome_with_options(InnerSkyDomeOptions {})
+}
+
+/// Measures spherical brushstroke coverage across the 6 cardinal axes (+Z, -Z, +/-X, +/-Y)
+/// plus `sample_count` Fibonacci probe directions on the full 4*pi sphere.
+/// Uses a conservative inner opaque footprint (0.42 * len, 0.36 * wid) in each stroke's tangent frame.
+pub fn measure_dome_spherical_coverage(buf: StrokeBuffer, sample_count: u32) -> f32 {
+    let n_strokes = buf.count.to_u64()
+    if n_strokes == 0u64 {
+        return 0.0
+    }
+
+    let test_dirs = Vec.with_capacity<math.Vec3>(sample_count.to_u64() + 6u64)
+    test_dirs.push(math.Vec3.new(0.0, 0.0, 1.0))
+    test_dirs.push(math.Vec3.new(0.0, 0.0, -1.0))
+    test_dirs.push(math.Vec3.new(1.0, 0.0, 0.0))
+    test_dirs.push(math.Vec3.new(-1.0, 0.0, 0.0))
+    test_dirs.push(math.Vec3.new(0.0, 1.0, 0.0))
+    test_dirs.push(math.Vec3.new(0.0, -1.0, 0.0))
+
+    let s_f = std.f32.max(1.0, sample_count.to_f32())
+    for i in 0u32..sample_count {
+        let y = 1.0 - ((i.to_f32() + 0.5) / s_f) * 2.0
+        let r_lat = std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y))
+        let theta = i.to_f32() * GOLDEN_ANGLE + 0.37
+        test_dirs.push(math.Vec3.new(std.f32.cos(theta) * r_lat, y, std.f32.sin(theta) * r_lat))
+    }
+
+    let covered: u32 = 0u32
+    let total_tests = test_dirs.len()
+    for t in 0u64..total_tests {
+        let d = test_dirs[t]
+        let hit = for i in 0u64..n_strokes {
+            let base = i * STROKE_FLOATS.to_u64()
+            let p = math.Vec3.new(buf.data[base], buf.data[base + 1u64], buf.data[base + 2u64])
+            let r = std.f32.max(1.0, p.length())
+            let u = p.scale(1.0 / r)
+            let len = buf.data[base + 7u64]
+            let wid = buf.data[base + 11u64]
+            let half_len_ang = (len * 0.42) / r
+            let half_wid_ang = (wid * 0.36) / r
+            let max_ang = std.f32.min(std.f32.PI * 0.49, std.f32.hypot(half_len_ang, half_wid_ang))
+            let dot = d.dot(u)
+            if dot < std.f32.cos(max_ang) {
+                continue
+            }
+
+            let tang = math.Vec3.new(buf.data[base + 4u64], buf.data[base + 5u64], buf.data[base + 6u64])
+            let norm = math.Vec3.new(buf.data[base + 8u64], buf.data[base + 9u64], buf.data[base + 10u64])
+            let side = norm.cross(tang).normalize_or_zero()
+            let offset = d.sub(u.scale(dot))
+            let u_proj = std.f32.abs(offset.dot(tang))
+            let v_proj = std.f32.abs(offset.dot(side))
+            if u_proj <= half_len_ang && v_proj <= half_wid_ang {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            covered += 1u32
+        }
+    }
+
+    covered.to_f32() / total_tests.to_f32()
+}
+
+/// Generates both distant portal-clipped, fog-free Celestial Bodies:
+/// 1. Backlit Ringed World at [-64, 152, -488] (radius 62, tilted rings 78..132, sunlit crescent & Gold Leaf halo).
+/// 2. Banded Celestial Giant at [338, 164, -488] (radius 58, storm eye vortex, luminous corona 212).
+pub fn build_celestial_bodies() -> (StrokeBuffer, StrokeBuffer) {
+    let solid = StrokeBuffer.with_capacity(3000u32)
+    let additive = StrokeBuffer.with_capacity(140u32)
+
+    let ringed_pos = ringed_world_center()
+    let giant_pos = banded_giant_center()
+    let inner_sun_dir = math.Vec3.new(-0.48, 0.62, -0.62).normalize_or_zero()
+
+    // A. Backlit Ringed World ahead-left behind Origins
+    let ringed_sphere_pal: [u32; 6] = [
+        0x1A_2138u32, 0x2C_3858u32, 0x52_4B6Bu32,
+        0xA8_6E56u32, 0xE6_B17Au32, 0xF7_DEC0u32,
+    ]
+    scatter_sphere_strokes(mut solid, ringed_sphere_pal, SphereScatterOptions {
+        center: ringed_pos,
+        radius: CELESTIAL_RINGED_RADIUS,
+        count: 920u32,
+        seed: 3109u32,
+        brushes: [BRUSH_FLAT, BRUSH_ROUND2, BRUSH_KNIFE, BRUSH_FLAT],
+        brush_count: 3u32,
+        len_min: 4.8,
+        len_max: 9.6,
+        width_ratio: 0.42,
+        band_freq: 9.0,
+        tilt: math.Vec3.new(0.24, 0.15, -0.34),
+        unlit: false,
+        nofog: true,
+        dome: false,
+        portal_clip: true,
+        emit: 0.14,
+        gold_chance: 0.08,
+        under_pass: true,
+        under_scale: 1.55,
+        sun_dir: inner_sun_dir,
+    })
+
+    // Layered tilted brushstroke celestial rings (78..132, rot [1.28, -0.22, 0.38])
+    let ringed_ring_pal: [u32; 5] = [
+        0xD9_B892u32, 0x8F_6C54u32, 0xF2_D9B6u32,
+        0x56_4C62u32, 0xE8_9D60u32,
+    ]
+    scatter_ring_strokes(mut solid, ringed_ring_pal, RingScatterOptions {
+        center: ringed_pos,
+        inner_radius: CELESTIAL_RINGED_INNER_RADIUS,
+        outer_radius: CELESTIAL_RINGED_OUTER_RADIUS,
+        count: 520u32,
+        seed: 3191u32,
+        brushes: [BRUSH_FLAT, BRUSH_DRY_FLAT, BRUSH_LINER, BRUSH_FLAT],
+        brush_count: 3u32,
+        len_min: 5.5,
+        len_max: 13.0,
+        wid_min: 0.85,
+        wid_max: 2.2,
+        tilt: math.Vec3.new(1.28, -0.22, 0.38),
+        thickness: 0.8,
+        emit: 0.22,
+        unlit: true,
+        nofog: true,
+        portal_clip: true,
+        gold_chance: 0.12,
+    })
+
+    // Atmospheric backlit crescent rim along the sunlit upper-left limb of the Ringed World
+    let rim_rng = SeededRng.new(3251u32)
+    let rim_col_a = hex_to_linear_rgb(0xFF_E3B0u32, 0.0)
+    let rim_col_b = hex_to_linear_rgb(0xFF_C478u32, 0.0)
+    let rim_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_GOLD_LEAF,
+        portal_clip: true,
+    }
+    for i in 0u32..24u32 {
+        let u = (i.to_f32() + 0.5) / 24.0
+        let ang = 1.05 + u * 2.15
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let radial = math.Vec3.new(ca, sa, 0.22).normalize_or_zero()
+        let tang = math.Vec3.new(-sa, ca, 0.0).normalize_or_zero()
+        let pos = ringed_pos.add(radial.scale(CELESTIAL_RINGED_RADIUS + 1.5))
+        let col = if next_f32(mut rim_rng) > 0.45 { rim_col_a } else { rim_col_b }
+        let len = 8.0 + next_f32(mut rim_rng) * 5.0
+        let wid = 2.0 + next_f32(mut rim_rng) * 1.4
+        let seed = next_f32(mut rim_rng)
+
+        add_stroke(mut additive, StrokeSpec {
+            pos: pos,
+            dir: tang,
+            normal: radial,
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 0.68,
+            seed: seed,
+            brush: if (i % 2u32) == 0u32 { BRUSH_ROUND } else { BRUSH_DRY_ROUND },
+            flags: rim_flags,
+            delay: 0.04,
+            bend: 0.16,
+            sway: 0.06,
+        })
+    }
+
+    // Orbiting Gold Leaf halo around the Ringed World
+    add_halo_ring(mut additive, HaloRingSpec {
+        center: ringed_pos,
+        radius: CELESTIAL_RINGED_RADIUS * 1.24,
+        count: 22u32,
+        color: hex_to_linear_rgb(0xFF_D79Eu32, 0.0),
+        emit: 0.55,
+        brush: BRUSH_DRY_ROUND,
+        width: 2.6,
+        arc_fill: 0.62,
+        speed: 0.05,
+        seed: 0.21,
+        dome: true,
+        portal_clip: true,
+        body: STROKE_BODY_GOLD_LEAF,
+    })
+
+    // B. Banded Celestial Giant on the right flank behind the Sanctuary Fan
+    let giant_sphere_pal: [u32; 5] = [
+        0x1E_1D2Eu32, 0x6E_2B20u32, 0xB8_4F26u32,
+        0xE0_893Eu32, 0xF5_C784u32,
+    ]
+    scatter_sphere_strokes(mut solid, giant_sphere_pal, SphereScatterOptions {
+        center: giant_pos,
+        radius: CELESTIAL_GIANT_RADIUS,
+        count: 780u32,
+        seed: 4481u32,
+        brushes: [BRUSH_FLAT2, BRUSH_ROUND2, BRUSH_KNIFE, BRUSH_FLAT2],
+        brush_count: 3u32,
+        len_min: 4.2,
+        len_max: 8.6,
+        width_ratio: 0.42,
+        band_freq: 11.0,
+        tilt: math.Vec3.new(-0.18, 0.28, 0.26),
+        unlit: false,
+        nofog: true,
+        dome: false,
+        portal_clip: true,
+        emit: 0.20,
+        gold_chance: 0.14,
+        under_pass: true,
+        under_scale: 1.50,
+        sun_dir: inner_sun_dir,
+    })
+
+    // Swirling storm eye vortex nestled in the sunlit equatorial band of the Banded Giant
+    let eye_rng = SeededRng.new(4517u32)
+    let eye_normal = math.Vec3.new(-0.28, -0.18, 0.94).normalize_or_zero()
+    let eye_u = math.Vec3.Y.cross(eye_normal).normalize_or_zero()
+    let eye_v = eye_normal.cross(eye_u).normalize_or_zero()
+    let eye_center = giant_pos.add(eye_normal.scale(CELESTIAL_GIANT_RADIUS + 0.6))
+    let eye_col_hot = hex_to_linear_rgb(0xFF_C978u32, 0.0)
+    let eye_col_crimson = hex_to_linear_rgb(0xD6_4E24u32, 0.0)
+    let eye_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_GOLD_LEAF,
+        portal_clip: true,
+    }
+    for i in 0u32..18u32 {
+        let ang = (i.to_f32() / 18.0) * std.f32.TAU
+        let rad = 3.5 + (i % 3u32).to_f32() * 3.8 + next_f32(mut eye_rng) * 1.4
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let pos = eye_center.add(eye_u.scale(ca * rad * 1.35)).add(eye_v.scale(sa * rad * 0.78))
+        let tang = eye_u.scale(-sa * 1.35).add(eye_v.scale(ca * 0.78)).normalize_or_zero()
+        let col = if (i % 2u32) == 0u32 { eye_col_hot } else { eye_col_crimson }
+        let seed = next_f32(mut eye_rng)
+
+        add_stroke(mut solid, StrokeSpec {
+            pos: pos,
+            dir: tang,
+            normal: eye_normal,
+            len: 4.5 + next_f32(mut eye_rng) * 3.2,
+            wid: 1.5 + next_f32(mut eye_rng) * 1.1,
+            color: col,
+            emit: 0.42,
+            seed: seed,
+            brush: BRUSH_ROUND2,
+            flags: eye_flags,
+            delay: 0.04,
+            bend: 0.24,
+            sway: 0.16,
+        })
+    }
+
+    // Inner sunlit Gold Leaf halo + outer luminous corona (diameter = CELESTIAL_GIANT_CORONA_SIZE = 212)
+    add_halo_ring(mut additive, HaloRingSpec {
+        center: giant_pos,
+        radius: CELESTIAL_GIANT_RADIUS * 1.28,
+        count: 18u32,
+        color: hex_to_linear_rgb(0xFF_9C54u32, 0.0),
+        emit: 0.58,
+        brush: BRUSH_ROUND,
+        width: 2.4,
+        arc_fill: 0.56,
+        speed: -0.06,
+        seed: 0.53,
+        dome: true,
+        portal_clip: true,
+        body: STROKE_BODY_GOLD_LEAF,
+    })
+
+    add_halo_ring(mut additive, HaloRingSpec {
+        center: giant_pos,
+        radius: CELESTIAL_GIANT_CORONA_SIZE * 0.5,
+        count: 24u32,
+        color: hex_to_linear_rgb(0xB8_4224u32, 0.0),
+        emit: 0.34,
+        brush: BRUSH_DRY_FLAT,
+        width: 2.2,
+        arc_fill: 0.46,
+        speed: 0.04,
+        seed: 0.77,
+        dome: true,
+        portal_clip: true,
+    })
+
+    (solid, additive)
+}
+
+/// Builds all 7 Stroke Cloud buffers for the Dual-Threshold Painted Sky Dome and Celestial Bodies.
+pub fn build_sky_and_celestial_buffers() -> SkyAndCelestialBuffers {
+    let (ext_solid, ext_add) = build_exterior_sky_dome()
+    let corridor_wisps = build_corridor_nebula_wisps()
+    let (inner_solid, inner_add) = build_inner_sky_dome()
+    let (cel_solid, cel_add) = build_celestial_bodies()
+    SkyAndCelestialBuffers {
+        exterior_solid: ext_solid,
+        exterior_additive: ext_add,
+        corridor_wisps_additive: corridor_wisps,
+        inner_solid: inner_solid,
+        inner_additive: inner_add,
+        celestial_solid: cel_solid,
+        celestial_additive: cel_add,
+    }
+}
+
+priv fn pack_one_buffer(buf: StrokeBuffer, mut dst_strokes: [f32], cursor: u32) -> (BatchSlice, u32) {
+    let copied = copy_into_slab(buf, mut dst_strokes, cursor)
+    let bs = bounding_sphere(buf)
+    let slice = BatchSlice {
+        first_stroke: cursor,
+        stroke_count: copied,
+        bounding_sphere: [bs.center.x, bs.center.y, bs.center.z, bs.radius],
+    }
+    (slice, cursor + copied)
+}
+
+/// Copies all 7 sky & celestial StrokeBuffers contiguously into the flat WASM stroke slab
+/// starting at `start_stroke`, returning their `SkyDomeBatchSlots` and the next free stroke cursor.
+pub fn pack_sky_and_celestial_into_slab(
+    buffers: SkyAndCelestialBuffers,
+    mut dst_strokes: [f32],
+    start_stroke: u32,
+) -> (SkyDomeBatchSlots, u32) {
+    let cursor = start_stroke
+    let (ext_s, c1) = pack_one_buffer(buffers.exterior_solid, mut dst_strokes, cursor)
+    let (ext_a, c2) = pack_one_buffer(buffers.exterior_additive, mut dst_strokes, c1)
+    let (wisps, c3) = pack_one_buffer(buffers.corridor_wisps_additive, mut dst_strokes, c2)
+    let (in_s, c4) = pack_one_buffer(buffers.inner_solid, mut dst_strokes, c3)
+    let (in_a, c5) = pack_one_buffer(buffers.inner_additive, mut dst_strokes, c4)
+    let (cel_s, c6) = pack_one_buffer(buffers.celestial_solid, mut dst_strokes, c5)
+    let (cel_a, c7) = pack_one_buffer(buffers.celestial_additive, mut dst_strokes, c6)
+
+    let slots = SkyDomeBatchSlots {
+        exterior_solid: ext_s,
+        exterior_additive: ext_a,
+        corridor_wisps_additive: wisps,
+        inner_solid: in_s,
+        inner_additive: in_a,
+        celestial_solid: cel_s,
+        celestial_additive: cel_a,
+    }
+    (slots, c7)
+}
+
+priv fn push_batch(
+    mut plan: FramePlan,
+    slice: BatchSlice,
+    blend_mode: u32,
+    flags: u32,
+    opacity: f32,
+    sky_portal_mode: f32,
+    sky_palette_tint: f32,
+) {
+    if slice.stroke_count == 0u32 || opacity <= 0.005 {
+        return
+    }
+    if plan.batch_count >= MAX_DRAW_BATCHES {
+        return
+    }
+    let idx = plan.batch_count.to_u64()
+    plan.batches[idx] = DrawBatch {
+        first_stroke: slice.first_stroke,
+        stroke_count: slice.stroke_count,
+        blend_mode: blend_mode,
+        flags: flags,
+        model_matrix: mat4_to_cols_array(math.Mat4.IDENTITY),
+        opacity: opacity,
+        awaken: 1.0,
+        awaken_age: 10.0,
+        iris_radius: 0.0,
+        retract_radius: 0.0,
+        reveal_head: 2.0,
+        sky_portal_mode: sky_portal_mode,
+        sky_palette_tint: sky_palette_tint,
+        bounding_sphere: slice.bounding_sphere,
+    }
+    plan.batch_count += 1u32
+}
+
+/// Zero-allocation per-frame emitter writing active Painted Sky Dome and Celestial Body DrawBatches
+/// in canonical render order (-11..-5):
+///   1. inner_solid (sky_portal_mode = 2.0, sky_palette_tint = 0.24, depth_write = false)
+///   2. exterior_solid (sky_portal_mode = 1.0, depth_write = false; smooth translucent fade on crossing)
+///   3. inner_additive (sky_portal_mode = 2.0, depth_write = false)
+///   4. exterior_additive (sky_portal_mode = 1.0, depth_write = false)
+///   5. corridor_wisps_additive (Entry Corridor crimson-umber wisps, depth_write = false)
+///   6. celestial_solid (depth_write = true, BATCH_FLAG_PORTAL_CLIP while camera_z > 0.25)
+///   7. celestial_additive (depth_write = false, BATCH_FLAG_PORTAL_CLIP while camera_z > 0.25)
+pub fn write_sky_and_celestial_batches(
+    slots: SkyDomeBatchSlots,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    mut plan: FramePlan,
+) {
+    let state = compute_sky_threshold_state(camera_pos.z, aperture_world_radius)
+    let sky_flags = BATCH_FLAG_DEPTH_TEST
+
+    if state.inner_visible {
+        push_batch(
+            mut plan,
+            slots.inner_solid,
+            BLEND_OPAQUE,
+            sky_flags,
+            state.inner_opacity,
+            2.0,
+            0.24,
+        )
+    }
+
+    if state.exterior_visible {
+        let ext_blend = if state.exterior_opacity < 0.999 {
+            BLEND_TRANSLUCENT
+        } else {
+            BLEND_OPAQUE
+        }
+        push_batch(
+            mut plan,
+            slots.exterior_solid,
+            ext_blend,
+            sky_flags,
+            state.exterior_opacity,
+            1.0,
+            0.0,
+        )
+    }
+
+    if state.inner_visible {
+        push_batch(
+            mut plan,
+            slots.inner_additive,
+            BLEND_ADDITIVE,
+            sky_flags,
+            state.inner_opacity * 0.88,
+            2.0,
+            0.0,
+        )
+    }
+
+    if state.exterior_visible {
+        push_batch(
+            mut plan,
+            slots.exterior_additive,
+            BLEND_ADDITIVE,
+            sky_flags,
+            state.exterior_opacity * 0.92,
+            1.0,
+            0.0,
+        )
+    }
+
+    if state.corridor_wisps_visible {
+        push_batch(
+            mut plan,
+            slots.corridor_wisps_additive,
+            BLEND_ADDITIVE,
+            sky_flags,
+            state.corridor_wisps_opacity,
+            0.0,
+            0.0,
+        )
+    }
+
+    if state.celestial_bodies_visible {
+        let clip_bit = if state.celestial_portal_clip_active {
+            BATCH_FLAG_PORTAL_CLIP
+        } else {
+            0u32
+        }
+        let cel_solid_flags = BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | clip_bit
+        let cel_add_flags = BATCH_FLAG_DEPTH_TEST | clip_bit
+
+        push_batch(
+            mut plan,
+            slots.celestial_solid,
+            BLEND_OPAQUE,
+            cel_solid_flags,
+            1.0,
+            0.0,
+            0.0,
+        )
+        push_batch(
+            mut plan,
+            slots.celestial_additive,
+            BLEND_ADDITIVE,
+            cel_add_flags,
+            0.85,
+            0.0,
+            0.0,
+        )
+    }
+}

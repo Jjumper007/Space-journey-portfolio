@@ -1,0 +1,213 @@
+namespace painted_ignition
+
+// Shared zero-copy @repr(C) WebAssembly linear-memory ABI contract between Blood and web/host.js.
+// Every field uses 4-byte scalar/array types (u32 / f32) so byte offsets are identical on x86_64 and wasm32.
+
+pub const ABI_MAGIC: u32 = 0x5049_474Eu32 // "PIGN"
+pub const ABI_VERSION: u32 = 1u32
+
+pub const ATLAS_COLS: u32 = 4u32
+pub const ATLAS_ROWS: u32 = 4u32
+pub const BRUSH_TIP_WIDTH: u32 = 512u32
+pub const BRUSH_TIP_HEIGHT: u32 = 256u32
+pub const ATLAS_WIDTH: u32 = 2048u32
+pub const ATLAS_HEIGHT: u32 = 1024u32
+pub const ATLAS_BYTE_LEN: u32 = 8_388_608u32 // 2048 * 1024 * 4
+
+pub const WEAVE_WIDTH: u32 = 512u32
+pub const WEAVE_HEIGHT: u32 = 512u32
+pub const WEAVE_BYTE_LEN: u32 = 1_048_576u32 // 512 * 512 * 4
+
+pub const STRIP_SEGS_U: u32 = 6u32
+pub const STRIP_SEGS_V: u32 = 2u32
+pub const STRIP_VERTEX_COUNT: u32 = 21u32
+pub const STRIP_VERTEX_FLOATS: u32 = 5u32 // [pos.x, pos.y, pos.z, uv.x, uv.y]
+pub const STRIP_VERTEX_STRIDE_BYTES: u32 = 20u32
+pub const STRIP_VERTICES_FLOAT_LEN: u32 = 105u32
+pub const STRIP_INDEX_COUNT: u32 = 72u32
+
+pub const STROKE_FLOATS: u32 = 31u32
+pub const STROKE_STRIDE_BYTES: u32 = 124u32
+pub const MAX_STROKES: u32 = 36_000u32
+pub const MAX_STROKE_FLOATS: u32 = 1_116_000u32 // MAX_STROKES * 31
+
+pub const MAX_DRAW_BATCHES: u32 = 24u32
+
+pub const BLEND_OPAQUE: u32 = 0u32
+pub const BLEND_TRANSLUCENT: u32 = 1u32
+pub const BLEND_ADDITIVE: u32 = 2u32
+
+pub const BATCH_FLAG_DEPTH_TEST: u32 = 1u32
+pub const BATCH_FLAG_DEPTH_WRITE: u32 = 2u32
+pub const BATCH_FLAG_PORTAL_CLIP: u32 = 4u32
+
+pub const KEY_ACTION_NONE: u32 = 0u32
+pub const KEY_ACTION_NEXT_STYLE: u32 = 1u32
+pub const KEY_ACTION_STYLE_1: u32 = 2u32
+pub const KEY_ACTION_STYLE_2: u32 = 3u32
+pub const KEY_ACTION_STYLE_3: u32 = 4u32
+pub const KEY_ACTION_STYLE_4: u32 = 5u32
+pub const KEY_ACTION_STYLE_5: u32 = 6u32
+
+pub const GUARD_COARSE_POINTER: u32 = 1u32
+pub const GUARD_REDUCED_MOTION: u32 = 2u32
+
+pub const NAV_PHASE_ENTRY_CORRIDOR: u32 = 0u32
+pub const NAV_PHASE_OPEN_EXPLORATION: u32 = 1u32
+
+@repr(C) @derive(Copy)
+pub struct BufferPointers {
+    pub atlas_ptr: u32 = 0u32
+    pub weave_ptr: u32 = 0u32
+    pub strip_verts_ptr: u32 = 0u32
+    pub strip_indices_ptr: u32 = 0u32
+    pub strokes_ptr: u32 = 0u32
+}
+
+// 20 u32 words = 80 bytes
+@repr(C) @derive(Copy)
+pub struct InitManifest {
+    pub magic: u32 = ABI_MAGIC
+    pub version: u32 = ABI_VERSION
+    pub atlas_ptr: u32 = 0u32
+    pub atlas_width: u32 = ATLAS_WIDTH
+    pub atlas_height: u32 = ATLAS_HEIGHT
+    pub atlas_byte_len: u32 = ATLAS_BYTE_LEN
+    pub weave_ptr: u32 = 0u32
+    pub weave_width: u32 = WEAVE_WIDTH
+    pub weave_height: u32 = WEAVE_HEIGHT
+    pub weave_byte_len: u32 = WEAVE_BYTE_LEN
+    pub strip_verts_ptr: u32 = 0u32
+    pub strip_vertex_count: u32 = STRIP_VERTEX_COUNT
+    pub strip_vertex_stride_bytes: u32 = STRIP_VERTEX_STRIDE_BYTES
+    pub strip_indices_ptr: u32 = 0u32
+    pub strip_index_count: u32 = STRIP_INDEX_COUNT
+    pub strokes_ptr: u32 = 0u32
+    pub total_stroke_count: u32 = 0u32
+    pub stroke_stride_bytes: u32 = STROKE_STRIDE_BYTES
+    pub registered_batch_count: u32 = 0u32
+    pub reserved0: u32 = 0u32
+}
+
+// 16 4-byte words = 64 bytes
+@repr(C) @derive(Copy)
+pub struct FrameInput {
+    pub time_sec: f32 = 0.0
+    pub dt_sec: f32 = 0.0166667
+    pub viewport_width: f32 = 1280.0
+    pub viewport_height: f32 = 720.0
+    pub pixel_ratio: f32 = 1.0
+    pub scroll_delta: f32 = 0.0
+    pub pointer_ndc_x: f32 = 0.0
+    pub pointer_ndc_y: f32 = 0.0
+    pub drag_delta_x: f32 = 0.0
+    pub drag_delta_y: f32 = 0.0
+    pub pointer_active: u32 = 0u32
+    pub is_dragging: u32 = 0u32
+    pub guard_flags: u32 = 0u32
+    pub key_action: u32 = KEY_ACTION_NONE
+    pub reserved0: u32 = 0u32
+    pub reserved1: u32 = 0u32
+}
+
+// 32 4-byte words = 128 bytes
+@repr(C) @derive(Copy)
+pub struct DrawBatch {
+    pub first_stroke: u32 = 0u32
+    pub stroke_count: u32 = 0u32
+    pub blend_mode: u32 = BLEND_OPAQUE
+    pub flags: u32 = 3u32 // depth_test | depth_write
+    pub model_matrix: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    pub opacity: f32 = 1.0
+    pub awaken: f32 = 1.0
+    pub awaken_age: f32 = 10.0
+    pub iris_radius: f32 = 0.0
+    pub retract_radius: f32 = 0.0
+    pub reveal_head: f32 = 2.0
+    pub sky_portal_mode: f32 = 0.0
+    pub sky_palette_tint: f32 = 0.0
+    pub bounding_sphere: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+// Header = 184 words (736 bytes), batches = 24 * 32 = 768 words (3072 bytes), total = 952 words (3808 bytes)
+@repr(C) @derive(Copy)
+pub struct FramePlan {
+    // words 0..15
+    pub view_matrix: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    // words 16..31
+    pub proj_matrix: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    // words 32..35: [cam_x, cam_y, cam_z, fov_y_rad]
+    pub camera_pos_fov: [f32; 4] = [0.0, 0.0, 46.0, 0.9599311]
+    // words 36..39: [time_sec, px_scale, portal_aperture_radius, portal_cam_z]
+    pub timing_px: [f32; 4] = [0.0, 750.0, 0.0, 46.0]
+    // words 40..43: [pointer_ndc_x, pointer_ndc_y, pointer_vel_x, pointer_vel_y]
+    pub pointer_uniforms: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    // words 44..47: [pointer_influence, portal_crossing_progress, portal_iris_progress, portal_beam_openness]
+    pub pointer_threshold: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    // words 48..51: [sun_dir.x, sun_dir.y, sun_dir.z, portal_exit_wake]
+    pub sun_dir_pad: [f32; 4] = [-0.4212445, 0.5616593, 0.7121038, 0.0]
+    // words 52..55: [sun_col.r, sun_col.g, sun_col.b, active_style_index_f32]
+    pub sun_color_pad: [f32; 4] = [1.0, 0.88, 0.72, 0.0]
+    // words 56..59: [sky_col.r, sky_col.g, sky_col.b, style_blend_progress]
+    pub sky_color_pad: [f32; 4] = [0.10, 0.14, 0.24, 1.0]
+    // words 60..63: [ground_col.r, ground_col.g, ground_col.b, 0.0]
+    pub ground_color_pad: [f32; 4] = [0.08, 0.06, 0.07, 0.0]
+    // words 64..67: [fog_col.r, fog_col.g, fog_col.b, fog_density]
+    pub fog_color_density: [f32; 4] = [0.06, 0.06, 0.08, 0.0045]
+    // words 68..71: [under_dark.r, under_dark.g, under_dark.b, fog_height]
+    pub under_dark_fog_h: [f32; 4] = [0.08, 0.07, 0.09, 42.0]
+    // words 72..75: [under_light.r, under_light.g, under_light.b, 0.0]
+    pub under_light_pad: [f32; 4] = [0.34, 0.28, 0.24, 0.0]
+    // words 76..107: 8 * vec4(x, y, z, invRangeSq)
+    pub point_light_pos: [f32; 32] = [0.0; 32]
+    // words 108..139: 8 * vec4(r, g, b, intensity)
+    pub point_light_col: [f32; 32] = [0.0; 32]
+    // words 140..151: [uHeight, uRelief, uMicro, uGloss, uTwoTone, uStreak, uWash, uKnifeBias, uSwirlAmp, uGoldBoost, uDabScale, uInkLine]
+    pub stroke_style: [f32; 12] = [
+        0.92, 1.05, 0.34, 0.36,
+        0.42, 0.28, 0.0, 0.0,
+        0.24, 0.14, 1.0, 0.22,
+    ]
+    // words 152..167: [uCanvas.r, uCanvas.g, uCanvas.b, uWeaveStrength, uWeaveScale, uImpastoRelief, uCreviceAO, uCompositeGloss, uBloomStrength, uRayStrength, uContourStrength, uSaturation, uExposure, uWarmPaper, uWeaveOffset.x, uWeaveOffset.y]
+    pub composite_style: [f32; 16] = [
+        0.068, 0.062, 0.072, 0.26,
+        1.0, 0.96, 0.26, 0.24,
+        0.50, 0.24, 0.08, 1.12,
+        1.05, 0.0, 0.0, 0.0,
+    ]
+    // words 168..175: [bloom_enabled, bloom_threshold, light_shafts_enabled, light_screen_x, light_screen_y, ray_active, ray_color_r, ray_color_g]
+    pub post_fx: [f32; 8] = [0.0, 0.72, 0.0, 0.5, 0.5, 0.0, 1.0, 0.62]
+    // words 176..179: [ray_color_b, clear_r, clear_g, clear_b]
+    pub post_fx_extra: [f32; 4] = [0.34, 0.0, 0.0, 0.0]
+    // words 180..183
+    pub batch_count: u32 = 0u32
+    pub active_style_id: u32 = 0u32
+    pub navigation_phase: u32 = NAV_PHASE_ENTRY_CORRIDOR
+    pub reserved_hdr: u32 = 0u32
+    // words 184..951
+    pub batches: [DrawBatch; 24] = [DrawBatch {}; 24]
+}
+
+pub fn mat4_to_cols_array(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}

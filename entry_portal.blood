@@ -1,0 +1,1020 @@
+namespace painted_ignition
+
+// Entry Portal Architecture:
+// - Eight carved volcanic Anchor Monoliths with inward crimson-amber bounce pigment and
+//   carved Gold Leaf + molten runic polyline motifs on their front (+Z) stone tablets.
+// - Swirling Event Horizon vortex with deep indigo cosmic pockets, logarithmic fiery spiral arms
+//   (SWIRL motion), and star specks, rotating subtly over time with reversible iris dilation.
+// - Closed Catmull-Rom perimeter electric plasma arcs (PULSE motion) and jumping paint sparks.
+// - Collimated vertical & horizontal Alignment Beams plus concentric diffraction Halo rings
+//   that retract outward cleanly as the visitor approaches the threshold.
+// - Dynamic fiery core point light illuminating nearby Anchor Monoliths and Entry Corridor stone.
+
+pub const ENTRY_PORTAL_RING_RADIUS: f32 = 13.6
+pub const ANCHOR_MONOLITH_COUNT: u32 = 8u32
+
+@derive(Copy)
+pub struct AnchorMonolithSpec {
+    pub pos: math.Vec3
+    pub scale: math.Vec3
+    pub rot: math.Vec3
+    pub seed: u32
+}
+
+/// Returns the canonical 8 volcanic Anchor Monolith descriptors framing the Entry Portal (~ringRadius 13.6).
+pub fn portal_anchor_monoliths() -> [AnchorMonolithSpec; 8] {
+    [
+        // Top
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(-0.25, 11.45, -0.55),
+            scale: math.Vec3.new(2.5, 2.8, 2.05),
+            rot: math.Vec3.new(0.12, 0.06, -0.05),
+            seed: 1103u32,
+        },
+        // Top-right
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(9.55, 8.75, 0.95),
+            scale: math.Vec3.new(2.62, 2.28, 2.05),
+            rot: math.Vec3.new(0.1, -0.18, -0.18),
+            seed: 2207u32,
+        },
+        // Mid-right
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(13.45, 0.45, 0.55),
+            scale: math.Vec3.new(2.58, 3.12, 2.15),
+            rot: math.Vec3.new(0.06, -0.22, 0.06),
+            seed: 3313u32,
+        },
+        // Bottom-right
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(9.65, -8.55, -0.35),
+            scale: math.Vec3.new(2.72, 2.42, 2.08),
+            rot: math.Vec3.new(-0.1, -0.16, 0.22),
+            seed: 4421u32,
+        },
+        // Bottom
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(0.35, -11.05, -0.45),
+            scale: math.Vec3.new(2.58, 2.28, 2.02),
+            rot: math.Vec3.new(-0.12, -0.05, 0.06),
+            seed: 5527u32,
+        },
+        // Bottom-left
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(-9.25, -8.7, 0.85),
+            scale: math.Vec3.new(2.36, 2.74, 2.0),
+            rot: math.Vec3.new(-0.08, 0.18, -0.16),
+            seed: 6637u32,
+        },
+        // Mid-left
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(-13.45, -0.3, 0.65),
+            scale: math.Vec3.new(2.68, 3.22, 2.18),
+            rot: math.Vec3.new(-0.06, 0.22, -0.08),
+            seed: 7741u32,
+        },
+        // Top-left
+        AnchorMonolithSpec {
+            pos: math.Vec3.new(-9.45, 8.7, -0.25),
+            scale: math.Vec3.new(2.62, 2.52, 2.08),
+            rot: math.Vec3.new(0.1, 0.16, 0.2),
+            seed: 8849u32,
+        },
+    ]
+}
+
+/// Generated Stroke Cloud buffers for the five Entry Portal draw layers.
+pub struct EntryPortalCloud {
+    pub monolith_solid: StrokeBuffer
+    pub vortex_solid: StrokeBuffer
+    pub vortex_additive: StrokeBuffer
+    pub rim_plasma_additive: StrokeBuffer
+    pub alignment_beams_additive: StrokeBuffer
+}
+
+/// Slab placement and bounding sphere for a single Entry Portal draw batch.
+@repr(C) @derive(Copy)
+pub struct PortalBatchSlot {
+    pub first_stroke: u32 = 0u32
+    pub stroke_count: u32 = 0u32
+    pub bounding_sphere: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+/// Persistent slab slots for all 5 Entry Portal draw batches after copy_into_slab during ignition_init.
+@repr(C) @derive(Copy)
+pub struct EntryPortalBatchSlots {
+    pub monolith_solid: PortalBatchSlot = PortalBatchSlot {}
+    pub vortex_solid: PortalBatchSlot = PortalBatchSlot {}
+    pub vortex_additive: PortalBatchSlot = PortalBatchSlot {}
+    pub rim_plasma_additive: PortalBatchSlot = PortalBatchSlot {}
+    pub alignment_beams_additive: PortalBatchSlot = PortalBatchSlot {}
+}
+
+@derive(Copy)
+priv struct PortalClipPlane {
+    nx: f32 = 0.0
+    ny: f32 = 0.0
+    nz: f32 = 1.0
+    dist: f32 = 0.62
+}
+
+priv fn portal_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge0 == edge1 {
+        return if x < edge0 { 0.0 } else { 1.0 }
+    }
+    let t = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn portal_normal_mat(m: math.Mat4) -> math.Mat3 {
+    let m3 = math.Mat3.from_mat4(m)
+    if m3.try_inverse() is .Some(inv) {
+        return inv.transpose()
+    }
+    m3
+}
+
+priv fn portal_triangle_curvature(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    n0: math.Vec3,
+    n1: math.Vec3,
+    n2: math.Vec3,
+    tang: math.Vec3,
+    norm: math.Vec3,
+) -> (f32, f32) {
+    let bitang = norm.cross(tang).normalize_or_zero()
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let dn1 = n1.sub(n0)
+    let dn2 = n2.sub(n0)
+
+    let u1 = e1.dot(tang)
+    let v1 = e1.dot(bitang)
+    let u2 = e2.dot(tang)
+    let v2 = e2.dot(bitang)
+    let det = u1 * v2 - u2 * v1
+    if std.f32.abs(det) < 1e-6 {
+        return (0.0, 0.0)
+    }
+    let inv_det = 1.0 / det
+    let ka = (v2 * dn1.dot(tang) - v1 * dn2.dot(tang)) * inv_det
+    let kc = (-u2 * dn1.dot(bitang) + u1 * dn2.dot(bitang)) * inv_det
+    (std.f32.clamp(ka, -4.0, 4.0), std.f32.clamp(kc, -4.0, 4.0))
+}
+
+/// Builds a carved volcanic Anchor Monolith mesh: detail=2 icosahedron clipped by 12 seeded planes
+/// with plane 0 flattening the front (+Z) runic tablet at dist = 0.62.
+pub fn build_faceted_monolith_mesh(seed: u32) -> TriMesh {
+    let rng = SeededRng.new(seed)
+    let mesh = build_icosahedron_mesh(2u32)
+    let planes: [PortalClipPlane; 12] = [PortalClipPlane {}; 12]
+
+    for i in 0u64..12u64 {
+        let u = next_f32(mut rng) * 2.0 - 1.0
+        let th = next_f32(mut rng) * std.f32.TAU
+        let s = std.f32.sqrt(std.f32.max(0.0, 1.0 - u * u))
+        if i == 0u64 {
+            let nx = (next_f32(mut rng) - 0.5) * 0.18
+            let ny = (next_f32(mut rng) - 0.5) * 0.18
+            planes[i] = PortalClipPlane { nx: nx, ny: ny, nz: 1.0, dist: 0.62 }
+        } else {
+            let dist = 0.64 + next_f32(mut rng) * 0.24
+            planes[i] = PortalClipPlane {
+                nx: s * std.f32.cos(th),
+                ny: u,
+                nz: s * std.f32.sin(th),
+                dist: dist,
+            }
+        }
+    }
+
+    for i in 0u64..mesh.positions.len() {
+        let v = mesh.positions[i].normalize_or_zero()
+        let r: f32 = 1.05
+        for p in 0u64..12u64 {
+            let pl = planes[p]
+            let proj = v.x * pl.nx + v.y * pl.ny + v.z * pl.nz
+            if proj > 0.18 {
+                let clipped = pl.dist / proj
+                if clipped < r {
+                    r = clipped
+                }
+            }
+        }
+        r = std.f32.clamp(r, 0.48, 1.06)
+        mesh.positions[i] = v.scale(r)
+    }
+
+    recompute_vertex_normals(mut mesh)
+    mesh
+}
+
+priv fn portal_emit_monolith_surface(
+    mut monolith_buf: StrokeBuffer,
+    mesh: TriMesh,
+    xform: math.Mat4,
+    seed: u32,
+) {
+    let n_verts = mesh.positions.len()
+    let tri_count = mesh.indices.len() / 3u64
+    if n_verts < 3u64 || tri_count == 0u64 {
+        return
+    }
+
+    let cdf = Vec.with_capacity<f32>(tri_count)
+    let total_area: f32 = 0.0
+    for i in 0u64..tri_count {
+        let i0 = mesh.indices[i * 3u64].to_u64()
+        let i1 = mesh.indices[i * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[i * 3u64 + 2u64].to_u64()
+        let e1 = mesh.positions[i1].sub(mesh.positions[i0])
+        let e2 = mesh.positions[i2].sub(mesh.positions[i0])
+        total_area += e1.cross(e2).length() * 0.5
+        cdf.push(total_area)
+    }
+    if total_area <= 1e-8 {
+        return
+    }
+
+    let norm_mat = portal_normal_mat(xform)
+    let sun_n = math.Vec3.new(-0.42, 0.56, 0.71).normalize_or_zero()
+    let rng = SeededRng.new(seed)
+    let brushes: [u32; 3] = [BRUSH_KNIFE, BRUSH_KNIFE2, BRUSH_FLAT]
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: false,
+        nofog: false,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_STANDARD,
+    }
+
+    for _ in 0u32..195u32 {
+        let target = next_f32(mut rng) * total_area
+        let lo: u64 = 0u64
+        let hi: u64 = tri_count - 1u64
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            if cdf[mid] < target {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+
+        let i0 = mesh.indices[lo * 3u64].to_u64()
+        let i1 = mesh.indices[lo * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[lo * 3u64 + 2u64].to_u64()
+
+        let r1 = next_f32(mut rng)
+        let r2 = next_f32(mut rng)
+        if r1 + r2 > 1.0 {
+            r1 = 1.0 - r1
+            r2 = 1.0 - r2
+        }
+        let r0 = 1.0 - r1 - r2
+
+        let p0 = xform.transform_point3(mesh.positions[i0])
+        let p1 = xform.transform_point3(mesh.positions[i1])
+        let p2 = xform.transform_point3(mesh.positions[i2])
+        let pos = p0.scale(r0).add(p1.scale(r1)).add(p2.scale(r2))
+
+        let n0 = norm_mat.mul_vec3(mesh.normals[i0]).normalize_or_zero()
+        let n1 = norm_mat.mul_vec3(mesh.normals[i1]).normalize_or_zero()
+        let n2 = norm_mat.mul_vec3(mesh.normals[i2]).normalize_or_zero()
+        let norm = n0.scale(r0).add(n1.scale(r1)).add(n2.scale(r2)).normalize_or_zero()
+        if norm.length_sq() < 1e-6 {
+            norm = math.Vec3.Y
+        }
+
+        let ref_up = if std.f32.abs(norm.y) < 0.92 { math.Vec3.Y } else { math.Vec3.X }
+        let tang = ref_up.cross(norm).normalize_or_zero()
+        let (k_along, k_across) = portal_triangle_curvature(p0, p1, p2, n0, n1, n2, tang, norm)
+
+        let len = range(mut rng, 0.85, 1.85)
+        let wid = len * 0.48 * range(mut rng, 0.82, 1.18)
+        let bend = range(mut rng, -0.14, 0.14)
+        let stroke_seed = next_f32(mut rng)
+        let ao = range(mut rng, 0.65, 1.12)
+        let delay = stroke_front_at(pos, stroke_seed, math.Vec3.ZERO, 18.0)
+
+        // Warm crimson-amber inward bounce pigment on facets aimed toward the Entry Portal core [0, 0, 0]
+        let radial_len = std.f32.max(1e-4, std.f32.hypot(pos.x, pos.y))
+        let inward_dot = -(pos.x / radial_len) * norm.x - (pos.y / radial_len) * norm.y
+        let hex_col: u32 = if inward_dot > 0.35 && next_f32(mut rng) < 0.65 {
+            if next_f32(mut rng) > 0.45 { 0x8F_2918u32 } else { 0xC4_461Du32 }
+        } else if norm.y > 0.45 && next_f32(mut rng) < 0.4 {
+            0x42_4B60u32
+        } else {
+            if next_f32(mut rng) > 0.5 { 0x23_2836u32 } else { 0x18_1C26u32 }
+        }
+
+        let col = hex_to_linear_rgb(hex_col, 0.0)
+        let sun_vis = std.f32.clamp(norm.dot(sun_n) * 0.5 + 0.5, 0.12, 1.0)
+        let brush_idx = (next_f32(mut rng) * 3.0).to_u64()
+        let chosen_brush = brushes[if brush_idx >= 3u64 { 2u64 } else { brush_idx }]
+
+        let spec = StrokeSpec {
+            pos: pos,
+            dir: tang,
+            len: len,
+            normal: norm,
+            wid: wid,
+            color: col,
+            emit: 0.0,
+            seed: stroke_seed,
+            brush: chosen_brush,
+            flags: flags,
+            delay: delay,
+            ao: ao,
+            bend: bend,
+            lift: 0.04 + next_f32(mut rng) * 0.03,
+            kappa_along: k_along,
+            kappa_across: k_across,
+            sun_vis: sun_vis,
+        }
+
+        let do_under = next_f32(mut rng) < 0.55
+        add_layered_stroke(mut monolith_buf, spec, LayeredStrokeOptions {
+            under: do_under,
+            top: false,
+            under_scale: 1.65,
+            under_brush: BRUSH_FLAT,
+            override_under_brush: true,
+        })
+    }
+}
+
+priv fn portal_emit_rune_polyline(
+    mut monolith_buf: StrokeBuffer,
+    mut plasma_buf: StrokeBuffer,
+    pts: [[f32; 2]],
+    monolith_idx: u32,
+    stroke_idx: u32,
+    xform: math.Mat4,
+    front_norm: math.Vec3,
+) {
+    if pts.len() < 2u64 {
+        return
+    }
+    let gold_col = hex_to_linear_rgb(0xF5_B046u32, 0.0)
+    let molten_col = hex_to_linear_rgb(0xFF_6420u32, 0.0)
+    let gold_flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        body: STROKE_BODY_GOLD_LEAF,
+    }
+    let glow_flags = StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+    }
+
+    for k in 0u64..(pts.len() - 1u64) {
+        let a = pts[k]
+        let b = pts[k + 1u64]
+        let p_a = xform.transform_point3(math.Vec3.new(a[0u64] * 1.15, a[1u64] * 1.15, 0.72))
+        let p_b = xform.transform_point3(math.Vec3.new(b[0u64] * 1.15, b[1u64] * 1.15, 0.72))
+        let mid = p_a.add(p_b).scale(0.5)
+        let delta = p_b.sub(p_a)
+        let seg_len = std.f32.max(0.15, delta.length())
+        let dir = delta.scale(1.0 / seg_len)
+
+        // Carved Gold Leaf runic tablet stroke
+        add_stroke(mut monolith_buf, StrokeSpec {
+            pos: mid,
+            dir: dir,
+            normal: front_norm,
+            len: seg_len * 1.08,
+            wid: 0.16,
+            color: gold_col,
+            emit: 1.15,
+            brush: BRUSH_LINER,
+            flags: gold_flags,
+            lift: 0.08,
+            seed: std.f32.fract(monolith_idx.to_f32() * 0.13 + k.to_f32() * 0.27),
+        })
+
+        // Additive molten rune glow stroke
+        add_stroke(mut plasma_buf, StrokeSpec {
+            pos: mid,
+            dir: dir,
+            normal: front_norm,
+            len: seg_len * 1.16,
+            wid: 0.34,
+            color: molten_col,
+            emit: 1.4,
+            brush: BRUSH_ROUND,
+            flags: glow_flags,
+            seed: std.f32.fract(monolith_idx.to_f32() * 0.19 + stroke_idx.to_f32() * 0.31),
+        })
+    }
+}
+
+priv fn portal_emit_monolith_runes(
+    mut monolith_buf: StrokeBuffer,
+    mut plasma_buf: StrokeBuffer,
+    monolith_idx: u32,
+    xform: math.Mat4,
+    quat: math.Quat,
+) {
+    let front_norm = quat.mul_vec3(math.Vec3.Z).normalize_or_zero()
+    let motif = monolith_idx % ANCHOR_MONOLITH_COUNT
+
+    if motif == 0u32 {
+        let p0: [[f32; 2]; 2] = [[0.0, -0.52], [0.0, 0.54]]
+        let p1: [[f32; 2]; 3] = [[-0.28, -0.18], [0.0, -0.46], [0.28, -0.18]]
+        let p2: [[f32; 2]; 3] = [[-0.24, 0.2], [0.0, 0.44], [0.24, 0.2]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p2, monolith_idx, 2u32, xform, front_norm)
+    } else if motif == 1u32 {
+        let p0: [[f32; 2]; 4] = [[-0.3, -0.36], [0.3, -0.36], [-0.26, 0.36], [0.3, 0.36]]
+        let p1: [[f32; 2]; 2] = [[-0.18, 0.0], [0.22, 0.0]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    } else if motif == 2u32 {
+        let p0: [[f32; 2]; 5] = [[0.0, -0.52], [0.3, -0.1], [0.0, 0.52], [-0.3, -0.1], [0.0, -0.52]]
+        let p1: [[f32; 2]; 2] = [[-0.22, -0.1], [0.22, -0.1]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    } else if motif == 3u32 {
+        let p0: [[f32; 2]; 4] = [[-0.26, -0.44], [0.24, -0.1], [-0.24, 0.2], [0.26, 0.44]]
+        let p1: [[f32; 2]; 2] = [[-0.32, 0.34], [0.32, 0.34]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    } else if motif == 4u32 {
+        let p0: [[f32; 2]; 5] = [[-0.32, -0.34], [0.3, -0.34], [0.16, 0.02], [0.32, 0.36], [-0.3, 0.36]]
+        let p1: [[f32; 2]; 5] = [[0.0, -0.16], [0.14, 0.0], [0.0, 0.16], [-0.14, 0.0], [0.0, -0.16]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    } else if motif == 5u32 {
+        let p0: [[f32; 2]; 2] = [[0.0, -0.56], [0.0, 0.54]]
+        let p1: [[f32; 2]; 5] = [[0.0, -0.42], [0.22, -0.14], [0.0, 0.14], [-0.22, -0.14], [0.0, -0.42]]
+        let p2: [[f32; 2]; 2] = [[-0.24, 0.28], [0.24, 0.12]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p2, monolith_idx, 2u32, xform, front_norm)
+    } else if motif == 6u32 {
+        let p0: [[f32; 2]; 5] = [[-0.28, -0.52], [-0.1, -0.22], [-0.26, 0.02], [-0.08, 0.34], [-0.22, 0.54]]
+        let p1: [[f32; 2]; 6] = [[0.14, -0.26], [0.32, -0.06], [0.28, 0.2], [0.08, 0.3], [-0.08, 0.12], [0.14, -0.26]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    } else {
+        let p0: [[f32; 2]; 5] = [[-0.34, -0.34], [0.34, -0.34], [0.34, 0.3], [0.06, 0.3], [0.06, -0.08]]
+        let p1: [[f32; 2]; 4] = [[-0.34, -0.02], [-0.08, -0.02], [-0.08, 0.34], [-0.34, 0.34]]
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p0, monolith_idx, 0u32, xform, front_norm)
+        portal_emit_rune_polyline(mut monolith_buf, mut plasma_buf, p1, monolith_idx, 1u32, xform, front_norm)
+    }
+}
+
+priv fn portal_emit_event_horizon(
+    mut solid_buf: StrokeBuffer,
+    mut add_buf: StrokeBuffer,
+    ring_radius: f32,
+) {
+    // Deep cosmic indigo-obsidian background vortex pockets
+    let indigo_palette: [u32; 5] = [
+        0x0D_091Cu32,
+        0x1C_1238u32,
+        0x15_244Au32,
+        0x2C_112Bu32,
+        0x12_0B1Eu32,
+    ]
+    scatter_ring_strokes(mut solid_buf, indigo_palette, RingScatterOptions {
+        center: math.Vec3.new(0.0, 0.0, -0.24),
+        inner_radius: 1.2,
+        outer_radius: ring_radius * 0.96,
+        count: 420u32,
+        seed: 88422u32,
+        brushes: [BRUSH_FLAT, BRUSH_WASH, BRUSH_ROUND2, BRUSH_FLAT],
+        brush_count: 3u32,
+        len_min: 2.2,
+        len_max: 5.4,
+        wid_min: 0.95,
+        wid_max: 2.25,
+        tilt: math.Vec3.ZERO,
+        thickness: 0.22,
+        spiral_pitch: 0.42,
+        emit: 0.12,
+        unlit: true,
+        nofog: true,
+        facing: STROKE_FACING_SURFACE,
+        motion: STROKE_MOTION_SWIRL,
+    })
+
+    // Fiery 3-arm logarithmic crimson-vermilion-amber spiral vortex arms
+    let vortex_rng = SeededRng.new(88421u32)
+    let col_amber = hex_to_linear_rgb(0xFF_9D42u32, 0.0)
+    let col_gold = hex_to_linear_rgb(0xFF_DF9Eu32, 0.0)
+    let col_vermilion = hex_to_linear_rgb(0xE8_3414u32, 0.0)
+    let col_crimson = hex_to_linear_rgb(0x9C_140Cu32, 0.0)
+
+    for i in 0u32..640u32 {
+        let rn = std.f32.pow(next_f32(mut vortex_rng), 0.78)
+        let r = 0.6 + rn * (ring_radius * 0.98)
+        let arm_idx = i % 3u32
+        let base_ang = (arm_idx.to_f32() / 3.0) * std.f32.TAU + std.f32.ln(r + 0.65) * 2.55
+        let ang = base_ang + (next_f32(mut vortex_rng) - 0.5) * (0.46 + rn * 0.52)
+        let x = std.f32.cos(ang) * r
+        let y = std.f32.sin(ang) * r
+        let z = -0.14 + (next_f32(mut vortex_rng) - 0.5) * 0.18
+
+        // Inward logarithmic spiral tangent
+        let tx = -std.f32.sin(ang) - std.f32.cos(ang) * 0.45
+        let ty = std.f32.cos(ang) - std.f32.sin(ang) * 0.45
+        let t_len = std.f32.max(1e-4, std.f32.hypot(tx, ty))
+
+        let is_hot_core = rn < 0.34
+        let color = if is_hot_core {
+            if next_f32(mut vortex_rng) > 0.45 { col_amber } else { col_gold }
+        } else {
+            if next_f32(mut vortex_rng) > 0.5 { col_vermilion } else { col_crimson }
+        }
+
+        let brush = if is_hot_core {
+            BRUSH_ROUND
+        } else if (i % 3u32) == 0u32 {
+            BRUSH_DRY_FLAT
+        } else {
+            BRUSH_FLAT2
+        }
+
+        let spec = StrokeSpec {
+            pos: math.Vec3.new(x, y, z),
+            dir: math.Vec3.new(tx / t_len, ty / t_len, 0.0),
+            normal: math.Vec3.Z,
+            len: 1.45 + rn * 3.2 + next_f32(mut vortex_rng) * 1.4,
+            wid: 0.42 + rn * 0.85,
+            color: color,
+            emit: if is_hot_core { 1.35 } else { 0.72 },
+            brush: brush,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_SURFACE,
+                unlit: true,
+                nofog: true,
+                motion: STROKE_MOTION_SWIRL,
+                body: if is_hot_core && (i % 4u32) == 0u32 {
+                    STROKE_BODY_GOLD_LEAF
+                } else {
+                    STROKE_BODY_STANDARD
+                },
+            },
+            bend: 0.24 + next_f32(mut vortex_rng) * 0.18,
+            sway: 0.42 + (1.0 - rn) * 0.55,
+            seed: next_f32(mut vortex_rng),
+        }
+
+        if is_hot_core {
+            add_stroke(mut add_buf, spec)
+        } else {
+            add_stroke(mut solid_buf, spec)
+        }
+    }
+
+    // Tiny painted star specks nestled inside the outer cosmic vortex pockets
+    let col_star_blue = hex_to_linear_rgb(0xDC_E8FFu32, 0.0)
+    let col_star_warm = hex_to_linear_rgb(0xFF_E3B0u32, 0.0)
+    let star_flags = StrokeFlags {
+        facing: STROKE_FACING_BILLBOARD,
+        unlit: true,
+        nofog: true,
+    }
+    for _ in 0u32..65u32 {
+        let ang = next_f32(mut vortex_rng) * std.f32.TAU
+        let r = 3.2 + next_f32(mut vortex_rng) * (ring_radius * 0.64)
+        let sz = 0.26 + next_f32(mut vortex_rng) * 0.36
+        let col = if next_f32(mut vortex_rng) > 0.4 { col_star_blue } else { col_star_warm }
+        add_stroke(mut add_buf, StrokeSpec {
+            pos: math.Vec3.new(std.f32.cos(ang) * r, std.f32.sin(ang) * r, -0.1),
+            dir: math.Vec3.X,
+            normal: math.Vec3.Z,
+            len: sz,
+            wid: sz,
+            color: col,
+            emit: 1.25,
+            brush: BRUSH_DOT,
+            flags: star_flags,
+            seed: next_f32(mut vortex_rng),
+        })
+    }
+}
+
+priv fn portal_eval_closed_catmull_rom(pts: [math.Vec3; 8], u: f32) -> math.Vec3 {
+    let n: u64 = 8u64
+    let scaled = std.f32.clamp(u, 0.0, 0.999999) * 8.0
+    let seg_f = std.f32.floor(scaled)
+    let s: u64 = seg_f.to_u64() % n
+    let t = scaled - seg_f
+    let i0 = (s + n - 1u64) % n
+    let i1 = s
+    let i2 = (s + 1u64) % n
+    let i3 = (s + 2u64) % n
+
+    let p0 = pts[i0]
+    let p1 = pts[i1]
+    let p2 = pts[i2]
+    let p3 = pts[i3]
+
+    let t2 = t * t
+    let t3 = t2 * t
+    let c0 = p1.scale(2.0)
+    let c1 = p2.sub(p0).scale(t)
+    let c2 = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3).scale(t2)
+    let c3 = p0.neg().add(p1.scale(3.0)).sub(p2.scale(3.0)).add(p3).scale(t3)
+    c0.add(c1).add(c2).add(c3).scale(0.5)
+}
+
+priv fn portal_emit_perimeter_plasma(
+    mut plasma_buf: StrokeBuffer,
+    monoliths: [AnchorMonolithSpec; 8],
+) {
+    let anchor_pts: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    for i in 0u64..8u64 {
+        let p = monoliths[i].pos
+        anchor_pts[i] = math.Vec3.new(p.x, p.y, p.z * 0.65)
+    }
+
+    // Primary electric core arc strokes
+    let core_palette: [u32; 4] = [0xFF_4A1Cu32, 0xFF_9638u32, 0xFF_E4A8u32, 0xFF_3C14u32]
+    scatter_curve_strokes(mut plasma_buf, anchor_pts, core_palette, CurveScatterOptions {
+        count: 220u32,
+        seed: 9101u32,
+        brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+        brush_count: 1u32,
+        length_scale: 1.85,
+        width: 0.26,
+        jitter_radius: 0.18,
+        facing: STROKE_FACING_RIBBON,
+        emit: 1.55,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_PULSE,
+        body: STROKE_BODY_GOLD_LEAF,
+        bend_amp: 0.22,
+        sway: 0.85,
+        catmull_rom: true,
+        closed: true,
+    })
+
+    // Forked outer plasma corona strokes
+    let corona_palette: [u32; 3] = [0xC9_1E0Cu32, 0xFF_521Cu32, 0xFF_802Eu32]
+    scatter_curve_strokes(mut plasma_buf, anchor_pts, corona_palette, CurveScatterOptions {
+        count: 140u32,
+        seed: 9109u32,
+        brushes: [BRUSH_DRY_FLAT, BRUSH_LINER, BRUSH_DRY_FLAT, BRUSH_LINER],
+        brush_count: 2u32,
+        length_scale: 2.2,
+        width: 0.72,
+        jitter_radius: 0.55,
+        facing: STROKE_FACING_RIBBON,
+        emit: 0.85,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_PULSE,
+        bend_amp: 0.32,
+        sway: 1.2,
+        catmull_rom: true,
+        closed: true,
+    })
+
+    // Jumping electric paint sparks around the monolith perimeter
+    let spark_rng = SeededRng.new(44921u32)
+    let col_spark_amber = hex_to_linear_rgb(0xFF_B254u32, 0.0)
+    let col_spark_red = hex_to_linear_rgb(0xFF_4618u32, 0.0)
+    let spark_flags = StrokeFlags {
+        facing: STROKE_FACING_BILLBOARD,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_PULSE,
+    }
+    for i in 0u32..160u32 {
+        let pt = portal_eval_closed_catmull_rom(anchor_pts, next_f32(mut spark_rng))
+        let r_len = std.f32.max(1e-4, std.f32.hypot(pt.x, pt.y))
+        let rx = pt.x / r_len
+        let ry = pt.y / r_len
+        let kick = (next_f32(mut spark_rng) - 0.3) * 2.2
+        let z_off = (next_f32(mut spark_rng) - 0.5) * 1.4
+        let dir_z = (next_f32(mut spark_rng) - 0.5) * 0.4
+        let len = 0.35 + next_f32(mut spark_rng) * 0.75
+        let wid = 0.14 + next_f32(mut spark_rng) * 0.22
+        let col = if next_f32(mut spark_rng) > 0.45 { col_spark_amber } else { col_spark_red }
+
+        add_stroke(mut plasma_buf, StrokeSpec {
+            pos: math.Vec3.new(pt.x + rx * kick, pt.y + ry * kick, pt.z + z_off),
+            dir: math.Vec3.new(rx, ry, dir_z),
+            normal: math.Vec3.Z,
+            len: len,
+            wid: wid,
+            color: col,
+            emit: 1.5,
+            brush: if (i % 3u32) == 0u32 { BRUSH_SPLAT } else { BRUSH_DOT },
+            flags: spark_flags,
+            sway: 0.9 + next_f32(mut spark_rng) * 0.8,
+            seed: next_f32(mut spark_rng),
+        })
+    }
+}
+
+priv fn portal_emit_beam_axis(mut beam_buf: StrokeBuffer, is_horizontal: bool, half_len: f32) {
+    let steps: u32 = 68u32
+    let seg_len = (half_len * 2.0) / steps.to_f32()
+    let col_hot = hex_to_linear_rgb(0xFF_F0D4u32, 0.0)
+    let col_orange = hex_to_linear_rgb(0xFF_5624u32, 0.0)
+    let col_sheath = hex_to_linear_rgb(0xC9_1B0Cu32, 0.0)
+    let dir = if is_horizontal { math.Vec3.X } else { math.Vec3.Y }
+
+    let core_flags = StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+        nofog: true,
+        body: STROKE_BODY_GOLD_LEAF,
+    }
+    let sheath_flags = StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+        nofog: true,
+    }
+
+    for i in 0u32..steps {
+        let t = (i.to_f32() + 0.5) / steps.to_f32()
+        let coord = (t * 2.0 - 1.0) * half_len
+        let abs_norm = std.f32.abs(coord) / half_len
+        let pos = if is_horizontal {
+            math.Vec3.new(coord, 0.0, 0.08)
+        } else {
+            math.Vec3.new(0.0, coord, 0.08)
+        }
+
+        // Crisp hot filament core
+        add_stroke(mut beam_buf, StrokeSpec {
+            pos: pos,
+            dir: dir,
+            normal: math.Vec3.Z,
+            len: seg_len * 1.55,
+            wid: 0.16 * (1.0 - abs_norm * 0.55),
+            color: if abs_norm < 0.35 { col_hot } else { col_orange },
+            emit: 1.45 * (1.0 - abs_norm * 0.7),
+            brush: BRUSH_LINER,
+            flags: core_flags,
+            seed: std.f32.fract(i.to_f32() * 0.17),
+        })
+
+        // Soft crimson outer sheath
+        if (i % 2u32) == 0u32 {
+            add_stroke(mut beam_buf, StrokeSpec {
+                pos: pos,
+                dir: dir,
+                normal: math.Vec3.Z,
+                len: seg_len * 3.1,
+                wid: 1.15 * (1.0 - abs_norm * 0.65),
+                color: col_sheath,
+                emit: 0.55 * (1.0 - abs_norm * 0.72),
+                brush: BRUSH_WASH,
+                flags: sheath_flags,
+                seed: std.f32.fract(i.to_f32() * 0.29),
+            })
+        }
+    }
+}
+
+priv fn portal_emit_alignment_beams(mut beam_buf: StrokeBuffer, ring_radius: f32) {
+    portal_emit_beam_axis(mut beam_buf, false, 22.0)
+    portal_emit_beam_axis(mut beam_buf, true, 28.0)
+
+    // Concentric gravitational Halo ripples framing the portal singularity & monolith perimeter
+    add_halo_ring(mut beam_buf, HaloRingSpec {
+        center: math.Vec3.new(0.0, 0.0, 0.12),
+        radius: 2.2,
+        count: 14u32,
+        color: hex_to_linear_rgb(0xFF_BE70u32, 0.0),
+        emit: 1.25,
+        brush: BRUSH_LINER,
+        width: 0.24,
+        arc_fill: 0.55,
+        speed: 0.32,
+        seed: 0.12,
+        body: STROKE_BODY_GOLD_LEAF,
+    })
+
+    add_halo_ring(mut beam_buf, HaloRingSpec {
+        center: math.Vec3.new(0.0, 0.0, 0.1),
+        radius: ring_radius + 1.8,
+        count: 28u32,
+        color: hex_to_linear_rgb(0xD9_2812u32, 0.0),
+        emit: 0.45,
+        brush: BRUSH_DRY_ROUND,
+        width: 0.45,
+        arc_fill: 0.44,
+        speed: -0.09,
+        seed: 0.41,
+    })
+}
+
+/// Builds all five deterministic Entry Portal Stroke Cloud buffers:
+/// Anchor Monoliths + Gold Leaf runes, Event Horizon vortex (solid + additive),
+/// perimeter electric plasma arcs + molten rune glow, and collimated Alignment Beams + Halo rings.
+pub fn build_entry_portal_cloud() -> EntryPortalCloud {
+    let monoliths = portal_anchor_monoliths()
+
+    let monolith_solid = StrokeBuffer.with_capacity(2800u32)
+    let vortex_solid = StrokeBuffer.with_capacity(960u32)
+    let vortex_additive = StrokeBuffer.with_capacity(380u32)
+    let rim_plasma_additive = StrokeBuffer.with_capacity(640u32)
+    let alignment_beams_additive = StrokeBuffer.with_capacity(280u32)
+
+    // A. Eight faceted volcanic Anchor Monoliths + carved Gold Leaf & molten runic motifs
+    for idx in 0u64..8u64 {
+        let m = monoliths[idx]
+        let stone_mesh = build_faceted_monolith_mesh(m.seed)
+        let quat = math.Quat.from_euler(math.EulerRot.Xyz, m.rot.x, m.rot.y, m.rot.z)
+        let xform = math.Mat4.from_scale_rotation_translation(m.scale, quat, m.pos)
+        portal_emit_monolith_surface(mut monolith_solid, stone_mesh, xform, m.seed + 37u32)
+        portal_emit_monolith_runes(mut monolith_solid, mut rim_plasma_additive, idx.to_u32(), xform, quat)
+    }
+
+    // B. Swirling Event Horizon vortex (indigo cosmic pockets + crimson/amber spiral arms + star specks)
+    portal_emit_event_horizon(mut vortex_solid, mut vortex_additive, ENTRY_PORTAL_RING_RADIUS)
+
+    // C. Closed Catmull-Rom perimeter electric plasma arcs & jumping sparks
+    portal_emit_perimeter_plasma(mut rim_plasma_additive, monoliths)
+
+    // D. Collimated vertical & horizontal Alignment Beams + concentric diffraction Halo rings
+    portal_emit_alignment_beams(mut alignment_beams_additive, ENTRY_PORTAL_RING_RADIUS)
+
+    EntryPortalCloud {
+        monolith_solid: monolith_solid,
+        vortex_solid: vortex_solid,
+        vortex_additive: vortex_additive,
+        rim_plasma_additive: rim_plasma_additive,
+        alignment_beams_additive: alignment_beams_additive,
+    }
+}
+
+priv fn portal_register_slot(buf: StrokeBuffer, mut dst_strokes: [f32], cursor: u32) -> (PortalBatchSlot, u32) {
+    let copied = copy_into_slab(buf, mut dst_strokes, cursor)
+    let bs = bounding_sphere(buf)
+    let slot = PortalBatchSlot {
+        first_stroke: cursor,
+        stroke_count: copied,
+        bounding_sphere: [bs.center.x, bs.center.y, bs.center.z, bs.radius],
+    }
+    (slot, cursor + copied)
+}
+
+/// Copies all five Entry Portal Stroke Cloud buffers consecutively into the shared stroke slab
+/// starting at `start_stroke`, returning the registered `EntryPortalBatchSlots` and next stroke cursor.
+pub fn register_entry_portal_into_slab(
+    cloud: EntryPortalCloud,
+    mut dst_strokes: [f32],
+    start_stroke: u32,
+) -> (EntryPortalBatchSlots, u32) {
+    let cursor = start_stroke
+    let (s_mono, c1) = portal_register_slot(cloud.monolith_solid, mut dst_strokes, cursor)
+    let (s_vsolid, c2) = portal_register_slot(cloud.vortex_solid, mut dst_strokes, c1)
+    let (s_vadd, c3) = portal_register_slot(cloud.vortex_additive, mut dst_strokes, c2)
+    let (s_plasma, c4) = portal_register_slot(cloud.rim_plasma_additive, mut dst_strokes, c3)
+    let (s_beams, c5) = portal_register_slot(cloud.alignment_beams_additive, mut dst_strokes, c4)
+
+    let slots = EntryPortalBatchSlots {
+        monolith_solid: s_mono,
+        vortex_solid: s_vsolid,
+        vortex_additive: s_vadd,
+        rim_plasma_additive: s_plasma,
+        alignment_beams_additive: s_beams,
+    }
+    (slots, c5)
+}
+
+/// Computes the Entry Portal fiery core point light (`uPointLightPos[0]`, `uPointLightCol[0]`):
+/// located at (0, 0, 0.8) with 28u range, illuminating nearby Anchor Monoliths and Entry Corridor
+/// stone facets in proportion to iris progress, subtle fiery flicker, and distance fade.
+pub fn compute_entry_portal_point_light(
+    camera_pos: math.Vec3,
+    time_sec: f32,
+    iris_progress: f32,
+) -> (math.Vec4, math.Vec4) {
+    let cam_dist = camera_pos.length()
+    let dist_fade = std.f32.clamp(1.0 - portal_smoothstep(96.0, 158.0, cam_dist), 0.0, 1.0)
+    let iris_clamped = std.f32.clamp(iris_progress, 0.0, 1.0)
+    let flicker = 1.0 + 0.06 * std.f32.sin(time_sec * 4.3) + 0.04 * std.f32.sin(time_sec * 7.1)
+    let intensity = (2.2 + iris_clamped * 0.6) * flicker * dist_fade
+
+    let pos_inv_range_sq = math.Vec4.new(0.0, 0.0, 0.8, 1.0 / (28.0 * 28.0))
+    let color_intensity = math.Vec4.new(1.0, 0.34, 0.14, intensity)
+    (pos_inv_range_sq, color_intensity)
+}
+
+priv fn portal_push_batch(mut plan: FramePlan, batch: DrawBatch) {
+    if plan.batch_count >= MAX_DRAW_BATCHES {
+        return
+    }
+    let idx = plan.batch_count.to_u64()
+    plan.batches[idx] = batch
+    plan.batch_count += 1u32
+}
+
+/// Appends active Entry Portal DrawBatches into `plan.batches` with zero heap allocations:
+/// updates reversible Event Horizon iris dilation/fade/Z-rotation, perimeter plasma glow,
+/// and Alignment Beams retraction & fade-out cleanly across approach, crossing, and retreat.
+@budget(max_heap_allocs: 0)
+pub fn write_entry_portal_batches(
+    slots: EntryPortalBatchSlots,
+    time_sec: f32,
+    camera_z: f32,
+    iris_progress: f32,
+    aperture_world_radius: f32,
+    beam_openness: f32,
+    mut plan: FramePlan,
+) {
+    let cam_dist = std.f32.abs(camera_z)
+    let dist_fade = std.f32.clamp(1.0 - portal_smoothstep(96.0, 158.0, cam_dist), 0.0, 1.0)
+    if dist_fade <= 0.004 || cam_dist >= 165.0 {
+        return
+    }
+
+    let aperture_r = std.f32.max(0.0, aperture_world_radius)
+    let beam_open = std.f32.clamp(beam_openness, 0.0, 1.0)
+    let iris_prog = std.f32.clamp(iris_progress, 0.0, 1.0)
+
+    let opaque_flags = BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE
+    let additive_flags = BATCH_FLAG_DEPTH_TEST
+    let identity_mat = mat4_to_cols_array(math.Mat4.IDENTITY)
+
+    // 1. Anchor Monoliths + carved Gold Leaf runes (opaque)
+    if slots.monolith_solid.stroke_count > 0u32 {
+        portal_push_batch(mut plan, DrawBatch {
+            first_stroke: slots.monolith_solid.first_stroke,
+            stroke_count: slots.monolith_solid.stroke_count,
+            blend_mode: BLEND_OPAQUE,
+            flags: opaque_flags,
+            model_matrix: identity_mat,
+            opacity: dist_fade,
+            bounding_sphere: slots.monolith_solid.bounding_sphere,
+        })
+    }
+
+    // 2 & 3. Swirling Event Horizon vortex (solid + additive, shared Z-rotation and reversible iris)
+    let clamped_iris_r = std.f32.min(aperture_r, 15.2)
+    let vortex_fade = if aperture_r < 16.5 {
+        dist_fade * (1.0 - portal_smoothstep(12.6, 16.2, aperture_r))
+    } else {
+        0.0
+    }
+
+    if vortex_fade > 0.005 {
+        let vortex_model = mat4_to_cols_array(math.Mat4.from_rotation_z(-time_sec * 0.16))
+        if slots.vortex_solid.stroke_count > 0u32 {
+            portal_push_batch(mut plan, DrawBatch {
+                first_stroke: slots.vortex_solid.first_stroke,
+                stroke_count: slots.vortex_solid.stroke_count,
+                blend_mode: BLEND_OPAQUE,
+                flags: opaque_flags,
+                model_matrix: vortex_model,
+                opacity: vortex_fade,
+                iris_radius: clamped_iris_r,
+                bounding_sphere: slots.vortex_solid.bounding_sphere,
+            })
+        }
+        if slots.vortex_additive.stroke_count > 0u32 {
+            portal_push_batch(mut plan, DrawBatch {
+                first_stroke: slots.vortex_additive.first_stroke,
+                stroke_count: slots.vortex_additive.stroke_count,
+                blend_mode: BLEND_ADDITIVE,
+                flags: additive_flags,
+                model_matrix: vortex_model,
+                opacity: vortex_fade,
+                iris_radius: clamped_iris_r,
+                bounding_sphere: slots.vortex_additive.bounding_sphere,
+            })
+        }
+    }
+
+    // 4. Perimeter electric plasma arcs, sparks, and molten rune glow (additive)
+    if dist_fade > 0.005 && slots.rim_plasma_additive.stroke_count > 0u32 {
+        portal_push_batch(mut plan, DrawBatch {
+            first_stroke: slots.rim_plasma_additive.first_stroke,
+            stroke_count: slots.rim_plasma_additive.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: additive_flags,
+            model_matrix: identity_mat,
+            opacity: dist_fade * (0.9 + iris_prog * 0.35),
+            bounding_sphere: slots.rim_plasma_additive.bounding_sphere,
+        })
+    }
+
+    // 5. Collimated Alignment Beams + concentric diffraction Halo rings (additive, retracting outward)
+    let beam_opacity = dist_fade * (1.0 - portal_smoothstep(0.62, 0.98, beam_open))
+    if beam_open < 0.97 && beam_opacity > 0.005 && slots.alignment_beams_additive.stroke_count > 0u32 {
+        portal_push_batch(mut plan, DrawBatch {
+            first_stroke: slots.alignment_beams_additive.first_stroke,
+            stroke_count: slots.alignment_beams_additive.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: additive_flags,
+            model_matrix: identity_mat,
+            opacity: beam_opacity,
+            retract_radius: beam_open * 18.0,
+            bounding_sphere: slots.alignment_beams_additive.bounding_sphere,
+        })
+    }
+}

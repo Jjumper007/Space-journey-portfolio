@@ -1,0 +1,1005 @@
+namespace painted_ignition
+
+// Procedural Brush Tip Atlas (2048x1024, 4x4 grid of 512x256 Brush Tip profiles) and
+// seamless Linen Canvas-Weave generator (512x512).
+//
+// Brush Tip Atlas RGBA layout:
+// - R: creamy rounded impasto height + coherent micro-grooves + outer perimeter lip (0..255)
+// - G: solid-core binary coverage smoothed strictly by 3x3 [1,2,1] AA + 5-texel border fade (0..255)
+// - B: per-bristle coherent tone/streak variation (0..255)
+// - A: 255
+//
+// Linen Canvas-Weave RGBA layout:
+// - R: primary plain-weave linen thread height + macro variation (0..255)
+// - G: fine cotton/linen fiber micro-grain / secondary cross-thread variation (0..255)
+// - B: warm cold-press paper tooth granulation for Watercolour Paint Style (0..255)
+// - A: 255
+
+pub const BRUSH_ROUND: u32 = 0u32
+pub const BRUSH_ROUND2: u32 = 1u32
+pub const BRUSH_FLAT: u32 = 2u32
+pub const BRUSH_FLAT2: u32 = 3u32
+pub const BRUSH_DRY_FLAT: u32 = 4u32
+pub const BRUSH_DRY_ROUND: u32 = 5u32
+pub const BRUSH_DAB: u32 = 6u32
+pub const BRUSH_DAB2: u32 = 7u32
+pub const BRUSH_KNIFE: u32 = 8u32
+pub const BRUSH_KNIFE2: u32 = 9u32
+pub const BRUSH_LINER: u32 = 10u32
+pub const BRUSH_BLADE: u32 = 11u32
+pub const BRUSH_FAN: u32 = 12u32
+pub const BRUSH_SPLAT: u32 = 13u32
+pub const BRUSH_WASH: u32 = 14u32
+pub const BRUSH_DOT: u32 = 15u32
+
+priv const DEFAULT_ATLAS_SEED: i32 = 2048i32
+priv const DEFAULT_WEAVE_SEED: i32 = 4201i32
+priv const TIP_PIXEL_COUNT: u64 = 131_072u64 // 512 * 256
+priv const TIP_BYTE_COUNT: u64 = 524_288u64 // 512 * 256 * 4
+priv const MAX_BRISTLES: u64 = 24u64
+priv const BRISTLE_TABLE_LEN: u64 = 12_288u64 // 24 * 512
+
+pub fn brush_index_from_name(name: str) -> u32 {
+    if name == "round" { return BRUSH_ROUND }
+    if name == "round2" { return BRUSH_ROUND2 }
+    if name == "flat" { return BRUSH_FLAT }
+    if name == "flat2" { return BRUSH_FLAT2 }
+    if name == "dryFlat" { return BRUSH_DRY_FLAT }
+    if name == "dryRound" { return BRUSH_DRY_ROUND }
+    if name == "dab" { return BRUSH_DAB }
+    if name == "dab2" { return BRUSH_DAB2 }
+    if name == "knife" { return BRUSH_KNIFE }
+    if name == "knife2" { return BRUSH_KNIFE2 }
+    if name == "liner" { return BRUSH_LINER }
+    if name == "blade" { return BRUSH_BLADE }
+    if name == "fan" { return BRUSH_FAN }
+    if name == "splat" { return BRUSH_SPLAT }
+    if name == "wash" { return BRUSH_WASH }
+    if name == "dot" { return BRUSH_DOT }
+    BRUSH_ROUND
+}
+
+@derive(Copy, Eq)
+priv enum BrushKind {
+    Bristle
+    Ribbon
+    Knife
+    Blade
+    Fan
+    Splat
+    Wash
+    Dot
+}
+
+priv struct BrushProfile {
+    kind: BrushKind
+    nb: u32 = 16u32
+    ribbons: u32 = 1u32
+    split_start: f64 = 1.0
+    gap_ratio: f64 = 0.0
+    half_width: f64 = 0.78
+    start_base: f64 = 0.06
+    end_base: f64 = 0.93
+    tip_taper_start: f64 = 0.24
+    tip_taper_end: f64 = 0.28
+    taper_pow: f64 = 0.44
+    groove_depth: f64 = 0.09
+    lip_power: f64 = 0.20
+    lip_exp: u32 = 5u32
+    end_bead_power: f64 = 0.18
+    rag_start: f64 = 0.035
+    rag_end: f64 = 0.055
+    streak_contrast: f64 = 0.48
+    bevel_angle: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct SatDroplet {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    r: f64 = 0.1
+}
+
+priv struct TipScratch {
+    raw_h: Vec<f32>
+    raw_a: Vec<f32>
+    raw_b: Vec<f32>
+    blur_tmp: Vec<f32>
+    eff_half_w_pos: Vec<f64>
+    eff_half_w_neg: Vec<f64>
+    split_amt: Vec<f64>
+    long_body: Vec<f64>
+    end_bead_base: Vec<f64>
+    along_var: Vec<f64>
+}
+
+priv fn TipScratch.new() -> TipScratch {
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    TipScratch {
+        raw_h: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
+        raw_a: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
+        raw_b: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
+        blur_tmp: Vec.filled(TIP_PIXEL_COUNT, 0.0f32),
+        eff_half_w_pos: Vec.filled(tw, 0.5),
+        eff_half_w_neg: Vec.filled(tw, 0.5),
+        split_amt: Vec.filled(tw, 0.0),
+        long_body: Vec.filled(BRISTLE_TABLE_LEN, 1.0),
+        end_bead_base: Vec.filled(BRISTLE_TABLE_LEN, 0.0),
+        along_var: Vec.filled(BRISTLE_TABLE_LEN, 0.0),
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn smoothstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
+    if e0 == e1 {
+        return if x < e0 { 0.0 } else { 1.0 }
+    }
+    let t = clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn to_byte(x: f64) -> u8 {
+    let c = clamp01(x)
+    (c * 255.0 + 0.5).to_u8()
+}
+
+priv fn pow5(x: f64) -> f64 {
+    let x2 = x * x
+    x2 * x2 * x
+}
+
+priv fn pow_lip(x: f64, exp: u32) -> f64 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    if exp == 9u32 {
+        x4 * x4 * x
+    } else {
+        x4 * x
+    }
+}
+
+@overflow(wrap)
+priv fn hash1(n: i32, seed: i32) -> f64 {
+    let x0: u32 = n.to_u32() * 374_761_393u32 + seed.to_u32() * 668_265_263u32
+    let x1: u32 = (x0 ^ (x0 >> 13u32)) * 1_274_126_177u32
+    let x2: u32 = x1 ^ (x1 >> 16u32)
+    x2.to_f64() / 4_294_967_296.0
+}
+
+@overflow(wrap)
+priv fn hash2(ix: i32, iy: i32, seed: i32) -> f64 {
+    let x0: u32 = ix.to_u32() * 374_761_393u32
+        + iy.to_u32() * 668_265_263u32
+        + seed.to_u32() * 2_147_483_647u32
+    let x1: u32 = (x0 ^ (x0 >> 13u32)) * 1_274_126_177u32
+    let x2: u32 = x1 ^ (x1 >> 16u32)
+    x2.to_f64() / 4_294_967_296.0
+}
+
+priv fn noise1(x: f64, seed: i32) -> f64 {
+    let fl = std.f64.floor(x)
+    let i = fl.to_i32()
+    let f = x - fl
+    let u = f * f * (3.0 - 2.0 * f)
+    let a = hash1(i, seed)
+    let b = hash1(i + 1i32, seed)
+    a + (b - a) * u
+}
+
+priv fn noise2(x: f64, y: f64, seed: i32) -> f64 {
+    let flx = std.f64.floor(x)
+    let fly = std.f64.floor(y)
+    let ix = flx.to_i32()
+    let iy = fly.to_i32()
+    let fx = x - flx
+    let fy = y - fly
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let n00 = hash2(ix, iy, seed)
+    let n10 = hash2(ix + 1i32, iy, seed)
+    let n01 = hash2(ix, iy + 1i32, seed)
+    let n11 = hash2(ix + 1i32, iy + 1i32, seed)
+    let nx0 = n00 + (n10 - n00) * ux
+    let nx1 = n01 + (n11 - n01) * ux
+    nx0 + (nx1 - nx0) * uy
+}
+
+priv fn fbm2(x: f64, y: f64, seed: i32, octaves: u32) -> f64 {
+    let sum: f64 = 0.0
+    let amp: f64 = 0.5
+    let freq: f64 = 1.0
+    for i in 0u32..octaves {
+        sum += amp * noise2(x * freq, y * freq, seed + (i * 79u32).to_i32())
+        freq *= 2.02
+        amp *= 0.5
+    }
+    sum
+}
+
+priv fn brush_profile(brush_idx: u32) -> BrushProfile {
+    match brush_idx {
+        0u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 22u32,
+            half_width: 0.78,
+            start_base: 0.06,
+            end_base: 0.93,
+            tip_taper_start: 0.24,
+            tip_taper_end: 0.28,
+            taper_pow: 0.44,
+            groove_depth: 0.09,
+            lip_power: 0.20,
+            lip_exp: 5u32,
+            end_bead_power: 0.18,
+            rag_start: 0.035,
+            rag_end: 0.055,
+            streak_contrast: 0.48,
+        }
+        1u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 16u32,
+            half_width: 0.80,
+            start_base: 0.06,
+            end_base: 0.93,
+            tip_taper_start: 0.22,
+            tip_taper_end: 0.30,
+            taper_pow: 0.46,
+            groove_depth: 0.13,
+            lip_power: 0.24,
+            lip_exp: 5u32,
+            end_bead_power: 0.22,
+            rag_start: 0.055,
+            rag_end: 0.085,
+            streak_contrast: 0.62,
+        }
+        2u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 24u32,
+            half_width: 0.86,
+            start_base: 0.045,
+            end_base: 0.945,
+            tip_taper_start: 0.08,
+            tip_taper_end: 0.10,
+            taper_pow: 0.26,
+            groove_depth: 0.11,
+            lip_power: 0.30,
+            lip_exp: 5u32,
+            end_bead_power: 0.16,
+            rag_start: 0.035,
+            rag_end: 0.055,
+            streak_contrast: 0.56,
+        }
+        3u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 18u32,
+            half_width: 0.88,
+            start_base: 0.05,
+            end_base: 0.94,
+            tip_taper_start: 0.09,
+            tip_taper_end: 0.13,
+            taper_pow: 0.24,
+            groove_depth: 0.14,
+            lip_power: 0.34,
+            lip_exp: 5u32,
+            end_bead_power: 0.20,
+            rag_start: 0.05,
+            rag_end: 0.075,
+            streak_contrast: 0.66,
+        }
+        4u32 => BrushProfile {
+            kind: .Ribbon,
+            nb: 20u32,
+            ribbons: 5u32,
+            split_start: 0.50,
+            gap_ratio: 0.22,
+            half_width: 0.85,
+            start_base: 0.05,
+            end_base: 0.94,
+            tip_taper_start: 0.09,
+            tip_taper_end: 0.16,
+            taper_pow: 0.28,
+            groove_depth: 0.14,
+            lip_power: 0.26,
+            lip_exp: 5u32,
+            end_bead_power: 0.12,
+            rag_start: 0.05,
+            rag_end: 0.10,
+            streak_contrast: 0.68,
+        }
+        5u32 => BrushProfile {
+            kind: .Ribbon,
+            nb: 16u32,
+            ribbons: 4u32,
+            split_start: 0.48,
+            gap_ratio: 0.24,
+            half_width: 0.78,
+            start_base: 0.06,
+            end_base: 0.93,
+            tip_taper_start: 0.20,
+            tip_taper_end: 0.26,
+            taper_pow: 0.44,
+            groove_depth: 0.14,
+            lip_power: 0.20,
+            lip_exp: 5u32,
+            end_bead_power: 0.12,
+            rag_start: 0.055,
+            rag_end: 0.11,
+            streak_contrast: 0.66,
+        }
+        6u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 16u32,
+            half_width: 0.82,
+            start_base: 0.14,
+            end_base: 0.86,
+            tip_taper_start: 0.28,
+            tip_taper_end: 0.28,
+            taper_pow: 0.48,
+            groove_depth: 0.08,
+            lip_power: 0.28,
+            lip_exp: 5u32,
+            end_bead_power: 0.28,
+            rag_start: 0.04,
+            rag_end: 0.055,
+            streak_contrast: 0.52,
+        }
+        7u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 14u32,
+            half_width: 0.84,
+            start_base: 0.15,
+            end_base: 0.85,
+            tip_taper_start: 0.30,
+            tip_taper_end: 0.25,
+            taper_pow: 0.46,
+            groove_depth: 0.10,
+            lip_power: 0.32,
+            lip_exp: 5u32,
+            end_bead_power: 0.32,
+            rag_start: 0.05,
+            rag_end: 0.065,
+            streak_contrast: 0.60,
+        }
+        8u32 => BrushProfile {
+            kind: .Knife,
+            nb: 10u32,
+            half_width: 0.86,
+            start_base: 0.04,
+            end_base: 0.95,
+            tip_taper_start: 0.045,
+            tip_taper_end: 0.06,
+            taper_pow: 0.16,
+            groove_depth: 0.025,
+            lip_power: 0.40,
+            lip_exp: 9u32,
+            end_bead_power: 0.26,
+            rag_start: 0.015,
+            rag_end: 0.025,
+            streak_contrast: 0.72,
+            bevel_angle: 0.025,
+        }
+        9u32 => BrushProfile {
+            kind: .Knife,
+            nb: 12u32,
+            half_width: 0.84,
+            start_base: 0.045,
+            end_base: 0.94,
+            tip_taper_start: 0.05,
+            tip_taper_end: 0.09,
+            taper_pow: 0.18,
+            groove_depth: 0.04,
+            lip_power: 0.38,
+            lip_exp: 9u32,
+            end_bead_power: 0.24,
+            rag_start: 0.025,
+            rag_end: 0.045,
+            streak_contrast: 0.76,
+            bevel_angle: -0.055,
+        }
+        10u32 => BrushProfile {
+            kind: .Bristle,
+            nb: 12u32,
+            half_width: 0.42,
+            start_base: 0.035,
+            end_base: 0.965,
+            tip_taper_start: 0.18,
+            tip_taper_end: 0.22,
+            taper_pow: 0.44,
+            groove_depth: 0.06,
+            lip_power: 0.16,
+            lip_exp: 5u32,
+            end_bead_power: 0.12,
+            rag_start: 0.02,
+            rag_end: 0.03,
+            streak_contrast: 0.40,
+        }
+        11u32 => BrushProfile {
+            kind: .Blade,
+            nb: 16u32,
+            half_width: 0.80,
+            start_base: 0.04,
+            end_base: 0.955,
+            tip_taper_start: 0.14,
+            tip_taper_end: 0.62,
+            taper_pow: 0.42,
+            groove_depth: 0.08,
+            lip_power: 0.20,
+            lip_exp: 5u32,
+            end_bead_power: 0.10,
+            rag_start: 0.025,
+            rag_end: 0.035,
+            streak_contrast: 0.50,
+        }
+        12u32 => BrushProfile {
+            kind: .Fan,
+            nb: 18u32,
+            ribbons: 7u32,
+            split_start: 0.36,
+            gap_ratio: 0.30,
+            half_width: 0.88,
+            start_base: 0.07,
+            end_base: 0.94,
+            tip_taper_start: 0.18,
+            tip_taper_end: 0.24,
+            taper_pow: 0.36,
+            groove_depth: 0.12,
+            lip_power: 0.18,
+            lip_exp: 5u32,
+            end_bead_power: 0.12,
+            rag_start: 0.04,
+            rag_end: 0.09,
+            streak_contrast: 0.62,
+        }
+        13u32 => BrushProfile { kind: .Splat }
+        14u32 => BrushProfile { kind: .Wash }
+        15u32 => BrushProfile { kind: .Dot }
+        _ => brush_profile(0u32)
+    }
+}
+
+priv fn build_organic_tip(kind: BrushKind, b_seed: i32, mut scratch: TipScratch) {
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let tw_f = tw.to_f64()
+    let th_f = th.to_f64()
+
+    let sats: [SatDroplet; 7] = [SatDroplet {}; 7]
+    if kind == .Splat {
+        for d in 0u64..7u64 {
+            let di = d.to_i32()
+            let da = hash1(di * 13i32 + 1i32, b_seed) * std.f64.TAU
+            let dr = 0.62 + hash1(di * 17i32 + 3i32, b_seed) * 0.42
+            let d_rad = 0.08 + hash1(di * 23i32 + 5i32, b_seed) * 0.11
+            sats[d] = SatDroplet {
+                x: std.f64.cos(da) * dr * 1.22,
+                y: std.f64.sin(da) * dr * 0.82,
+                r: d_rad,
+            }
+        }
+    }
+
+    for ty in 0u64..th {
+        let v_norm = ((ty.to_f64() + 0.5) / th_f) * 2.0 - 1.0
+        let row_off = ty * tw
+        for tx in 0u64..tw {
+            let u = (tx.to_f64() + 0.5) / tw_f
+            let idx = row_off + tx
+
+            if kind == .Splat {
+                let x = (u - 0.5) * 2.2
+                let y = v_norm * 1.15
+                let ang = std.f64.atan2(y, x)
+                let rad = std.f64.hypot(x, y)
+                let lobe = 0.62
+                    + 0.20 * noise1(ang * 3.1 + 4.0, b_seed)
+                    + 0.10 * noise1(ang * 6.8, b_seed + 17i32)
+                let inside = rad <= lobe
+                let radial_norm = clamp01(rad / std.f64.max(0.05, lobe))
+                if !inside {
+                    for d in 0u64..7u64 {
+                        let s = sats[d]
+                        let dr = std.f64.hypot(x - s.x, y - s.y)
+                        if dr <= s.r {
+                            inside = true
+                            radial_norm = clamp01(dr / s.r)
+                            break
+                        }
+                    }
+                }
+                let gran = fbm2(u * 6.5, v_norm * 3.5, b_seed + 51i32, 2u32)
+                if inside {
+                    let b_val = clamp01(1.0 - radial_norm)
+                    // Convex impasto dome peaking at center (radial_norm = 0 -> s_arg = 0.5 -> sin = 1.0)
+                    let s_arg = clamp01(0.5 * (1.0 - radial_norm))
+                    let sin_v = std.f64.max(0.0, std.f64.sin(std.f64.PI * s_arg))
+                    let dome = 0.55 + 0.45 * std.f64.pow(sin_v, 0.6)
+                    let rim = pow5(radial_norm) * 0.24
+                    scratch.raw_a[idx] = 1.0f32
+                    scratch.raw_h[idx] = clamp01((dome * (0.76 + 0.14 * gran) + rim) * 0.92 + 0.04 * b_val).to_f32()
+                } else {
+                    scratch.raw_a[idx] = 0.0f32
+                    scratch.raw_h[idx] = 0.0f32
+                }
+                scratch.raw_b[idx] = clamp01(0.32 + 0.44 * gran).to_f32()
+            } else if kind == .Wash {
+                let x = (u - 0.5) * 2.04
+                let y = v_norm * 1.08
+                let warp = (fbm2(u * 4.2, v_norm * 2.8, b_seed + 11i32, 2u32) - 0.5) * 0.22
+                let rad = std.f64.hypot(x, y) + warp
+                let limit = 0.84
+                let inside = rad <= limit
+                let radial_norm = clamp01(rad / limit)
+                let gran = fbm2(u * 7.0, v_norm * 3.8, b_seed + 37i32, 2u32)
+                if inside {
+                    let rim_pool = pow5(radial_norm) * 0.30
+                    scratch.raw_a[idx] = 1.0f32
+                    scratch.raw_h[idx] = clamp01(0.28 + 0.16 * gran + rim_pool).to_f32()
+                } else {
+                    scratch.raw_a[idx] = 0.0f32
+                    scratch.raw_h[idx] = 0.0f32
+                }
+                let r3 = radial_norm * radial_norm * radial_norm
+                scratch.raw_b[idx] = clamp01(0.24 + 0.54 * gran + 0.12 * r3).to_f32()
+            } else {
+                // Dot
+                let x = (u - 0.5) * 2.12
+                let y = v_norm * 1.08
+                let warp = (noise2(u * 5.0, v_norm * 3.5, b_seed + 19i32) - 0.5) * 0.09
+                let rad = std.f64.hypot(x, y) + warp
+                let limit = 0.84
+                let inside = rad <= limit
+                let radial_norm = clamp01(rad / limit)
+                let soft_var = noise2(u * 6.0, v_norm * 4.0, b_seed + 41i32)
+                if inside {
+                    // Convex impasto dome peaking at center (radial_norm = 0 -> s_arg = 0.5 -> sin = 1.0)
+                    let s_arg = clamp01(0.5 * (1.0 - radial_norm))
+                    let sin_v = std.f64.max(0.0, std.f64.sin(std.f64.PI * s_arg))
+                    let dome = 0.55 + 0.45 * std.f64.pow(sin_v, 0.6)
+                    let rim = pow5(radial_norm) * 0.20
+                    scratch.raw_a[idx] = 1.0f32
+                    scratch.raw_h[idx] = clamp01(dome * 0.82 + rim).to_f32()
+                } else {
+                    scratch.raw_a[idx] = 0.0f32
+                    scratch.raw_h[idx] = 0.0f32
+                }
+                scratch.raw_b[idx] = clamp01(0.36 + 0.36 * soft_var + 0.14 * (1.0 - radial_norm)).to_f32()
+            }
+        }
+    }
+}
+
+priv fn build_tip_buffers(brush_idx: u32, seed: i32, mut scratch: TipScratch) {
+    let b_seed = seed + brush_idx.to_i32() * 997i32
+    let profile = brush_profile(brush_idx)
+
+    if profile.kind == .Splat || profile.kind == .Wash || profile.kind == .Dot {
+        build_organic_tip(profile.kind, b_seed, mut scratch)
+        return
+    }
+
+    let cw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let ch: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let cw_f = cw.to_f64()
+    let ch_f = ch.to_f64()
+
+    let nb: u64 = profile.nb.to_u64()
+    let nb_f = nb.to_f64()
+    let is_knife = profile.kind == .Knife
+    let is_split = profile.kind == .Ribbon || profile.kind == .Fan
+
+    let bristle_start: [f64; 24] = [0.0; 24]
+    let bristle_end: [f64; 24] = [1.0; 24]
+    let bristle_tone: [f64; 24] = [0.5; 24]
+    let bristle_groove: [f64; 24] = [1.0; 24]
+
+    for b in 0u64..nb {
+        let bi = b.to_i32()
+        let r0 = hash1(bi * 19i32 + 3i32, b_seed + 11i32)
+        let r1 = hash1(bi * 29i32 + 7i32, b_seed + 23i32)
+        let r2 = hash1(bi * 37i32 + 13i32, b_seed + 41i32)
+        let r3 = hash1(bi * 43i32 + 17i32, b_seed + 59i32)
+        let v_center = ((b.to_f64() + 0.5) / nb_f) * 2.0 - 1.0
+        let edge_round = v_center * v_center * (if is_knife { 0.008 } else { 0.035 })
+        let bevel_shift = v_center * profile.bevel_angle
+
+        let bs = clamp01(profile.start_base + edge_round + (r0 - 0.45) * profile.rag_start - bevel_shift * 0.5)
+        let be = clamp01(profile.end_base - edge_round - (1.0 - r1) * profile.rag_end + bevel_shift)
+        bristle_start[b] = bs
+        bristle_end[b] = std.f64.max(bs + 0.08, be)
+        bristle_tone[b] = 0.5 + (r2 - 0.5) * (0.75 + profile.streak_contrast * 0.55)
+        bristle_groove[b] = 0.72 + 0.56 * r3
+    }
+
+    let ribbon_jitter: [f64; 8] = [0.0; 8]
+    let ribbons: u64 = profile.ribbons.to_u64()
+    if is_split {
+        for r in 0u64..ribbons {
+            ribbon_jitter[r] = (hash1(r.to_i32() * 31i32 + 5i32, b_seed + 107i32) - 0.5) * 0.08
+        }
+    }
+
+    // Precompute column-only width envelopes and split amounts
+    for cx in 0u64..cw {
+        let u = (cx.to_f64() + 0.5) / cw_f
+        let width_env = if profile.kind == .Blade {
+            let base_in = smoothstep_f64(0.0, profile.tip_taper_start, u)
+            let tip_out = std.f64.pow(clamp01(1.0 - smoothstep_f64(0.20, 0.96, u)), 1.22)
+            std.f64.max(0.055, base_in * (0.10 + 0.90 * tip_out))
+        } else if profile.kind == .Fan {
+            0.40 + 0.60 * smoothstep_f64(0.04, 0.84, u)
+        } else {
+            let s_in = smoothstep_f64(0.0, profile.tip_taper_start, u)
+            let e_out = 1.0 - smoothstep_f64(1.0 - profile.tip_taper_end, 1.0, u)
+            std.f64.pow(clamp01(s_in * e_out), profile.taper_pow)
+        }
+
+        let wave_pos = if is_knife {
+            0.0
+        } else {
+            (noise1(u * 4.5 + 11.3, b_seed + 83i32) - 0.5) * 0.055
+        }
+        let wave_neg = if is_knife {
+            0.0
+        } else {
+            (noise1(u * 4.5 + 27.1, b_seed + 83i32) - 0.5) * 0.055
+        }
+        scratch.eff_half_w_pos[cx] = std.f64.max(0.03, (profile.half_width + wave_pos) * width_env)
+        scratch.eff_half_w_neg[cx] = std.f64.max(0.03, (profile.half_width + wave_neg) * width_env)
+        if is_split {
+            scratch.split_amt[cx] = smoothstep_f64(profile.split_start, 0.96, u)
+        }
+    }
+
+    // Precompute (bristle, column) longitudinal body, end-bead, and along-stroke noise tables
+    for b in 0u64..nb {
+        let bs = bristle_start[b]
+        let be = bristle_end[b]
+        let inv_span = 1.0 / std.f64.max(0.05, be - bs)
+        let row_off = b * cw
+        let b_noise_off = b.to_f64() * 1.9
+        for cx in 0u64..cw {
+            let u = (cx.to_f64() + 0.5) / cw_f
+            let u_local = clamp01((u - bs) * inv_span)
+            let sin_u = std.f64.max(0.0, std.f64.sin(std.f64.PI * u_local))
+            let bead_d = (u_local - 0.90) / 0.075
+            let ti = row_off + cx
+            scratch.long_body[ti] = 0.78 + 0.22 * std.f64.pow(sin_u, 0.42)
+            scratch.end_bead_base[ti] = std.f64.exp(-(bead_d * bead_d)) * profile.end_bead_power
+            if !is_knife {
+                scratch.along_var[ti] = (noise1(u * 3.0 + b_noise_off, b_seed + 149i32) - 0.5) * 0.16
+            }
+        }
+    }
+
+    let ribbons_f = ribbons.to_f64()
+    for cy in 0u64..ch {
+        let v_norm = ((cy.to_f64() + 0.5) / ch_f) * 2.0 - 1.0
+        let v_pos = v_norm >= 0.0
+        let row_off = cy * cw
+
+        for cx in 0u64..cw {
+            let u = (cx.to_f64() + 0.5) / cw_f
+            let idx = row_off + cx
+            let eff_half_w = if v_pos { scratch.eff_half_w_pos[cx] } else { scratch.eff_half_w_neg[cx] }
+            let v_local = v_norm / eff_half_w
+            let av_local = std.f64.abs(v_local)
+
+            if av_local > 1.0 {
+                scratch.raw_a[idx] = 0.0f32
+                scratch.raw_h[idx] = 0.0f32
+                scratch.raw_b[idx] = 0.5f32
+                continue
+            }
+
+            let b_norm = clamp01(0.5 * (v_local + 1.0))
+            let b_coord = b_norm * nb_f
+            let bi_raw = std.f64.floor(b_coord).to_u64()
+            let bi = if bi_raw >= nb { nb - 1u64 } else { bi_raw }
+            let b_frac = b_coord - bi.to_f64()
+
+            let b_start = bristle_start[bi]
+            let b_end = bristle_end[bi]
+            let inside = u >= b_start && u <= b_end
+
+            if inside && is_split {
+                let split_amt = scratch.split_amt[cx]
+                if split_amt > 0.02 {
+                    let r_coord = b_norm * ribbons_f
+                    let ri_raw = std.f64.floor(r_coord).to_u64()
+                    let ri = if ri_raw >= ribbons { ribbons - 1u64 } else { ri_raw }
+                    let r_frac = r_coord - ri.to_f64()
+                    let r_jitter = ribbon_jitter[ri]
+                    let half_gap = profile.gap_ratio * 0.5 * split_amt
+                    let dist_to_seam = if r_frac < 1.0 - r_frac { r_frac } else { 1.0 - r_frac }
+                    if ri > 0u64 && r_frac + r_jitter < half_gap {
+                        inside = false
+                    }
+                    if ri < ribbons - 1u64 && 1.0 - r_frac - r_jitter < half_gap {
+                        inside = false
+                    }
+                    if dist_to_seam < half_gap * 0.45 && ri > 0u64 && ri < ribbons - 1u64 && split_amt > 0.65 {
+                        inside = false
+                    }
+                }
+            }
+
+            let table_idx = bi * cw + cx
+            let streak = if is_knife {
+                0.5 + (fbm2(u * 2.8 + v_norm * 0.6, v_norm * 3.6, b_seed + 131i32, 2u32) - 0.5)
+                    * (0.75 + profile.streak_contrast * 0.5)
+            } else {
+                bristle_tone[bi] + scratch.along_var[table_idx]
+            }
+            scratch.raw_b[idx] = clamp01(streak).to_f32()
+
+            if !inside {
+                scratch.raw_a[idx] = 0.0f32
+                scratch.raw_h[idx] = 0.0f32
+                continue
+            }
+
+            scratch.raw_a[idx] = 1.0f32
+
+            let sin_b = std.f64.max(0.0, std.f64.sin(std.f64.PI * b_norm))
+            let rounded_cross = 0.55 + 0.45 * std.f64.pow(sin_b, 0.6)
+            let groove_wave = std.f64.sin(std.f64.PI * b_frac)
+            let internal_groove = 1.0 - profile.groove_depth * bristle_groove[bi] * (1.0 - groove_wave)
+
+            let patch_load = if is_knife {
+                0.84 + 0.20 * fbm2(u * 3.0, v_norm * 2.2, b_seed + 173i32, 2u32)
+            } else {
+                1.0
+            }
+
+            let perim_lip = pow_lip(av_local, profile.lip_exp) * profile.lip_power
+            let long_body = scratch.long_body[table_idx]
+            let end_bead = scratch.end_bead_base[table_idx] * (0.60 + 0.40 * rounded_cross)
+            let h = rounded_cross * internal_groove * patch_load * long_body * 0.76 + perim_lip + end_bead
+            scratch.raw_h[idx] = clamp01(h).to_f32()
+        }
+    }
+}
+
+// Separable 3x3 [1, 2, 1] edge anti-aliasing kernel (~1.5 texels).
+// Any interior pixel whose 3x3 neighborhood is 1.0 remains identically 1.0.
+priv fn blur_3x3_121_in_place(mut buf: [f32], mut tmp: [f32], width: u64, height: u64) {
+    for y in 0u64..height {
+        let row = y * width
+        for x in 0u64..width {
+            let xm = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xp = if x + 1u64 < width { x + 1u64 } else { width - 1u64 }
+            tmp[row + x] = (buf[row + xm] + buf[row + x] * 2.0f32 + buf[row + xp]) * 0.25f32
+        }
+    }
+
+    for y in 0u64..height {
+        let ym = (if y > 0u64 { y - 1u64 } else { 0u64 }) * width
+        let y0 = y * width
+        let yp = (if y + 1u64 < height { y + 1u64 } else { height - 1u64 }) * width
+        for x in 0u64..width {
+            buf[y0 + x] = (tmp[ym + x] + tmp[y0 + x] * 2.0f32 + tmp[yp + x]) * 0.25f32
+        }
+    }
+}
+
+priv fn pack_tip_to_rgba(
+    scratch: TipScratch,
+    mut dst_rgba: [u8],
+    dst_stride_pixels: u64,
+    x0: u64,
+    y0: u64,
+) {
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    let fade_lut: [f64; 6] = [
+        smoothstep_f64(0.0, 5.0, 0.0),
+        smoothstep_f64(0.0, 5.0, 1.0),
+        smoothstep_f64(0.0, 5.0, 2.0),
+        smoothstep_f64(0.0, 5.0, 3.0),
+        smoothstep_f64(0.0, 5.0, 4.0),
+        1.0,
+    ]
+
+    for ty in 0u64..th {
+        let dst_row = (y0 + ty) * dst_stride_pixels + x0
+        let tip_row = ty * tw
+        let dist_y_other = th - 1u64 - ty
+        let dist_y = if ty < dist_y_other { ty } else { dist_y_other }
+
+        for tx in 0u64..tw {
+            let dist_x_other = tw - 1u64 - tx
+            let dist_x = if tx < dist_x_other { tx } else { dist_x_other }
+            let edge_dist = if dist_x < dist_y { dist_x } else { dist_y }
+            let border_fade = if edge_dist >= 5u64 { 1.0 } else { fade_lut[edge_dist] }
+
+            let ti = tip_row + tx
+            let g = clamp01(scratch.raw_a[ti].to_f64() * border_fade)
+            let h_scale = if g >= 0.99 { 1.0 } else { std.f64.min(1.0, g * 1.15) }
+            let r = clamp01(scratch.raw_h[ti].to_f64() * border_fade * h_scale)
+            let b = clamp01(scratch.raw_b[ti].to_f64())
+
+            let ai = (dst_row + tx) * 4u64
+            dst_rgba[ai] = to_byte(r)
+            dst_rgba[ai + 1u64] = to_byte(g)
+            dst_rgba[ai + 2u64] = to_byte(b)
+            dst_rgba[ai + 3u64] = 255u8
+        }
+    }
+}
+
+priv fn generate_tip_with_scratch(
+    brush_idx: u32,
+    seed: i32,
+    mut scratch: TipScratch,
+    mut dst_rgba: [u8],
+    dst_stride_pixels: u64,
+    x0: u64,
+    y0: u64,
+) {
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+    build_tip_buffers(brush_idx, seed, mut scratch)
+    blur_3x3_121_in_place(
+        mut scratch.raw_a.slice_mut(0u64, TIP_PIXEL_COUNT),
+        mut scratch.blur_tmp.slice_mut(0u64, TIP_PIXEL_COUNT),
+        tw,
+        th,
+    )
+    blur_3x3_121_in_place(
+        mut scratch.raw_h.slice_mut(0u64, TIP_PIXEL_COUNT),
+        mut scratch.blur_tmp.slice_mut(0u64, TIP_PIXEL_COUNT),
+        tw,
+        th,
+    )
+    pack_tip_to_rgba(scratch, mut dst_rgba, dst_stride_pixels, x0, y0)
+}
+
+pub fn generate_brush_tip_into(brush_idx: u32, mut tip_rgba: [u8]) {
+    if tip_rgba.len() < TIP_BYTE_COUNT {
+        return
+    }
+    let scratch = TipScratch.new()
+    generate_tip_with_scratch(
+        brush_idx,
+        DEFAULT_ATLAS_SEED,
+        mut scratch,
+        mut tip_rgba,
+        BRUSH_TIP_WIDTH.to_u64(),
+        0u64,
+        0u64,
+    )
+}
+
+pub fn generate_brush_atlas_into(mut atlas_rgba: [u8]) {
+    if atlas_rgba.len() < ATLAS_BYTE_LEN.to_u64() {
+        return
+    }
+    let scratch = TipScratch.new()
+    let aw: u64 = ATLAS_WIDTH.to_u64()
+    let tw: u64 = BRUSH_TIP_WIDTH.to_u64()
+    let th: u64 = BRUSH_TIP_HEIGHT.to_u64()
+
+    for brush_idx in 0u32..16u32 {
+        let col: u64 = (brush_idx % ATLAS_COLS).to_u64()
+        let row: u64 = (brush_idx / ATLAS_COLS).to_u64()
+        generate_tip_with_scratch(
+            brush_idx,
+            DEFAULT_ATLAS_SEED,
+            mut scratch,
+            mut atlas_rgba,
+            aw,
+            col * tw,
+            row * th,
+        )
+    }
+}
+
+pub fn generate_brush_atlas() -> Vec<u8> {
+    let len = ATLAS_BYTE_LEN.to_u64()
+    let atlas: Vec<u8> = Vec.filled(len, 0u8)
+    generate_brush_atlas_into(mut atlas.slice_mut(0u64, len))
+    atlas
+}
+
+pub fn generate_canvas_weave_into(mut weave_rgba: [u8], size: u32, seed: i32) {
+    if size == 0u32 {
+        return
+    }
+    let s: u64 = size.to_u64()
+    let needed = s * s * 4u64
+    if weave_rgba.len() < needed {
+        return
+    }
+
+    let size_f = s.to_f64()
+    let thread_pairs: i32 = 64i32
+    let thread_pairs_f = 64.0
+    let two_pi = std.f64.TAU
+
+    // Precompute column-only warp profiles and periodic angles
+    let warp_profile_arr: Vec<f64> = Vec.filled(s, 0.0)
+    let cos_wx_pi_arr: Vec<f64> = Vec.filled(s, 0.0)
+    let tx_arr: Vec<f64> = Vec.filled(s, 0.0)
+    let sin_tx_8_arr: Vec<f64> = Vec.filled(s, 0.0)
+
+    for x in 0u64..s {
+        let tx = x.to_f64() / size_f
+        let wx = tx * thread_pairs_f
+        let warp_idx = std.f64.floor(wx).to_i32() % thread_pairs
+        let warp_slub = 0.88 + 0.24 * hash1(warp_idx, seed + 53i32)
+        let wx_pi = wx * std.f64.PI
+        warp_profile_arr[x] = std.f64.pow(std.f64.abs(std.f64.sin(wx_pi)), 0.72) * warp_slub
+        cos_wx_pi_arr[x] = std.f64.cos(wx_pi)
+        tx_arr[x] = tx
+        sin_tx_8_arr[x] = std.f64.sin(tx * two_pi * 8.0)
+    }
+
+    for y in 0u64..s {
+        let ty = y.to_f64() / size_f
+        let wy = ty * thread_pairs_f
+        let weft_idx = std.f64.floor(wy).to_i32() % thread_pairs
+        let weft_slub = 0.88 + 0.24 * hash1(weft_idx, seed + 17i32)
+        let wy_pi = wy * std.f64.PI
+        let weft_profile = std.f64.pow(std.f64.abs(std.f64.sin(wy_pi)), 0.72) * weft_slub
+        let cos_wy_pi = std.f64.cos(wy_pi)
+        let cos_ty_9 = std.f64.cos(ty * two_pi * 9.0)
+        let ty_2 = ty * two_pi * 2.0 + 0.7
+        let ty_4 = -ty * two_pi * 4.0 + 1.9
+        let ty_6 = ty * two_pi * 6.0 + 3.1
+        let ty_13 = ty * two_pi * 13.0
+        let iy = y.to_i32()
+        let iy_half = (y >> 1u64).to_i32()
+        let row_off = y * s
+
+        for x in 0u64..s {
+            let tx = tx_arr[x]
+            let over_under = cos_wx_pi_arr[x] * cos_wy_pi
+
+            let warp_h = warp_profile_arr[x] * (0.56 + 0.34 * over_under)
+            let weft_h = weft_profile * (0.56 - 0.34 * over_under)
+            let base_weave = if warp_h > weft_h { warp_h } else { weft_h }
+
+            let macro_v = 0.5
+                + 0.22 * std.f64.sin(tx * two_pi * 3.0 + ty_2)
+                + 0.16 * std.f64.cos(tx * two_pi * 5.0 + ty_4)
+                + 0.12 * std.f64.sin(tx * two_pi * 7.0 + ty_6)
+
+            let ix = x.to_i32()
+            let ix_half = (x >> 1u64).to_i32()
+            let grain = hash2(ix, iy, seed + 101i32) * 0.55
+                + hash2(ix_half, iy_half, seed + 197i32) * 0.45
+
+            let paper = 0.5
+                + 0.24 * std.f64.sin(tx * two_pi * 11.0 + cos_ty_9)
+                + 0.18 * std.f64.cos(ty_13 - sin_tx_8_arr[x])
+                + 0.14 * (grain - 0.5)
+
+            let h = clamp01(base_weave * 0.76 + macro_v * 0.16 + grain * 0.08)
+            let idx = (row_off + x) * 4u64
+            weave_rgba[idx] = to_byte(h)
+            weave_rgba[idx + 1u64] = to_byte(grain)
+            weave_rgba[idx + 2u64] = to_byte(paper)
+            weave_rgba[idx + 3u64] = 255u8
+        }
+    }
+}
+
+pub fn generate_canvas_weave_default_into(mut weave_rgba: [u8]) {
+    generate_canvas_weave_into(mut weave_rgba, WEAVE_WIDTH, DEFAULT_WEAVE_SEED)
+}
+
+pub fn generate_canvas_weave() -> Vec<u8> {
+    let len = WEAVE_BYTE_LEN.to_u64()
+    let weave: Vec<u8> = Vec.filled(len, 0u8)
+    generate_canvas_weave_default_into(mut weave.slice_mut(0u64, len))
+    weave
+}

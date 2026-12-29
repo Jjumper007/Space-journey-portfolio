@@ -1,0 +1,448 @@
+namespace painted_ignition
+
+// Tests for Stroke Cloud data model, 13-bit flags, 6x2 strip mesh,
+// seeded scatter helpers, icosahedron subdivision, and tracer-bullet scene.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "stroke flags round-trip all 13 bits through f32" {
+    let f_all = StrokeFlags {
+        facing: STROKE_FACING_HALO,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_PULSE,
+        body: STROKE_BODY_GOLD_LEAF,
+        pop: true,
+        solid: true,
+        axial: true,
+        dome: true,
+        portal_clip: true,
+    }
+    let all_bits = pack_stroke_flags(f_all)
+    assert all_bits == 8191u32
+    let f32_bits = all_bits.to_f32()
+    let back_all = unpack_stroke_flags(f32_bits.to_u32())
+    assert back_all == f_all
+
+    let f_zero = StrokeFlags {}
+    assert pack_stroke_flags(f_zero) == 0u32
+    assert unpack_stroke_flags(0u32) == f_zero
+
+    // Verify each individual field & bit position independently
+    for facing in 0u32..4u32 {
+        let f = StrokeFlags { facing: facing }
+        let bits = pack_stroke_flags(f)
+        assert bits == facing
+        assert unpack_stroke_flags(bits.to_f32().to_u32()) == f
+    }
+
+    for motion in 0u32..4u32 {
+        let f = StrokeFlags { motion: motion }
+        let bits = pack_stroke_flags(f)
+        assert bits == (motion << 4u32)
+        assert unpack_stroke_flags(bits.to_f32().to_u32()) == f
+    }
+
+    for body in 0u32..4u32 {
+        let f = StrokeFlags { body: body }
+        let bits = pack_stroke_flags(f)
+        assert bits == (body << 6u32)
+        assert unpack_stroke_flags(bits.to_f32().to_u32()) == f
+    }
+
+    let combos = [
+        StrokeFlags { facing: STROKE_FACING_RIBBON, unlit: true, motion: STROKE_MOTION_WIND, body: STROKE_BODY_FOLIAGE, pop: true },
+        StrokeFlags { facing: STROKE_FACING_SURFACE, nofog: true, motion: STROKE_MOTION_SWIRL, body: STROKE_BODY_WATER, solid: true, portal_clip: true },
+        StrokeFlags { facing: STROKE_FACING_BILLBOARD, unlit: true, nofog: true, body: STROKE_BODY_GOLD_LEAF, axial: true, dome: true },
+        StrokeFlags { facing: STROKE_FACING_HALO, unlit: true, motion: STROKE_MOTION_PULSE, solid: true, dome: true, portal_clip: true },
+    ]
+    for f in combos {
+        let bits = pack_stroke_flags(f)
+        assert bits <= 8191u32
+        let round = unpack_stroke_flags(bits.to_f32().to_u32())
+        assert round == f
+    }
+}
+
+test "generate_stroke_strip_mesh_into produces 6x2 strip with 21 verts and 72 indices" {
+    let verts = Vec.filled<f32>(STRIP_VERTICES_FLOAT_LEN.to_u64(), -99.0)
+    let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 999u16)
+
+    generate_stroke_strip_mesh_into(mut verts.slice_mut(0u64, verts.len()), mut indices.slice_mut(0u64, indices.len()))
+
+    // 21 vertices: u in [0, 1], v in [-0.5, 0.5], z == 0, uv in [0, 1]^2
+    for i in 0u64..STRIP_VERTEX_COUNT.to_u64() {
+        let base = i * 5u64
+        let px = verts[base]
+        let py = verts[base + 1u64]
+        let pz = verts[base + 2u64]
+        let uv_u = verts[base + 3u64]
+        let uv_v = verts[base + 4u64]
+
+        assert px >= 0.0 && px <= 1.0
+        assert py >= -0.5 && py <= 0.5
+        assert pz == 0.0
+        assert approx_eq(uv_u, px, 1e-6)
+        assert approx_eq(uv_v, py + 0.5, 1e-6)
+        assert uv_v >= 0.0 && uv_v <= 1.0
+    }
+
+    // Corner checks: vertex 0 = (0, -0.5, 0, 0, 0), vertex 20 = (1, 0.5, 0, 1, 1)
+    assert approx_eq(verts[0u64], 0.0, 1e-6)
+    assert approx_eq(verts[1u64], -0.5, 1e-6)
+    assert approx_eq(verts[100u64], 1.0, 1e-6)
+    assert approx_eq(verts[101u64], 0.5, 1e-6)
+    assert approx_eq(verts[103u64], 1.0, 1e-6)
+    assert approx_eq(verts[104u64], 1.0, 1e-6)
+
+    // 72 valid indices < 21, first quad is (0, 1, 8, 0, 8, 7)
+    for k in 0u64..STRIP_INDEX_COUNT.to_u64() {
+        assert indices[k] < 21u16
+    }
+    assert indices[0u64] == 0u16
+    assert indices[1u64] == 1u16
+    assert indices[2u64] == 8u16
+    assert indices[3u64] == 0u16
+    assert indices[4u64] == 8u16
+    assert indices[5u64] == 7u16
+}
+
+test "sRGB linear color conversions and luminance" {
+    assert approx_eq(srgb_channel_to_linear(0.0), 0.0, 1e-6)
+    assert approx_eq(srgb_channel_to_linear(1.0), 1.0, 1e-6)
+    let mid_lin = srgb_channel_to_linear(0.5)
+    assert approx_eq(mid_lin, 0.21404114, 1e-4)
+    assert approx_eq(linear_channel_to_srgb(mid_lin), 0.5, 1e-4)
+
+    let low_lin = srgb_channel_to_linear(0.02)
+    assert approx_eq(low_lin, 0.02 / 12.92, 1e-6)
+    assert approx_eq(linear_channel_to_srgb(low_lin), 0.02, 1e-5)
+
+    let white = hex_to_linear_rgb(0xFF_FFFFu32, 0.0)
+    assert approx_eq(white.x, 1.0, 1e-5)
+    assert approx_eq(white.y, 1.0, 1e-5)
+    assert approx_eq(white.z, 1.0, 1e-5)
+
+    let shifted = hex_to_linear_rgb(0xFF_FFFFu32, -0.2)
+    assert approx_eq(shifted.x, 0.8, 1e-5)
+
+    let floor_shifted = hex_to_linear_rgb(0xFF_FFFFu32, -2.0)
+    assert approx_eq(floor_shifted.x, 0.05, 1e-5)
+
+    assert approx_eq(srgb_luminance_hex(0x00_0000u32), 0.0, 1e-6)
+    assert approx_eq(srgb_luminance_hex(0xFF_FFFFu32), 1.0, 1e-5)
+    assert approx_eq(srgb_luminance_hex(0xFF_0000u32), 0.2126, 1e-4)
+}
+
+test "StrokeBuffer packs 31 floats, normalizes, assigns surface pressure, bounds, and copies to slab" {
+    let buf = StrokeBuffer.with_capacity(8u32)
+    let empty_bs = bounding_sphere(buf)
+    assert approx_eq(empty_bs.radius, 1.0, 1e-6)
+
+    // Add surface stroke with unnormalized dir/normal, out-of-range brush, auto seed & auto pressure
+    add_stroke(mut buf, StrokeSpec {
+        pos: math.Vec3.new(2.0, -3.0, 4.0),
+        part_id: 0.5,
+        dir: math.Vec3.new(3.0, 4.0, 0.0),
+        len: 2.0,
+        normal: math.Vec3.new(0.0, 0.0, 5.0),
+        wid: 0.4,
+        color: math.Vec3.new(0.8, 0.4, 0.2),
+        emit: 0.25,
+        brush: 25u32, // clamped to 15
+        flags: StrokeFlags { facing: STROKE_FACING_SURFACE, solid: true, portal_clip: true },
+        delay: 0.12,
+        grow: 0.22,
+        ao: 0.9,
+        layer_pass: 1.0,
+        bend: 0.15,
+        lift: 0.05,
+        sway: 0.3,
+        aux: 1.2,
+        kappa_along: 0.1,
+        kappa_across: -0.2,
+        sun_vis: 1.5, // clamped to 1.0
+    })
+
+    assert buf.count == 1u32
+    assert buf.data.len() == STROKE_FLOATS.to_u64()
+
+    // Verify 31-float layout
+    assert approx_eq(buf.data[0u64], 2.0, 1e-6)
+    assert approx_eq(buf.data[1u64], -3.0, 1e-6)
+    assert approx_eq(buf.data[2u64], 4.0, 1e-6)
+    assert approx_eq(buf.data[3u64], 0.5, 1e-6)
+    // dir normalized (0.6, 0.8, 0.0)
+    assert approx_eq(buf.data[4u64], 0.6, 1e-5)
+    assert approx_eq(buf.data[5u64], 0.8, 1e-5)
+    assert approx_eq(buf.data[6u64], 0.0, 1e-5)
+    assert approx_eq(buf.data[7u64], 2.0, 1e-5)
+    // normal normalized (0, 0, 1)
+    assert approx_eq(buf.data[8u64], 0.0, 1e-5)
+    assert approx_eq(buf.data[9u64], 0.0, 1e-5)
+    assert approx_eq(buf.data[10u64], 1.0, 1e-5)
+    assert approx_eq(buf.data[11u64], 0.4, 1e-5)
+    // color + emit
+    assert approx_eq(buf.data[12u64], 0.8, 1e-5)
+    assert approx_eq(buf.data[15u64], 0.25, 1e-5)
+    // style: seed=0.0, brush=15.0, monotonic surface pressure > 0.02, flags
+    assert approx_eq(buf.data[16u64], 0.0, 1e-5)
+    assert approx_eq(buf.data[17u64], 15.0, 1e-5)
+    assert buf.data[18u64] >= 0.02
+    let expected_flags = pack_stroke_flags(StrokeFlags { facing: STROKE_FACING_SURFACE, solid: true, portal_clip: true })
+    assert buf.data[19u64].to_u32() == expected_flags
+    // curvature + clamped sun_vis
+    assert approx_eq(buf.data[28u64], 0.1, 1e-5)
+    assert approx_eq(buf.data[29u64], -0.2, 1e-5)
+    assert approx_eq(buf.data[30u64], 1.0, 1e-5)
+
+    // Add a layered stroke (under + main + top = 3 strokes) with monotonic pressure
+    add_layered_stroke(mut buf, StrokeSpec {
+        pos: math.Vec3.new(-4.0, 5.0, -2.0),
+        len: 1.0,
+        wid: 0.3,
+        flags: StrokeFlags { facing: STROKE_FACING_SURFACE },
+    }, LayeredStrokeOptions { under: true, top: true })
+    assert buf.count == 4u32
+
+    let p_under = buf.data[1u64 * 31u64 + 18u64]
+    let p_main = buf.data[2u64 * 31u64 + 18u64]
+    let p_top = buf.data[3u64 * 31u64 + 18u64]
+    assert p_under < p_main && p_main < p_top
+
+    // Add a halo ring (6 dashes)
+    add_halo_ring(mut buf, HaloRingSpec {
+        center: math.Vec3.new(0.0, 1.0, 0.0),
+        radius: 3.0,
+        count: 6u32,
+    })
+    assert buf.count == 10u32
+
+    // Bounding sphere encloses all stroke anchors
+    let bs = bounding_sphere(buf)
+    assert bs.radius > 6.0
+    for i in 0u64..buf.count.to_u64() {
+        let p = math.Vec3.new(buf.data[i * 31u64], buf.data[i * 31u64 + 1u64], buf.data[i * 31u64 + 2u64])
+        assert p.distance(bs.center) <= bs.radius
+    }
+
+    // Copy into slab at offset 2
+    let slab = Vec.filled<f32>(15u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let copied = copy_into_slab(buf, mut slab.slice_mut(0u64, slab.len()), 2u32)
+    assert copied == 10u32
+    assert approx_eq(slab[2u64 * 31u64], 2.0, 1e-6)
+    assert approx_eq(slab[2u64 * 31u64 + 1u64], -3.0, 1e-6)
+    assert approx_eq(slab[2u64 * 31u64 + 2u64], 4.0, 1e-6)
+}
+
+test "SeededRng is deterministic and bounded in [0, 1)" {
+    let r1 = SeededRng.new(1337u32)
+    let r2 = SeededRng.new(1337u32)
+    let items = [10u32, 20u32, 30u32, 40u32]
+
+    for _ in 0u32..128u32 {
+        let a = next_f32(mut r1)
+        let b = next_f32(mut r2)
+        assert a == b
+        assert a >= 0.0 && a < 1.0
+
+        let ra = range(mut r1, -5.0, 7.5)
+        let rb = range(mut r2, -5.0, 7.5)
+        assert ra == rb
+        assert ra >= -5.0 && ra <= 7.5
+
+        let pa = pick_u32(mut r1, items)
+        let pb = pick_u32(mut r2, items)
+        assert pa == pb
+        assert pa == 10u32 || pa == 20u32 || pa == 30u32 || pa == 40u32
+    }
+}
+
+test "build_icosahedron_mesh produces expected topology and unit normals" {
+    let m0 = build_icosahedron_mesh(0u32)
+    assert m0.positions.len() == 12u64
+    assert m0.indices.len() == 60u64
+
+    let m1 = build_icosahedron_mesh(1u32)
+    assert m1.positions.len() == 42u64
+    assert m1.indices.len() == 240u64
+
+    let m2 = build_icosahedron_mesh(2u32)
+    assert m2.positions.len() == 162u64
+    assert m2.indices.len() == 960u64
+
+    for i in 0u64..m2.positions.len() {
+        assert approx_eq(m2.positions[i].length(), 1.0, 1e-4)
+        assert approx_eq(m2.normals[i].length(), 1.0, 1e-4)
+        assert m2.positions[i].dot(m2.normals[i]) > 0.99
+    }
+
+    recompute_vertex_normals(mut m1)
+    for i in 0u64..m1.normals.len() {
+        assert approx_eq(m1.normals[i].length(), 1.0, 1e-4)
+        assert m1.positions[i].dot(m1.normals[i]) > 0.98
+    }
+}
+
+test "scatter helpers and build_tracer_bullet_scene are deterministic and finite" {
+    let (op1, add1) = build_tracer_bullet_scene()
+    let (op2, add2) = build_tracer_bullet_scene()
+
+    assert op1.count > 500u32
+    assert add1.count > 100u32
+    assert (op1.count + add1.count) >= 700u32
+    assert (op1.count + add1.count) <= MAX_STROKES
+
+    assert op1.count == op2.count
+    assert add1.count == add2.count
+    assert op1.data.len() == op1.count.to_u64() * STROKE_FLOATS.to_u64()
+    assert add1.data.len() == add1.count.to_u64() * STROKE_FLOATS.to_u64()
+
+    for i in 0u64..op1.data.len() {
+        assert std.f32.is_finite(op1.data[i])
+        assert op1.data[i] == op2.data[i]
+    }
+    for i in 0u64..add1.data.len() {
+        assert std.f32.is_finite(add1.data[i])
+        assert add1.data[i] == add2.data[i]
+    }
+
+    // Smoke-test scatter_dome_strokes and scatter_sphere_strokes determinism
+    let dome_solid = StrokeBuffer.with_capacity(128u32)
+    let dome_add = StrokeBuffer.with_capacity(128u32)
+    scatter_dome_strokes(mut dome_solid, mut dome_add, DomeScatterOptions {
+        sky_count: 24u32,
+        nebula_count: 12u32,
+        star_count: 10u32,
+        halo_star_count: 3u32,
+    })
+    assert dome_solid.count > 24u32
+    assert dome_add.count > 10u32
+
+    let sphere_buf = StrokeBuffer.with_capacity(64u32)
+    let sphere_pal = [0x23273Bu32, 0x8F3D28u32, 0xD97336u32, 0xF2B872u32]
+    scatter_sphere_strokes(mut sphere_buf, sphere_pal, SphereScatterOptions {
+        radius: 10.0,
+        count: 36u32,
+    })
+    assert sphere_buf.count >= 36u32
+    for i in 0u64..sphere_buf.data.len() {
+        assert std.f32.is_finite(sphere_buf.data[i])
+    }
+}
+
+test "StrokeBuffer sanitizes degenerate inputs and clamps copy_into_slab" {
+    let buf = StrokeBuffer.new()
+    add_stroke(mut buf, StrokeSpec {
+        pos: math.Vec3.new(1.0, 2.0, 3.0),
+        dir: math.Vec3.ZERO,
+        normal: math.Vec3.ZERO,
+        len: 0.0,
+        wid: 0.0,
+        grow: 0.0,
+        flags: StrokeFlags { facing: STROKE_FACING_RIBBON },
+    })
+    assert buf.count == 1u32
+    // Fallback dir = (1, 0, 0), normal = (0, 1, 0)
+    assert approx_eq(buf.data[4u64], 1.0, 1e-6)
+    assert approx_eq(buf.data[5u64], 0.0, 1e-6)
+    assert approx_eq(buf.data[6u64], 0.0, 1e-6)
+    assert approx_eq(buf.data[7u64], 0.01, 1e-6)
+    assert approx_eq(buf.data[8u64], 0.0, 1e-6)
+    assert approx_eq(buf.data[9u64], 1.0, 1e-6)
+    assert approx_eq(buf.data[10u64], 0.0, 1e-6)
+    assert approx_eq(buf.data[11u64], 0.005, 1e-6)
+    // Ribbon auto-pressure is 0.0, grow clamped to 0.02
+    assert approx_eq(buf.data[18u64], 0.0, 1e-6)
+    assert approx_eq(buf.data[21u64], 0.02, 1e-6)
+
+    // Partial copy when slab is tight, and 0 when start is past end
+    add_stroke(mut buf, StrokeSpec { pos: math.Vec3.new(4.0, 5.0, 6.0) })
+    add_stroke(mut buf, StrokeSpec { pos: math.Vec3.new(7.0, 8.0, 9.0) })
+    let tight = Vec.filled<f32>(3u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let copied = copy_into_slab(buf, mut tight.slice_mut(0u64, tight.len()), 1u32)
+    assert copied == 2u32
+    let copied_oob = copy_into_slab(buf, mut tight.slice_mut(0u64, tight.len()), 5u32)
+    assert copied_oob == 0u32
+}
+
+test "scatter_surface_strokes estimates unit sphere curvature and applies Mat4 transform" {
+    let sphere_mesh = build_icosahedron_mesh(2u32)
+    let xform = math.Mat4.from_translation(math.Vec3.new(10.0, -5.0, 2.0))
+    let pal = [0x88_4422u32, 0xCC_7744u32]
+    let buf = StrokeBuffer.with_capacity(64u32)
+
+    scatter_surface_strokes(mut buf, sphere_mesh, pal, SurfaceScatterOptions {
+        count: 48u32,
+        seed: 777u32,
+        under_pass: false,
+        top_pass: false,
+        transform: .Some(xform),
+        flow_mode: FLOW_CONTOUR,
+        bounce_dir: math.Vec3.NEG_Y,
+        bounce_color_hex: 0x22_4488u32,
+        bounce_strength: 0.3,
+    })
+
+    assert buf.count == 48u32
+    let center = math.Vec3.new(10.0, -5.0, 2.0)
+    let sum_k: f32 = 0.0
+    for i in 0u64..buf.count.to_u64() {
+        let base = i * STROKE_FLOATS.to_u64()
+        let p = math.Vec3.new(buf.data[base], buf.data[base + 1u64], buf.data[base + 2u64])
+        let dist = p.distance(center)
+        assert dist > 0.85 && dist < 1.05
+        let ka = buf.data[base + 28u64]
+        let kc = buf.data[base + 29u64]
+        assert ka > 0.4 && ka < 1.6
+        assert kc > 0.4 && kc < 1.6
+        sum_k += ka
+    }
+    let avg_k = sum_k / buf.count.to_f32()
+    assert avg_k > 0.7 && avg_k < 1.3
+}
+
+test "scatter_curve_strokes and scatter_ring_strokes preserve part_id ramp and gold_leaf flags" {
+    let pts = [
+        math.Vec3.new(0.0, 0.0, 0.0),
+        math.Vec3.new(2.0, 1.5, 0.0),
+        math.Vec3.new(5.0, 0.5, 2.0),
+        math.Vec3.new(8.0, 2.0, 1.0),
+    ]
+    let pal = [0xFF_AA44u32, 0xFF_6622u32]
+    let cbuf = StrokeBuffer.with_capacity(32u32)
+    scatter_curve_strokes(mut cbuf, pts, pal, CurveScatterOptions {
+        count: 20u32,
+        seed: 91u32,
+        part_u_min: 0.2,
+        part_u_max: 0.8,
+        catmull_rom: true,
+    })
+    assert cbuf.count == 20u32
+    let prev_part: f32 = 0.0
+    for i in 0u64..cbuf.count.to_u64() {
+        let base = i * STROKE_FLOATS.to_u64()
+        let part_id = cbuf.data[base + 3u64]
+        assert part_id >= 0.2 && part_id <= 0.8
+        assert part_id >= prev_part
+        prev_part = part_id
+    }
+
+    let rbuf = StrokeBuffer.with_capacity(32u32)
+    scatter_ring_strokes(mut rbuf, pal, RingScatterOptions {
+        inner_radius: 4.0,
+        outer_radius: 6.0,
+        count: 16u32,
+        seed: 99u32,
+        gold_chance: 1.0,
+        spiral_pitch: 0.1,
+    })
+    assert rbuf.count == 16u32
+    for i in 0u64..rbuf.count.to_u64() {
+        let base = i * STROKE_FLOATS.to_u64()
+        let flags = unpack_stroke_flags(rbuf.data[base + 19u64].to_u32())
+        assert flags.body == STROKE_BODY_GOLD_LEAF
+    }
+}

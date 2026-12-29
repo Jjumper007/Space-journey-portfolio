@@ -1,0 +1,437 @@
+namespace painted_ignition
+
+priv fn ps_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn assert_all_params_finite(p: PaintStyleParams) {
+    assert(std.f32.is_finite(p.height))
+    assert(std.f32.is_finite(p.relief))
+    assert(std.f32.is_finite(p.micro))
+    assert(std.f32.is_finite(p.gloss))
+    assert(std.f32.is_finite(p.two_tone))
+    assert(std.f32.is_finite(p.streak))
+    assert(std.f32.is_finite(p.wash))
+    assert(std.f32.is_finite(p.knife_bias))
+    assert(std.f32.is_finite(p.swirl_amp))
+    assert(std.f32.is_finite(p.gold_boost))
+    assert(std.f32.is_finite(p.dab_scale))
+    assert(std.f32.is_finite(p.ink_line))
+    assert(std.f32.is_finite(p.canvas_r))
+    assert(std.f32.is_finite(p.canvas_g))
+    assert(std.f32.is_finite(p.canvas_b))
+    assert(std.f32.is_finite(p.weave_strength))
+    assert(std.f32.is_finite(p.weave_scale))
+    assert(std.f32.is_finite(p.impasto_relief))
+    assert(std.f32.is_finite(p.crevice_ao))
+    assert(std.f32.is_finite(p.composite_gloss))
+    assert(std.f32.is_finite(p.bloom_strength))
+    assert(std.f32.is_finite(p.ray_strength))
+    assert(std.f32.is_finite(p.contour_strength))
+    assert(std.f32.is_finite(p.saturation))
+    assert(std.f32.is_finite(p.exposure))
+    assert(std.f32.is_finite(p.warm_paper))
+}
+
+priv fn assert_between_monotonic(prev: f32, cur: f32, target: f32) {
+    let eps: f32 = 0.0001
+    if target >= prev {
+        assert(cur >= prev - eps)
+        assert(cur <= target + eps)
+    } else {
+        assert(cur <= prev + eps)
+        assert(cur >= target - eps)
+    }
+}
+
+priv fn assert_params_equal(a: PaintStyleParams, b: PaintStyleParams, eps: f32) {
+    assert(ps_approx_eq(a.height, b.height, eps))
+    assert(ps_approx_eq(a.relief, b.relief, eps))
+    assert(ps_approx_eq(a.micro, b.micro, eps))
+    assert(ps_approx_eq(a.gloss, b.gloss, eps))
+    assert(ps_approx_eq(a.two_tone, b.two_tone, eps))
+    assert(ps_approx_eq(a.streak, b.streak, eps))
+    assert(ps_approx_eq(a.wash, b.wash, eps))
+    assert(ps_approx_eq(a.knife_bias, b.knife_bias, eps))
+    assert(ps_approx_eq(a.swirl_amp, b.swirl_amp, eps))
+    assert(ps_approx_eq(a.gold_boost, b.gold_boost, eps))
+    assert(ps_approx_eq(a.dab_scale, b.dab_scale, eps))
+    assert(ps_approx_eq(a.ink_line, b.ink_line, eps))
+    assert(ps_approx_eq(a.canvas_r, b.canvas_r, eps))
+    assert(ps_approx_eq(a.canvas_g, b.canvas_g, eps))
+    assert(ps_approx_eq(a.canvas_b, b.canvas_b, eps))
+    assert(ps_approx_eq(a.weave_strength, b.weave_strength, eps))
+    assert(ps_approx_eq(a.weave_scale, b.weave_scale, eps))
+    assert(ps_approx_eq(a.impasto_relief, b.impasto_relief, eps))
+    assert(ps_approx_eq(a.crevice_ao, b.crevice_ao, eps))
+    assert(ps_approx_eq(a.composite_gloss, b.composite_gloss, eps))
+    assert(ps_approx_eq(a.bloom_strength, b.bloom_strength, eps))
+    assert(ps_approx_eq(a.ray_strength, b.ray_strength, eps))
+    assert(ps_approx_eq(a.contour_strength, b.contour_strength, eps))
+    assert(ps_approx_eq(a.saturation, b.saturation, eps))
+    assert(ps_approx_eq(a.exposure, b.exposure, eps))
+    assert(ps_approx_eq(a.warm_paper, b.warm_paper, eps))
+}
+
+priv fn build_view_proj(cam_pos: math.Vec3, look_target: math.Vec3) -> math.Mat4 {
+    let view = math.Mat4.look_at_rh(cam_pos, look_target, math.Vec3.Y)
+    let proj = math.Mat4.perspective_rh_no(0.9599311, 16.0 / 9.0, 0.1, 1000.0)
+    proj.mul(view)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_100_style_frames_zero_alloc() -> FramePlan {
+    let rt = PaintStyleRuntime.new()
+    let plan = FramePlan {}
+    plan.composite_style[14] = 0.42
+    plan.composite_style[15] = -0.18
+    let sun_dir = math.Vec3.new(-0.42, 0.72, -0.55)
+    let sun_col = math.Vec3.new(1.0, 0.88, 0.72)
+
+    for frame in 0u32..100u32 {
+        let key_action: u32 = if frame % 15u32 == 0u32 {
+            KEY_ACTION_NEXT_STYLE
+        } else {
+            KEY_ACTION_NONE
+        }
+        step_paint_style(mut rt, key_action, 0.0166667, false)
+
+        let cam_z: f32 = 24.0 - frame.to_f32() * 0.35
+        let cam_pos = math.Vec3.new(0.0, 0.0, cam_z)
+        let cam_fwd = math.Vec3.NEG_Z
+        let vp = build_view_proj(cam_pos, cam_pos.add(cam_fwd))
+        let iris: f32 = std.f32.clamp(frame.to_f32() / 80.0, 0.0, 1.0)
+        let shafts = compute_light_shaft_projection(cam_pos, cam_fwd, vp, sun_dir, sun_col, iris)
+        write_paint_style_and_post_fx_to_plan(rt, shafts, true, true, mut plan)
+    }
+
+    plan
+}
+
+test "all five paint style presets satisfy canonical invariants" {
+    assert(PAINT_STYLE_COUNT == 5u32)
+
+    for id in 0u32..PAINT_STYLE_COUNT {
+        let p = paint_style_preset(id)
+        assert_all_params_finite(p)
+        assert(p.exposure > 0.0)
+        assert(p.saturation > 0.0)
+        assert(p.dab_scale > 0.0)
+        assert(p.weave_scale > 0.0)
+
+        if id == PAINT_STYLE_WATERCOLOUR {
+            assert(p.warm_paper > 0.5)
+            assert(ps_approx_eq(p.warm_paper, 1.0, 0.0001))
+            assert(ps_approx_eq(p.wash, 1.0, 0.0001))
+        } else {
+            assert(p.warm_paper == 0.0)
+            assert(p.wash == 0.0)
+        }
+    }
+
+    let impasto = paint_style_preset(PAINT_STYLE_IMPASTO)
+    let swirl = paint_style_preset(PAINT_STYLE_SWIRL)
+    let knife = paint_style_preset(PAINT_STYLE_PALETTE_KNIFE)
+    let water = paint_style_preset(PAINT_STYLE_WATERCOLOUR)
+    let gold = paint_style_preset(PAINT_STYLE_GOLD_LEAF)
+
+    assert(ps_approx_eq(knife.knife_bias, 1.0, 0.0001))
+    assert(gold.gold_boost > 0.8)
+    assert(ps_approx_eq(gold.gold_boost, 1.0, 0.0001))
+    assert(swirl.swirl_amp > 0.7)
+    assert(ps_approx_eq(swirl.swirl_amp, 0.85, 0.0001))
+    assert(ps_approx_eq(water.exposure, 1.10, 0.0001))
+
+    // Out-of-range style ID falls back cleanly to Impasto
+    let fallback = paint_style_preset(99u32)
+    assert_params_equal(fallback, impasto, 0.00001)
+
+    // Impasto defaults align with FramePlan defaults
+    let def_plan = FramePlan {}
+    assert(ps_approx_eq(impasto.height, def_plan.stroke_style[0], 0.0001))
+    assert(ps_approx_eq(impasto.exposure, def_plan.composite_style[12], 0.0001))
+    assert(ps_approx_eq(impasto.warm_paper, def_plan.composite_style[13], 0.0001))
+}
+
+test "keyboard actions cycle with P and jump directly with keys 1 through 5" {
+    let rt = PaintStyleRuntime.new()
+    assert(rt.active_style_id == PAINT_STYLE_IMPASTO)
+    assert(ps_approx_eq(rt.blend_progress, 1.0, 0.0001))
+
+    // P cycles 0 -> 1 -> 2 -> 3 -> 4 -> 0
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NEXT_STYLE)
+    assert(rt.active_style_id == PAINT_STYLE_SWIRL)
+    assert(rt.blend_progress == 0.0)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NEXT_STYLE)
+    assert(rt.active_style_id == PAINT_STYLE_PALETTE_KNIFE)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NEXT_STYLE)
+    assert(rt.active_style_id == PAINT_STYLE_WATERCOLOUR)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NEXT_STYLE)
+    assert(rt.active_style_id == PAINT_STYLE_GOLD_LEAF)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NEXT_STYLE)
+    assert(rt.active_style_id == PAINT_STYLE_IMPASTO)
+
+    // Direct selection keys 1..5 select 0..4
+    apply_paint_style_key_action(mut rt, KEY_ACTION_STYLE_4)
+    assert(rt.active_style_id == PAINT_STYLE_WATERCOLOUR)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_STYLE_2)
+    assert(rt.active_style_id == PAINT_STYLE_SWIRL)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_STYLE_5)
+    assert(rt.active_style_id == PAINT_STYLE_GOLD_LEAF)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_STYLE_3)
+    assert(rt.active_style_id == PAINT_STYLE_PALETTE_KNIFE)
+
+    apply_paint_style_key_action(mut rt, KEY_ACTION_STYLE_1)
+    assert(rt.active_style_id == PAINT_STYLE_IMPASTO)
+
+    // None and invalid actions are no-ops
+    rt.blend_progress = 0.75
+    apply_paint_style_key_action(mut rt, KEY_ACTION_NONE)
+    assert(rt.active_style_id == PAINT_STYLE_IMPASTO)
+    assert(ps_approx_eq(rt.blend_progress, 0.75, 0.0001))
+
+    apply_paint_style_key_action(mut rt, 42u32)
+    assert(rt.active_style_id == PAINT_STYLE_IMPASTO)
+    assert(ps_approx_eq(rt.blend_progress, 0.75, 0.0001))
+}
+
+test "smooth style interpolation stays monotonically bounded and converges to target" {
+    let rt = PaintStyleRuntime.new()
+    let target = paint_style_preset(PAINT_STYLE_WATERCOLOUR)
+
+    // Trigger transition to Watercolour on first frame
+    let prev = rt.current
+    step_paint_style(mut rt, KEY_ACTION_STYLE_4, 0.0166667, false)
+    assert(rt.active_style_id == PAINT_STYLE_WATERCOLOUR)
+    assert(rt.blend_progress > 0.0 && rt.blend_progress < 1.0)
+
+    assert_between_monotonic(prev.height, rt.current.height, target.height)
+    assert_between_monotonic(prev.wash, rt.current.wash, target.wash)
+    assert_between_monotonic(prev.warm_paper, rt.current.warm_paper, target.warm_paper)
+    assert_between_monotonic(prev.exposure, rt.current.exposure, target.exposure)
+    assert_between_monotonic(prev.canvas_r, rt.current.canvas_r, target.canvas_r)
+
+    // Step across intermediate frames checking monotonicity every frame
+    for _ in 0u32..30u32 {
+        let before = rt.current
+        let before_blend = rt.blend_progress
+        step_paint_style(mut rt, KEY_ACTION_NONE, 0.0166667, false)
+        assert(rt.blend_progress >= before_blend)
+        assert_between_monotonic(before.height, rt.current.height, target.height)
+        assert_between_monotonic(before.relief, rt.current.relief, target.relief)
+        assert_between_monotonic(before.wash, rt.current.wash, target.wash)
+        assert_between_monotonic(before.warm_paper, rt.current.warm_paper, target.warm_paper)
+        assert_between_monotonic(before.impasto_relief, rt.current.impasto_relief, target.impasto_relief)
+        assert_between_monotonic(before.bloom_strength, rt.current.bloom_strength, target.bloom_strength)
+        assert_between_monotonic(before.contour_strength, rt.current.contour_strength, target.contour_strength)
+    }
+
+    // Converges cleanly to exact target preset after enough frames
+    for _ in 0u32..240u32 {
+        step_paint_style(mut rt, KEY_ACTION_NONE, 0.0166667, false)
+    }
+    assert_params_equal(rt.current, target, 0.00001)
+    assert(ps_approx_eq(rt.blend_progress, 1.0, 0.0001))
+
+    // Reduced motion snaps immediately in one frame
+    let gold = paint_style_preset(PAINT_STYLE_GOLD_LEAF)
+    step_paint_style(mut rt, KEY_ACTION_STYLE_5, 0.0166667, true)
+    assert(rt.active_style_id == PAINT_STYLE_GOLD_LEAF)
+    assert_params_equal(rt.current, gold, 0.00001)
+    assert(ps_approx_eq(rt.blend_progress, 1.0, 0.0001))
+
+    // Zero or negative dt leaves parameters unchanged and finite
+    let before_noop = rt.current
+    step_paint_style(mut rt, KEY_ACTION_STYLE_2, 0.0, false)
+    assert(rt.active_style_id == PAINT_STYLE_SWIRL)
+    assert_params_equal(rt.current, before_noop, 0.00001)
+    step_paint_style(mut rt, KEY_ACTION_NONE, -0.5, false)
+    assert_params_equal(rt.current, before_noop, 0.00001)
+    assert_all_params_finite(rt.current)
+}
+
+test "light shaft projection centers on entry portal core and attenuates behind or offscreen" {
+    let cam_pos = math.Vec3.new(0.0, 0.0, 24.0)
+    let sun_dir = math.Vec3.new(-0.42, 0.72, -0.55)
+    let sun_col = math.Vec3.new(0.95, 0.85, 0.70)
+
+    // Looking straight at [0, 0, 0] along -Z
+    let vp_center = build_view_proj(cam_pos, math.Vec3.ZERO)
+    let center_closed = compute_light_shaft_projection(cam_pos, math.Vec3.NEG_Z, vp_center, sun_dir, sun_col, 0.0)
+    let center = compute_light_shaft_projection(cam_pos, math.Vec3.NEG_Z, vp_center, sun_dir, sun_col, 0.5)
+    let center_open = compute_light_shaft_projection(cam_pos, math.Vec3.NEG_Z, vp_center, sun_dir, sun_col, 1.0)
+    assert(ps_approx_eq(center.screen_uv_x, 0.5, 0.001))
+    assert(ps_approx_eq(center.screen_uv_y, 0.5, 0.001))
+    assert(center_closed.ray_active > 0.5)
+    assert(center_open.ray_active > center.ray_active)
+    assert(center.ray_active > center_closed.ray_active)
+    assert(center_open.ray_active <= 1.0)
+    assert(center.ray_color_r > center.ray_color_g)
+    assert(center.ray_color_g > center.ray_color_b)
+    assert(center_open.ray_color_g > center_closed.ray_color_g)
+
+    // Turning 180 degrees away (+Z) attenuates cleanly to 0.0
+    let vp_back = build_view_proj(cam_pos, math.Vec3.new(0.0, 0.0, 48.0))
+    let behind = compute_light_shaft_projection(cam_pos, math.Vec3.Z, vp_back, sun_dir, sun_col, 0.5)
+    assert(behind.ray_active == 0.0)
+    assert(behind.screen_uv_x >= 0.0 && behind.screen_uv_x <= 1.0)
+    assert(behind.screen_uv_y >= 0.0 && behind.screen_uv_y <= 1.0)
+
+    // Aiming far off-screen (75 deg yaw) attenuates cleanly to 0.0
+    let far_fwd = math.Vec3.new(0.9659, 0.0, -0.2588).normalize_or_zero()
+    let vp_far = build_view_proj(cam_pos, cam_pos.add(far_fwd))
+    let offscreen = compute_light_shaft_projection(cam_pos, far_fwd, vp_far, sun_dir, sun_col, 0.5)
+    assert(offscreen.ray_active == 0.0)
+
+    // Aiming moderately off-screen (just past |ndc_x| > 1.0) yields partial attenuation
+    let edge_fwd = math.Vec3.new(0.755, 0.0, -0.656).normalize_or_zero()
+    let vp_edge = build_view_proj(cam_pos, cam_pos.add(edge_fwd))
+    let partial = compute_light_shaft_projection(cam_pos, edge_fwd, vp_edge, sun_dir, sun_col, 0.5)
+    assert(partial.ray_active > 0.0)
+    assert(partial.ray_active < center.ray_active)
+}
+
+test "light shaft projection transitions smoothly from portal core to inner sun across z <= 2.0" {
+    let sun_dir = math.Vec3.new(-0.42, 0.72, -0.55).normalize_or_zero()
+    let sun_col = math.Vec3.new(0.45, 0.78, 1.0)
+
+    // Outside portal (z > 2.0): anchored to [0, 0, 0], fiery warm ray color
+    let cam_out = math.Vec3.new(0.0, 0.0, 12.0)
+    let vp_out = build_view_proj(cam_out, math.Vec3.ZERO)
+    let proj_out = compute_light_shaft_projection(cam_out, math.Vec3.NEG_Z, vp_out, sun_dir, sun_col, 0.8)
+    assert(ps_approx_eq(proj_out.screen_uv_x, 0.5, 0.001))
+    assert(ps_approx_eq(proj_out.screen_uv_y, 0.5, 0.001))
+    assert(proj_out.ray_active > 0.5)
+    assert(proj_out.ray_color_r > proj_out.ray_color_b)
+
+    // Deep inside (z <= -4.0): anchored to cam_pos + sun_dir * 600.0, sun color
+    let cam_in = math.Vec3.new(0.0, 0.0, -6.0)
+    let vp_in = build_view_proj(cam_in, cam_in.add(sun_dir))
+    let proj_in = compute_light_shaft_projection(cam_in, sun_dir, vp_in, sun_dir, sun_col, 1.0)
+    assert(ps_approx_eq(proj_in.screen_uv_x, 0.5, 0.001))
+    assert(ps_approx_eq(proj_in.screen_uv_y, 0.5, 0.001))
+    assert(proj_in.ray_active > 0.9)
+    assert(ps_approx_eq(proj_in.ray_color_r, sun_col.x, 0.01))
+    assert(ps_approx_eq(proj_in.ray_color_g, sun_col.y, 0.01))
+    assert(ps_approx_eq(proj_in.ray_color_b, sun_col.z, 0.01))
+
+    // Mid-crossing (z = -1.0): color smoothly blends between fiery portal and inner sun
+    let cam_mid = math.Vec3.new(0.0, 0.0, -1.0)
+    let vp_mid = build_view_proj(cam_mid, cam_mid.add(sun_dir))
+    let proj_mid = compute_light_shaft_projection(cam_mid, sun_dir, vp_mid, sun_dir, sun_col, 0.8)
+    assert(proj_mid.ray_color_b > proj_out.ray_color_b)
+    assert(proj_mid.ray_color_b < proj_in.ray_color_b)
+    assert(proj_mid.ray_color_r < proj_out.ray_color_r)
+    assert(proj_mid.ray_color_r > proj_in.ray_color_r)
+
+    // Continuity across z = 2.0 threshold (no jump between z = 2.01, 2.0, and 1.99)
+    let cam_pre = math.Vec3.new(0.0, 0.0, 2.01)
+    let cam_at = math.Vec3.new(0.0, 0.0, 2.0)
+    let cam_post = math.Vec3.new(0.0, 0.0, 1.99)
+    let p_pre = compute_light_shaft_projection(cam_pre, math.Vec3.NEG_Z, build_view_proj(cam_pre, math.Vec3.ZERO), sun_dir, sun_col, 0.9)
+    let p_at = compute_light_shaft_projection(cam_at, math.Vec3.NEG_Z, build_view_proj(cam_at, math.Vec3.ZERO), sun_dir, sun_col, 0.9)
+    let p_post = compute_light_shaft_projection(cam_post, math.Vec3.NEG_Z, build_view_proj(cam_post, math.Vec3.ZERO), sun_dir, sun_col, 0.9)
+    assert(ps_approx_eq(p_pre.screen_uv_x, p_at.screen_uv_x, 0.01))
+    assert(ps_approx_eq(p_at.screen_uv_x, p_post.screen_uv_x, 0.01))
+    assert(ps_approx_eq(p_pre.ray_active, p_at.ray_active, 0.01))
+    assert(ps_approx_eq(p_at.ray_active, p_post.ray_active, 0.01))
+}
+
+test "inner origins forward camera sees visible crepuscular shafts from canonical sun direction" {
+    let origins_sun_dir = math.Vec3.new(-0.48, 0.62, -0.62).normalize_or_zero()
+    let origins_ray_col = math.Vec3.new(1.0, 0.68, 0.38)
+
+    // Forward-looking camera at z = -12.0 (inside Entry Portal approaching Origins)
+    let cam_pos = math.Vec3.new(0.0, 1.1, -12.0)
+    let cam_fwd = math.Vec3.NEG_Z
+    let vp = build_view_proj(cam_pos, cam_pos.add(cam_fwd))
+    let proj = compute_light_shaft_projection(cam_pos, cam_fwd, vp, origins_sun_dir, origins_ray_col, 1.0)
+    assert(proj.ray_active > 0.25)
+    assert(proj.screen_uv_x < 0.5)
+    assert(proj.screen_uv_y > 0.5)
+    assert(std.f32.is_finite(proj.screen_uv_x))
+    assert(std.f32.is_finite(proj.screen_uv_y))
+
+    // Also remains visible at Origins (z = -20.5) looking forward along -Z
+    let cam_origins = math.Vec3.new(0.0, 1.1, -20.5)
+    let vp_origins = build_view_proj(cam_origins, cam_origins.add(cam_fwd))
+    let proj_origins = compute_light_shaft_projection(cam_origins, cam_fwd, vp_origins, origins_sun_dir, origins_ray_col, 1.0)
+    assert(proj_origins.ray_active > 0.25)
+}
+
+test "frame plan writer populates style and post fx while preserving weave offset and clear color" {
+    let rt = PaintStyleRuntime.new()
+    step_paint_style(mut rt, KEY_ACTION_STYLE_4, 0.0166667, true)
+
+    let shafts = LightShaftProjection {
+        screen_uv_x: 0.62,
+        screen_uv_y: 0.41,
+        ray_active: 0.85,
+        ray_color_r: 0.95,
+        ray_color_g: 0.65,
+        ray_color_b: 0.32,
+    }
+
+    let plan = FramePlan {}
+    plan.composite_style[14] = 1.25
+    plan.composite_style[15] = -0.75
+    plan.post_fx_extra[1] = 0.11
+    plan.post_fx_extra[2] = 0.22
+    plan.post_fx_extra[3] = 0.33
+    plan.sun_color_pad[0] = 0.91
+    plan.sky_color_pad[0] = 0.17
+
+    write_paint_style_and_post_fx_to_plan(rt, shafts, true, true, mut plan)
+
+    let water = paint_style_preset(PAINT_STYLE_WATERCOLOUR)
+    assert(plan.active_style_id == PAINT_STYLE_WATERCOLOUR)
+    assert(ps_approx_eq(plan.sun_color_pad[3], 3.0, 0.0001))
+    assert(ps_approx_eq(plan.sky_color_pad[3], 1.0, 0.0001))
+    assert(ps_approx_eq(plan.stroke_style[0], water.height, 0.0001))
+    assert(ps_approx_eq(plan.stroke_style[6], water.wash, 0.0001))
+    assert(ps_approx_eq(plan.stroke_style[11], water.ink_line, 0.0001))
+    assert(ps_approx_eq(plan.composite_style[0], water.canvas_r, 0.0001))
+    assert(ps_approx_eq(plan.composite_style[12], water.exposure, 0.0001))
+    assert(ps_approx_eq(plan.composite_style[13], water.warm_paper, 0.0001))
+    // Preserved slots
+    assert(ps_approx_eq(plan.composite_style[14], 1.25, 0.0001))
+    assert(ps_approx_eq(plan.composite_style[15], -0.75, 0.0001))
+    assert(ps_approx_eq(plan.post_fx_extra[1], 0.11, 0.0001))
+    assert(ps_approx_eq(plan.post_fx_extra[2], 0.22, 0.0001))
+    assert(ps_approx_eq(plan.post_fx_extra[3], 0.33, 0.0001))
+    assert(ps_approx_eq(plan.sun_color_pad[0], 0.91, 0.0001))
+    assert(ps_approx_eq(plan.sky_color_pad[0], 0.17, 0.0001))
+    // Post FX slots
+    assert(ps_approx_eq(plan.post_fx[0], 1.0, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[1], 0.72, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[2], 1.0, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[3], 0.62, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[4], 0.41, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[5], 0.85, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[6], 0.95, 0.0001))
+    assert(ps_approx_eq(plan.post_fx[7], 0.65, 0.0001))
+    assert(ps_approx_eq(plan.post_fx_extra[0], 0.32, 0.0001))
+
+    // Disabling bloom and light shafts zeroes their enable flags and ray_active
+    write_paint_style_and_post_fx_to_plan(rt, shafts, false, false, mut plan)
+    assert(plan.post_fx[0] == 0.0)
+    assert(plan.post_fx[2] == 0.0)
+    assert(plan.post_fx[5] == 0.0)
+}
+
+test "100 frames of paint style switching and light shaft projection use zero heap allocations" {
+    let plan = run_100_style_frames_zero_alloc()
+    assert(plan.active_style_id < PAINT_STYLE_COUNT)
+    assert(std.f32.is_finite(plan.post_fx[3]))
+    assert(std.f32.is_finite(plan.post_fx[4]))
+    assert(std.f32.is_finite(plan.post_fx[5]))
+    assert(ps_approx_eq(plan.composite_style[14], 0.42, 0.0001))
+    assert(ps_approx_eq(plan.composite_style[15], -0.18, 0.0001))
+}

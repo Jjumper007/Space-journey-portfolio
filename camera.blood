@@ -1,0 +1,444 @@
+namespace painted_ignition
+
+// Reversible first-person threshold flight along the Entry Corridor, Entry Portal aperture
+// metrics, and adaptive pointer/drag look state. All state types are flat @repr(C) @derive(Copy)
+// value structs so steady-state frame stepping performs zero heap allocations.
+
+pub const CORRIDOR_START_Z: f32 = 46.0
+pub const EMERGENCE_END_Z: f32 = -20.5
+
+pub const DEG_TO_RAD: f32 = std.f32.PI / 180.0
+pub const CORRIDOR_PARALLAX_MAX_YAW_RAD: f32 = 4.0 * DEG_TO_RAD
+pub const CORRIDOR_PARALLAX_MAX_PITCH_RAD: f32 = 2.8 * DEG_TO_RAD
+pub const POST_PORTAL_LOOK_MAX_YAW_RAD: f32 = 24.0 * DEG_TO_RAD
+pub const POST_PORTAL_LOOK_MAX_PITCH_RAD: f32 = 16.8 * DEG_TO_RAD
+pub const DRAG_MAX_PITCH_RAD: f32 = 78.0 * DEG_TO_RAD
+pub const MAX_TOTAL_PITCH_RAD: f32 = 82.0 * DEG_TO_RAD
+
+pub const DRAG_SENSITIVITY_YAW: f32 = 2.6
+pub const DRAG_SENSITIVITY_PITCH: f32 = 1.8
+
+pub const CAMERA_FOV_Y_RAD: f32 = 55.0 * DEG_TO_RAD
+pub const CAMERA_Z_NEAR: f32 = 0.15
+pub const CAMERA_Z_FAR: f32 = 1600.0
+
+priv const SCROLL_DAMP_RATE: f32 = 7.5
+priv const CORRIDOR_DRAG_DECAY_RATE: f32 = 6.0
+priv const POINTER_POSITION_DAMP_RATE: f32 = 6.5
+priv const POINTER_VELOCITY_DECAY_RATE: f32 = 9.0
+priv const POINTER_INFLUENCE_RISE_RATE: f32 = 5.5
+priv const POINTER_INFLUENCE_FALL_RATE: f32 = 4.5
+priv const POINTER_MAX_VEL: f32 = 4.0
+
+@repr(C) @derive(Copy)
+pub struct ThresholdMetrics {
+    pub crossing_progress: f32 = 0.0
+    pub iris_progress: f32 = 0.0
+    pub aperture: f32 = 0.0
+    pub aperture_world_radius: f32 = 0.0
+    pub beam_openness: f32 = 0.0
+    pub exit_wake: f32 = 0.0
+    pub navigation_phase: u32 = NAV_PHASE_ENTRY_CORRIDOR
+}
+
+@repr(C) @derive(Copy)
+pub struct PointerReactivityState {
+    pub ndc_x: f32 = 0.0
+    pub ndc_y: f32 = 0.0
+    pub vel_x: f32 = 0.0
+    pub vel_y: f32 = 0.0
+    pub influence: f32 = 0.0
+    pub suppressed: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct CameraFlightState {
+    pub scroll_target: f32 = 0.0
+    pub scroll_progress: f32 = 0.0
+    pub drag_yaw: f32 = 0.0
+    pub drag_pitch: f32 = 0.0
+    pub prev_heading_yaw: f32 = 0.0
+    pub accum_yaw: f32 = 0.0
+    pub yaw_initialized: u32 = 0u32
+    pub pointer: PointerReactivityState = PointerReactivityState {}
+    pub threshold: ThresholdMetrics = ThresholdMetrics {}
+}
+
+@repr(C) @derive(Copy)
+pub struct CameraPose {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub forward: math.Vec3 = math.Vec3.NEG_Z
+    pub up: math.Vec3 = math.Vec3.Y
+    pub view_matrix: math.Mat4 = math.Mat4.IDENTITY
+    pub proj_matrix: math.Mat4 = math.Mat4.IDENTITY
+    pub fov_y_rad: f32 = CAMERA_FOV_Y_RAD
+    pub px_scale: f32 = 750.0
+    pub weave_offset_x: f32 = 0.0
+    pub weave_offset_y: f32 = 0.0
+    pub threshold: ThresholdMetrics = ThresholdMetrics {}
+}
+
+priv fn finite_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) {
+        x
+    } else {
+        0.0
+    }
+}
+
+priv fn snap_near_zero(v: f32, eps: f32) -> f32 {
+    if std.f32.abs(v) < eps {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn damp_f32(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let clamped_dt = std.f32.clamp(finite_or_zero(dt), 0.0, 0.1)
+    if clamped_dt <= 0.0 {
+        return current
+    }
+    let alpha = 1.0 - std.f32.exp(-clamped_dt * rate)
+    let next = std.f32.lerp(current, target, alpha)
+    if std.f32.abs(next - target) < 0.0001 {
+        target
+    } else {
+        next
+    }
+}
+
+priv fn wrap_angle_pi(angle: f32) -> f32 {
+    if !std.f32.is_finite(angle) {
+        return 0.0
+    }
+    std.f32.rem_euclid(angle + std.f32.PI, std.f32.TAU) - std.f32.PI
+}
+
+pub fn scroll_progress_to_z(scroll_progress: f32) -> f32 {
+    let t = std.f32.clamp(finite_or_zero(scroll_progress), 0.0, 1.0)
+    CORRIDOR_START_Z + (EMERGENCE_END_Z - CORRIDOR_START_Z) * t
+}
+
+pub fn emergence_look_blend(z: f32) -> f32 {
+    std.f32.smoothstep(2.0, -2.0, finite_or_zero(z))
+}
+
+pub fn target_threshold_metrics_at(pos: math.Vec3) -> ThresholdMetrics {
+    let z = finite_or_zero(pos.z)
+    let r_xy = std.f32.hypot(finite_or_zero(pos.x), finite_or_zero(pos.y))
+
+    let crossing = if z >= 0.0 {
+        0.5 * (1.0 - std.f32.clamp(z / 34.0, 0.0, 1.0))
+    } else {
+        0.5 + 0.5 * std.f32.clamp(-z / 24.0, 0.0, 1.0)
+    }
+
+    let iris = std.f32.smoothstep(26.0, -2.0, z)
+    let aperture = std.f32.smoothstep(26.0, 2.0, z) * 0.38 + std.f32.smoothstep(2.0, -10.0, z) * 0.62
+
+    let aperture_world_radius = if z >= 26.0 {
+        0.0
+    } else if z >= 1.0 {
+        std.f32.smoothstep(26.0, 24.5, z) * 0.5 + std.f32.smoothstep(26.0, 1.0, z) * 11.7
+    } else {
+        let expand_t = std.f32.smoothstep(1.0, -12.0, z)
+        if expand_t <= 0.0 {
+            12.2
+        } else {
+            std.f32.lerp(12.2, 900.0, std.f32.pow(expand_t, 1.6))
+        }
+    }
+
+    let beam_openness = std.f32.smoothstep(24.0, 6.0, std.f32.abs(z)) * std.f32.smoothstep(18.0, 9.0, r_xy)
+    let xy_gate = std.f32.smoothstep(20.0, 10.0, r_xy)
+    let exit_wake = std.f32.smoothstep(1.0, -5.0, z) * std.f32.smoothstep(-18.5, -8.5, z) * xy_gate
+
+    let phase = if z < -2.0 {
+        NAV_PHASE_OPEN_EXPLORATION
+    } else {
+        NAV_PHASE_ENTRY_CORRIDOR
+    }
+
+    ThresholdMetrics {
+        crossing_progress: crossing,
+        iris_progress: iris,
+        aperture: aperture,
+        aperture_world_radius: aperture_world_radius,
+        beam_openness: beam_openness,
+        exit_wake: exit_wake,
+        navigation_phase: phase,
+    }
+}
+
+pub fn step_threshold_metrics(mut m: ThresholdMetrics, pos: math.Vec3, dt: f32) {
+    let target = target_threshold_metrics_at(pos)
+    m.crossing_progress = damp_f32(m.crossing_progress, target.crossing_progress, 9.5, dt)
+    m.iris_progress = damp_f32(m.iris_progress, target.iris_progress, 9.5, dt)
+    m.aperture = damp_f32(m.aperture, target.aperture, 9.5, dt)
+    m.aperture_world_radius = damp_f32(m.aperture_world_radius, target.aperture_world_radius, 10.5, dt)
+    m.beam_openness = damp_f32(m.beam_openness, target.beam_openness, 9.0, dt)
+    m.exit_wake = damp_f32(m.exit_wake, target.exit_wake, 9.0, dt)
+
+    let z = finite_or_zero(pos.z)
+    if m.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR && z < -2.0 {
+        m.navigation_phase = NAV_PHASE_OPEN_EXPLORATION
+    } else if m.navigation_phase == NAV_PHASE_OPEN_EXPLORATION && z > 2.0 {
+        m.navigation_phase = NAV_PHASE_ENTRY_CORRIDOR
+    }
+}
+
+priv fn step_pointer_reactivity(mut ptr: PointerReactivityState, input: FrameInput, dt: f32) {
+    let coarse = (input.guard_flags & GUARD_COARSE_POINTER) != 0u32
+    let reduced = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+    let is_suppressed = input.is_dragging != 0u32 || coarse || reduced
+
+    if is_suppressed {
+        ptr.ndc_x = 0.0
+        ptr.ndc_y = 0.0
+        ptr.vel_x = 0.0
+        ptr.vel_y = 0.0
+        ptr.influence = 0.0
+        ptr.suppressed = 1u32
+        return
+    }
+
+    ptr.suppressed = 0u32
+    let clamped_dt = std.f32.clamp(finite_or_zero(dt), 0.0, 0.1)
+    if clamped_dt <= 0.0 {
+        return
+    }
+
+    let active = input.pointer_active != 0u32
+    let tgt_x = if active {
+        std.f32.clamp(finite_or_zero(input.pointer_ndc_x), -1.0, 1.0)
+    } else {
+        0.0
+    }
+    let tgt_y = if active {
+        std.f32.clamp(finite_or_zero(input.pointer_ndc_y), -1.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let prev_x = ptr.ndc_x
+    let prev_y = ptr.ndc_y
+    let pos_alpha = 1.0 - std.f32.exp(-POINTER_POSITION_DAMP_RATE * clamped_dt)
+    let next_x = prev_x + (tgt_x - prev_x) * pos_alpha
+    let next_y = prev_y + (tgt_y - prev_y) * pos_alpha
+
+    ptr.ndc_x = if tgt_x == 0.0 { snap_near_zero(next_x, 0.00001) } else { next_x }
+    ptr.ndc_y = if tgt_y == 0.0 { snap_near_zero(next_y, 0.00001) } else { next_y }
+
+    let inst_vx = std.f32.clamp((ptr.ndc_x - prev_x) / clamped_dt, -POINTER_MAX_VEL, POINTER_MAX_VEL)
+    let inst_vy = std.f32.clamp((ptr.ndc_y - prev_y) / clamped_dt, -POINTER_MAX_VEL, POINTER_MAX_VEL)
+    let vel_alpha = 1.0 - std.f32.exp(-POINTER_VELOCITY_DECAY_RATE * clamped_dt)
+
+    ptr.vel_x = snap_near_zero(
+        std.f32.clamp(ptr.vel_x + (inst_vx - ptr.vel_x) * vel_alpha, -POINTER_MAX_VEL, POINTER_MAX_VEL),
+        0.0001,
+    )
+    ptr.vel_y = snap_near_zero(
+        std.f32.clamp(ptr.vel_y + (inst_vy - ptr.vel_y) * vel_alpha, -POINTER_MAX_VEL, POINTER_MAX_VEL),
+        0.0001,
+    )
+
+    let tgt_inf = if active { 1.0 } else { 0.0 }
+    let inf_rate = if active { POINTER_INFLUENCE_RISE_RATE } else { POINTER_INFLUENCE_FALL_RATE }
+    let inf_alpha = 1.0 - std.f32.exp(-inf_rate * clamped_dt)
+    let next_inf = std.f32.clamp(ptr.influence + (tgt_inf - ptr.influence) * inf_alpha, 0.0, 1.0)
+    if tgt_inf == 0.0 && next_inf < 0.0001 {
+        ptr.influence = 0.0
+    } else if tgt_inf == 1.0 && next_inf > 0.9999 {
+        ptr.influence = 1.0
+    } else {
+        ptr.influence = next_inf
+    }
+}
+
+pub fn CameraFlightState.new() -> CameraFlightState {
+    CameraFlightState {}
+}
+
+pub fn step_camera_flight(mut state: CameraFlightState, input: FrameInput) -> CameraPose {
+    let dt = std.f32.clamp(finite_or_zero(input.dt_sec), 0.0, 0.1)
+    let time_sec = finite_or_zero(input.time_sec)
+    let scroll_delta = finite_or_zero(input.scroll_delta)
+    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+
+    // 1. Continuous reversible scroll along Entry Corridor -> Entry Portal -> post-portal emergence
+    state.scroll_target = std.f32.clamp(state.scroll_target + scroll_delta, 0.0, 1.0)
+    if reduced_motion {
+        state.scroll_progress = state.scroll_target
+    } else {
+        state.scroll_progress = damp_f32(state.scroll_progress, state.scroll_target, SCROLL_DAMP_RATE, dt)
+    }
+
+    let t = state.scroll_progress
+    let smooth_t = t * t * (3.0 - 2.0 * t)
+    let z = scroll_progress_to_z(t)
+    let breath_y = if reduced_motion {
+        0.0
+    } else {
+        std.f32.sin(time_sec * 0.45) * 0.06
+    }
+    let y = std.f32.lerp(0.3, 1.1, smooth_t) + breath_y
+    let position = math.Vec3.new(0.0, y, z)
+
+    // 2. Reversible Entry Portal threshold & Event Horizon aperture metrics
+    step_threshold_metrics(mut state.threshold, position, dt)
+
+    // 3. Adaptive pointer reactivity (bounded +-4 deg in Entry Corridor, widens to +-24 deg post-portal)
+    step_pointer_reactivity(mut state.pointer, input, dt)
+    let blend = emergence_look_blend(z)
+    let max_pointer_yaw = std.f32.lerp(CORRIDOR_PARALLAX_MAX_YAW_RAD, POST_PORTAL_LOOK_MAX_YAW_RAD, blend)
+    let max_pointer_pitch = std.f32.lerp(CORRIDOR_PARALLAX_MAX_PITCH_RAD, POST_PORTAL_LOOK_MAX_PITCH_RAD, blend)
+
+    let inf = state.pointer.influence
+    let pointer_yaw = -state.pointer.ndc_x * inf * max_pointer_yaw
+    let pointer_pitch = state.pointer.ndc_y * inf * max_pointer_pitch
+
+    // 4. Click/touch 360-degree drag-look post-crossing, gently realigning when scrolling resumes
+    let max_drag_pitch = std.f32.lerp(CORRIDOR_PARALLAX_MAX_PITCH_RAD, DRAG_MAX_PITCH_RAD, blend)
+    let max_drag_yaw = std.f32.lerp(CORRIDOR_PARALLAX_MAX_YAW_RAD, std.f32.PI, blend)
+
+    if input.is_dragging != 0u32 {
+        let dx = finite_or_zero(input.drag_delta_x)
+        let dy = finite_or_zero(input.drag_delta_y)
+        let drag_scale = std.f32.lerp(0.25, 1.0, blend)
+        let next_yaw = wrap_angle_pi(state.drag_yaw - dx * DRAG_SENSITIVITY_YAW * drag_scale)
+        if blend >= 0.95 {
+            state.drag_yaw = next_yaw
+        } else {
+            state.drag_yaw = std.f32.clamp(next_yaw, -max_drag_yaw, max_drag_yaw)
+        }
+        state.drag_pitch = std.f32.clamp(
+            state.drag_pitch + dy * DRAG_SENSITIVITY_PITCH * drag_scale,
+            -max_drag_pitch,
+            max_drag_pitch,
+        )
+    } else {
+        let scroll_activity = std.f32.abs(scroll_delta)
+        if scroll_activity > 0.0005 {
+            let base_rate = if reduced_motion { 10.0 } else { 3.5 }
+            let scroll_boost = if reduced_motion { 24.0 } else { 10.0 }
+            let alpha = 1.0 - std.f32.exp(-(base_rate * dt + scroll_boost * scroll_activity))
+            state.drag_yaw = snap_near_zero(std.f32.lerp(state.drag_yaw, 0.0, alpha), 0.0001)
+            state.drag_pitch = snap_near_zero(std.f32.lerp(state.drag_pitch, 0.0, alpha), 0.0001)
+        }
+
+        if blend <= 0.001 {
+            if reduced_motion {
+                state.drag_yaw = 0.0
+                state.drag_pitch = 0.0
+            } else {
+                state.drag_yaw = damp_f32(state.drag_yaw, 0.0, CORRIDOR_DRAG_DECAY_RATE, dt)
+                state.drag_pitch = damp_f32(state.drag_pitch, 0.0, CORRIDOR_DRAG_DECAY_RATE, dt)
+            }
+        }
+
+        if blend < 0.95 {
+            state.drag_yaw = std.f32.clamp(state.drag_yaw, -max_drag_yaw, max_drag_yaw)
+            state.drag_pitch = std.f32.clamp(state.drag_pitch, -max_drag_pitch, max_drag_pitch)
+        }
+    }
+
+    // 5. Combine look angles into right-handed camera basis and matrices
+    let total_yaw = wrap_angle_pi(pointer_yaw + state.drag_yaw)
+    let total_pitch = std.f32.clamp(pointer_pitch + state.drag_pitch, -MAX_TOTAL_PITCH_RAD, MAX_TOTAL_PITCH_RAD)
+    let (sy, cy) = std.f32.sin_cos(total_yaw)
+    let (sp, cp) = std.f32.sin_cos(total_pitch)
+    let forward = math.Vec3.new(-sy * cp, sp, -cy * cp).normalize_or_zero()
+    let right = math.Vec3.cross(forward, math.Vec3.Y).normalize_or_zero()
+    let up = math.Vec3.cross(right, forward).normalize_or_zero()
+
+    // 6. Unwrapped camera yaw accumulator for canvas linen weave parallax
+    let heading_yaw = std.f32.atan2(forward.x, -forward.z)
+    if state.yaw_initialized == 0u32 {
+        state.prev_heading_yaw = heading_yaw
+        state.accum_yaw = heading_yaw
+        state.yaw_initialized = 1u32
+    } else {
+        let d_yaw = wrap_angle_pi(heading_yaw - state.prev_heading_yaw)
+        state.accum_yaw = state.accum_yaw + d_yaw
+        state.prev_heading_yaw = heading_yaw
+    }
+
+    let vw = if std.f32.is_finite(input.viewport_width) && input.viewport_width > 1.0 {
+        input.viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(input.viewport_height) && input.viewport_height > 1.0 {
+        input.viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+
+    let view_matrix = math.Mat4.look_to_rh(position, forward, math.Vec3.Y)
+    let proj_matrix = math.Mat4.perspective_rh_no(CAMERA_FOV_Y_RAD, aspect, CAMERA_Z_NEAR, CAMERA_Z_FAR)
+
+    let p5 = if std.f32.is_finite(proj_matrix.y_axis.y) && proj_matrix.y_axis.y > 0.0 {
+        proj_matrix.y_axis.y
+    } else {
+        1.732
+    }
+    // Screen-body relief attenuation threshold is calibrated in CSS logical viewport pixels
+    let px_scale = 0.5 * vh * p5
+    let focal_scale = 0.5 * 1080.0 * p5
+    let weave_offset_x = (state.accum_yaw * focal_scale) / 512.0
+    let weave_offset_y = (-total_pitch * focal_scale) / 512.0
+
+    CameraPose {
+        position: position,
+        forward: forward,
+        up: up,
+        view_matrix: view_matrix,
+        proj_matrix: proj_matrix,
+        fov_y_rad: CAMERA_FOV_Y_RAD,
+        px_scale: px_scale,
+        weave_offset_x: weave_offset_x,
+        weave_offset_y: weave_offset_y,
+        threshold: state.threshold,
+    }
+}
+
+pub fn write_camera_to_frame_plan(
+    state: CameraFlightState,
+    pose: CameraPose,
+    time_sec: f32,
+    mut plan: FramePlan,
+) {
+    plan.view_matrix = mat4_to_cols_array(pose.view_matrix)
+    plan.proj_matrix = mat4_to_cols_array(pose.proj_matrix)
+    plan.camera_pos_fov = [pose.position.x, pose.position.y, pose.position.z, pose.fov_y_rad]
+    plan.timing_px = [
+        finite_or_zero(time_sec),
+        pose.px_scale,
+        pose.threshold.aperture_world_radius,
+        pose.position.z,
+    ]
+    plan.pointer_uniforms = [
+        state.pointer.ndc_x,
+        state.pointer.ndc_y,
+        state.pointer.vel_x,
+        state.pointer.vel_y,
+    ]
+    plan.pointer_threshold = [
+        state.pointer.influence,
+        pose.threshold.crossing_progress,
+        pose.threshold.iris_progress,
+        pose.threshold.beam_openness,
+    ]
+    plan.sun_dir_pad[3] = pose.threshold.exit_wake
+    plan.navigation_phase = pose.threshold.navigation_phase
+
+    let weave_scale = if std.f32.is_finite(plan.composite_style[4]) && plan.composite_style[4] > 0.0 {
+        plan.composite_style[4]
+    } else {
+        1.0
+    }
+    plan.composite_style[14] = pose.weave_offset_x * weave_scale
+    plan.composite_style[15] = pose.weave_offset_y * weave_scale
+}

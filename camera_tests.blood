@@ -1,0 +1,742 @@
+namespace painted_ignition
+
+priv fn cam_approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn make_cam_frame_input(time_sec: f32, dt_sec: f32, scroll_delta: f32) -> FrameInput {
+    FrameInput {
+        time_sec: time_sec,
+        dt_sec: dt_sec,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: scroll_delta,
+        pointer_ndc_x: 0.0,
+        pointer_ndc_y: 0.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 0u32,
+        is_dragging: 0u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_steady_state_120_frames() -> f32 {
+    let state = CameraFlightState.new()
+    let plan = FramePlan {}
+    let dt: f32 = 1.0 / 60.0
+    let last_z: f32 = CORRIDOR_START_Z
+    for i in 0u64..120u64 {
+        let t = i.to_f32() * dt
+        let scroll = if i < 60u64 {
+            0.02
+        } else if i < 90u64 {
+            0.0
+        } else {
+            -0.025
+        }
+        let dragging = if i >= 65u64 && i < 80u64 { 1u32 } else { 0u32 }
+        let dx = if dragging != 0u32 { 0.08 } else { 0.0 }
+        let dy = if dragging != 0u32 { 0.03 } else { 0.0 }
+        let input = FrameInput {
+            time_sec: t,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: scroll,
+            pointer_ndc_x: 0.5,
+            pointer_ndc_y: -0.25,
+            drag_delta_x: dx,
+            drag_delta_y: dy,
+            pointer_active: 1u32,
+            is_dragging: dragging,
+            guard_flags: 0u32,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        let pose = step_camera_flight(mut state, input)
+        write_camera_to_frame_plan(state, pose, t, mut plan)
+        last_z = pose.position.z
+    }
+    last_z + plan.timing_px[1]
+}
+
+test "scroll mapping is monotonic from +46 through 0 to -20.5 and reversible" {
+    assert cam_approx_eq(scroll_progress_to_z(0.0), 46.0, 0.0001)
+    assert cam_approx_eq(scroll_progress_to_z(1.0), -20.5, 0.0001)
+
+    let prev_map_z = scroll_progress_to_z(0.0)
+    let crossed_zero = false
+    for i in 1u64..=100u64 {
+        let s = i.to_f32() / 100.0
+        let z = scroll_progress_to_z(s)
+        assert z < prev_map_z
+        if prev_map_z >= 0.0 && z <= 0.0 {
+            crossed_zero = true
+        }
+        prev_map_z = z
+    }
+    assert crossed_zero
+
+    // Forward flight via positive scroll deltas
+    let state = CameraFlightState.new()
+    let dt: f32 = 1.0 / 60.0
+    let prev_z: f32 = CORRIDOR_START_Z + 0.01
+    let passed_portal = false
+    for i in 0u64..200u64 {
+        let delta = if i < 100u64 { 0.012 } else { 0.0 }
+        let input = make_cam_frame_input(i.to_f32() * dt, dt, delta)
+        let pose = step_camera_flight(mut state, input)
+        assert pose.position.z <= prev_z + 0.0001
+        assert cam_approx_eq(pose.position.x, 0.0, 0.0001)
+        if prev_z >= 0.0 && pose.position.z <= 0.0 {
+            passed_portal = true
+        }
+        prev_z = pose.position.z
+    }
+    assert passed_portal
+    assert cam_approx_eq(prev_z, EMERGENCE_END_Z, 0.05)
+
+    // Reverse flight via negative scroll deltas back to +46.0
+    for i in 0u64..200u64 {
+        let delta = if i < 100u64 { -0.012 } else { 0.0 }
+        let input = make_cam_frame_input((200u64 + i).to_f32() * dt, dt, delta)
+        let pose = step_camera_flight(mut state, input)
+        assert pose.position.z >= prev_z - 0.0001
+        assert cam_approx_eq(pose.position.x, 0.0, 0.0001)
+        prev_z = pose.position.z
+    }
+    assert cam_approx_eq(prev_z, CORRIDOR_START_Z, 0.05)
+}
+
+test "threshold metrics targets and hysteresis match portal landmarks" {
+    let m_start = target_threshold_metrics_at(math.Vec3.new(0.0, 0.3, 46.0))
+    assert cam_approx_eq(m_start.crossing_progress, 0.0, 0.0001)
+    assert cam_approx_eq(m_start.iris_progress, 0.0, 0.0001)
+    assert cam_approx_eq(m_start.aperture, 0.0, 0.0001)
+    assert cam_approx_eq(m_start.aperture_world_radius, 0.0, 0.0001)
+    assert cam_approx_eq(m_start.beam_openness, 0.0, 0.0001)
+    assert cam_approx_eq(m_start.exit_wake, 0.0, 0.0001)
+    assert m_start.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+
+    let m_rim = target_threshold_metrics_at(math.Vec3.new(0.0, 0.5, 26.0))
+    assert cam_approx_eq(m_rim.iris_progress, 0.0, 0.0001)
+    assert cam_approx_eq(m_rim.aperture_world_radius, 0.0, 0.0001)
+
+    let m_one = target_threshold_metrics_at(math.Vec3.new(0.0, 0.7, 1.0))
+    assert cam_approx_eq(m_one.aperture_world_radius, 12.2, 0.02)
+
+    let m_zero = target_threshold_metrics_at(math.Vec3.new(0.0, 0.7, 0.0))
+    assert cam_approx_eq(m_zero.crossing_progress, 0.5, 0.0001)
+    assert cam_approx_eq(m_zero.beam_openness, 1.0, 0.0001)
+    assert m_zero.aperture_world_radius > 12.2
+
+    let m_wake = target_threshold_metrics_at(math.Vec3.new(0.0, 0.9, -6.5))
+    assert m_wake.exit_wake > 0.95
+    assert m_wake.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+
+    let m_deep = target_threshold_metrics_at(math.Vec3.new(0.0, 1.1, -12.0))
+    assert cam_approx_eq(m_deep.iris_progress, 1.0, 0.0001)
+    assert cam_approx_eq(m_deep.aperture, 1.0, 0.0001)
+    assert cam_approx_eq(m_deep.aperture_world_radius, 900.0, 0.05)
+
+    let m_end = target_threshold_metrics_at(math.Vec3.new(0.0, 1.1, -20.5))
+    assert cam_approx_eq(m_end.exit_wake, 0.0, 0.0001)
+    assert m_end.crossing_progress > 0.92
+    assert m_end.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+
+    // Hysteresis around z in [-2, +2]
+    let h = ThresholdMetrics {}
+    step_threshold_metrics(mut h, math.Vec3.new(0.0, 0.7, -1.5), 0.016)
+    assert h.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+    step_threshold_metrics(mut h, math.Vec3.new(0.0, 0.7, -2.5), 0.016)
+    assert h.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+    step_threshold_metrics(mut h, math.Vec3.new(0.0, 0.7, 1.5), 0.016)
+    assert h.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+    step_threshold_metrics(mut h, math.Vec3.new(0.0, 0.7, 2.5), 0.016)
+    assert h.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+}
+
+test "threshold metrics open forward and close cleanly on reverse scroll" {
+    let state = CameraFlightState.new()
+    let dt: f32 = 1.0 / 60.0
+    let peak_beam: f32 = 0.0
+    let peak_wake: f32 = 0.0
+    let last_pose = step_camera_flight(mut state, make_cam_frame_input(0.0, dt, 0.0))
+
+    for i in 1u64..220u64 {
+        let scroll = if i <= 100u64 { 0.01 } else { 0.0 }
+        last_pose = step_camera_flight(mut state, make_cam_frame_input(i.to_f32() * dt, dt, scroll))
+        if last_pose.threshold.beam_openness > peak_beam {
+            peak_beam = last_pose.threshold.beam_openness
+        }
+        if last_pose.threshold.exit_wake > peak_wake {
+            peak_wake = last_pose.threshold.exit_wake
+        }
+    }
+
+    assert peak_beam > 0.85
+    assert peak_wake > 0.75
+    assert last_pose.threshold.crossing_progress > 0.92
+    assert last_pose.threshold.iris_progress > 0.99
+    assert last_pose.threshold.aperture > 0.99
+    assert last_pose.threshold.aperture_world_radius > 895.0
+    assert last_pose.threshold.exit_wake < 0.01
+    assert last_pose.threshold.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+
+    // Scroll all the way back to Entry Corridor start (+46.0)
+    for i in 0u64..260u64 {
+        let scroll = if i < 100u64 { -0.01 } else { 0.0 }
+        last_pose = step_camera_flight(
+            mut state,
+            make_cam_frame_input((220u64 + i).to_f32() * dt, dt, scroll),
+        )
+    }
+
+    assert cam_approx_eq(last_pose.position.z, CORRIDOR_START_Z, 0.05)
+    assert last_pose.threshold.crossing_progress < 0.001
+    assert last_pose.threshold.iris_progress < 0.001
+    assert last_pose.threshold.aperture < 0.001
+    assert last_pose.threshold.aperture_world_radius < 0.01
+    assert last_pose.threshold.beam_openness < 0.001
+    assert last_pose.threshold.exit_wake < 0.001
+    assert last_pose.threshold.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+}
+
+test "adaptive pointer look stays within 4 deg in corridor and widens to 24 deg post-portal" {
+    let dt: f32 = 1.0 / 60.0
+    let state = CameraFlightState.new()
+    // Position at z = +30.0: scroll = (46 - 30) / 66.5 = 16 / 66.5
+    state.scroll_target = 16.0 / 66.5
+    state.scroll_progress = 16.0 / 66.5
+
+    let corridor_pose = step_camera_flight(mut state, make_cam_frame_input(0.0, dt, 0.0))
+    for i in 1u64..140u64 {
+        let input = FrameInput {
+            time_sec: i.to_f32() * dt,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: 0.0,
+            pointer_ndc_x: 1.0,
+            pointer_ndc_y: 1.0,
+            drag_delta_x: 0.0,
+            drag_delta_y: 0.0,
+            pointer_active: 1u32,
+            is_dragging: 0u32,
+            guard_flags: 0u32,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        corridor_pose = step_camera_flight(mut state, input)
+    }
+
+    assert cam_approx_eq(corridor_pose.position.z, 30.0, 0.01)
+    let corr_yaw = std.f32.abs(std.f32.atan2(corridor_pose.forward.x, -corridor_pose.forward.z))
+    let corr_pitch = std.f32.abs(std.f32.asin(std.f32.clamp(corridor_pose.forward.y, -1.0, 1.0)))
+    assert corr_yaw > 0.065
+    assert corr_yaw <= CORRIDOR_PARALLAX_MAX_YAW_RAD + 0.001
+    assert corr_pitch > 0.04
+    assert corr_pitch <= CORRIDOR_PARALLAX_MAX_YAW_RAD + 0.001
+
+    // Mid-threshold z = 0.0 widens smoothly between 4 deg and 24 deg
+    state.scroll_target = 46.0 / 66.5
+    state.scroll_progress = 46.0 / 66.5
+    let mid_input = FrameInput {
+        time_sec: 3.0,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 1.0,
+        pointer_ndc_y: 1.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 1u32,
+        is_dragging: 0u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let mid_pose = step_camera_flight(mut state, mid_input)
+    let mid_yaw = std.f32.abs(std.f32.atan2(mid_pose.forward.x, -mid_pose.forward.z))
+    assert mid_yaw > CORRIDOR_PARALLAX_MAX_YAW_RAD + 0.05
+    assert mid_yaw < POST_PORTAL_LOOK_MAX_YAW_RAD - 0.05
+
+    // Post-crossing z <= -2.0 (at z = -10.0): reaches full 24 deg (~0.4189 rad)
+    state.scroll_target = 56.0 / 66.5
+    state.scroll_progress = 56.0 / 66.5
+    let post_pose = step_camera_flight(mut state, mid_input)
+    for i in 1u64..60u64 {
+        let input = FrameInput {
+            time_sec: 3.0 + i.to_f32() * dt,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: 0.0,
+            pointer_ndc_x: 1.0,
+            pointer_ndc_y: 1.0,
+            drag_delta_x: 0.0,
+            drag_delta_y: 0.0,
+            pointer_active: 1u32,
+            is_dragging: 0u32,
+            guard_flags: 0u32,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        post_pose = step_camera_flight(mut state, input)
+    }
+    let post_yaw = std.f32.abs(std.f32.atan2(post_pose.forward.x, -post_pose.forward.z))
+    let post_pitch = std.f32.abs(std.f32.asin(std.f32.clamp(post_pose.forward.y, -1.0, 1.0)))
+    assert cam_approx_eq(post_yaw, POST_PORTAL_LOOK_MAX_YAW_RAD, 0.005)
+    assert post_pitch > 0.25
+    assert post_pitch <= POST_PORTAL_LOOK_MAX_YAW_RAD + 0.001
+}
+
+test "drag look supports full 360 horizontal rotation post-portal and clamps pitch safely" {
+    let dt: f32 = 1.0 / 60.0
+    let state = CameraFlightState.new()
+    // z = -12.0 (post-crossing)
+    state.scroll_target = 58.0 / 66.5
+    state.scroll_progress = 58.0 / 66.5
+
+    let saw_back_hemisphere = false
+    let pose = step_camera_flight(mut state, make_cam_frame_input(0.0, dt, 0.0))
+    for i in 1u64..=30u64 {
+        let input = FrameInput {
+            time_sec: i.to_f32() * dt,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: 0.0,
+            pointer_ndc_x: 0.0,
+            pointer_ndc_y: 0.0,
+            drag_delta_x: 0.12,
+            drag_delta_y: 0.0,
+            pointer_active: 0u32,
+            is_dragging: 1u32,
+            guard_flags: 0u32,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        pose = step_camera_flight(mut state, input)
+        if pose.forward.z > 0.7 {
+            saw_back_hemisphere = true
+        }
+    }
+    // 30 * 0.12 * 2.6 = 9.36 rad (> 1.48 full 360-degree revolutions)
+    assert saw_back_hemisphere
+    assert std.f32.abs(state.accum_yaw) > std.f32.TAU
+    assert state.drag_yaw >= -std.f32.PI - 0.001
+    assert state.drag_yaw <= std.f32.PI + 0.001
+    assert std.f32.abs(pose.weave_offset_x) > 1.0
+
+    // Extreme vertical drag must clamp pitch safely away from +-85 deg gimbal lock
+    let up_drag = FrameInput {
+        time_sec: 1.0,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 0.0,
+        pointer_ndc_y: 0.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 4.0,
+        pointer_active: 0u32,
+        is_dragging: 1u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let up_pose = step_camera_flight(mut state, up_drag)
+    let up_pitch = std.f32.asin(std.f32.clamp(up_pose.forward.y, -1.0, 1.0))
+    assert up_pitch > 1.2
+    assert up_pitch <= DRAG_MAX_PITCH_RAD + 0.001
+    assert up_pose.view_matrix.is_finite()
+    assert cam_approx_eq(up_pose.up.length(), 1.0, 0.001)
+
+    // In Entry Corridor (z = +30), drag offset stays bounded <= 4 deg and decays when released
+    let corr_state = CameraFlightState.new()
+    corr_state.scroll_target = 16.0 / 66.5
+    corr_state.scroll_progress = 16.0 / 66.5
+    let corr_drag = FrameInput {
+        time_sec: 0.1,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 0.0,
+        pointer_ndc_y: 0.0,
+        drag_delta_x: 2.0,
+        drag_delta_y: 2.0,
+        pointer_active: 0u32,
+        is_dragging: 1u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let corr_pose = step_camera_flight(mut corr_state, corr_drag)
+    let corr_yaw = std.f32.abs(std.f32.atan2(corr_pose.forward.x, -corr_pose.forward.z))
+    assert corr_yaw <= CORRIDOR_PARALLAX_MAX_YAW_RAD + 0.001
+    for i in 0u64..120u64 {
+        corr_pose = step_camera_flight(mut corr_state, make_cam_frame_input(0.2 + i.to_f32() * dt, dt, 0.0))
+    }
+    assert std.f32.abs(corr_state.drag_yaw) < 0.002
+    assert std.f32.abs(corr_state.drag_pitch) < 0.002
+}
+
+test "coarse pointer suppresses hover parallax while allowing touch drag and reduced motion snaps scroll" {
+    let dt: f32 = 1.0 / 60.0
+    let state = CameraFlightState.new()
+    state.scroll_target = 58.0 / 66.5
+    state.scroll_progress = 58.0 / 66.5
+
+    // Coarse pointer hover must be suppressed
+    let hover_pose = step_camera_flight(mut state, make_cam_frame_input(0.0, dt, 0.0))
+    for i in 1u64..40u64 {
+        let input = FrameInput {
+            time_sec: i.to_f32() * dt,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: 0.0,
+            pointer_ndc_x: 1.0,
+            pointer_ndc_y: 1.0,
+            drag_delta_x: 0.0,
+            drag_delta_y: 0.0,
+            pointer_active: 1u32,
+            is_dragging: 0u32,
+            guard_flags: GUARD_COARSE_POINTER,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        hover_pose = step_camera_flight(mut state, input)
+    }
+    assert cam_approx_eq(state.pointer.influence, 0.0, 0.0001)
+    assert cam_approx_eq(hover_pose.forward.x, 0.0, 0.0001)
+    assert cam_approx_eq(hover_pose.forward.y, 0.0, 0.0001)
+    assert cam_approx_eq(hover_pose.forward.z, -1.0, 0.0001)
+
+    // Touch drag on coarse pointer MUST still work post-crossing
+    let touch_drag = FrameInput {
+        time_sec: 1.0,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 1.0,
+        pointer_ndc_y: 1.0,
+        drag_delta_x: 0.5,
+        drag_delta_y: 0.2,
+        pointer_active: 1u32,
+        is_dragging: 1u32,
+        guard_flags: GUARD_COARSE_POINTER,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let touch_pose = step_camera_flight(mut state, touch_drag)
+    assert std.f32.abs(state.drag_yaw) > 1.0
+    assert std.f32.abs(touch_pose.forward.x) > 0.5
+
+    // Reduced motion suppresses hover parallax, snaps scroll cleanly, and disables breathing
+    let rm_state = CameraFlightState.new()
+    let rm_in1 = FrameInput {
+        time_sec: 0.5,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.4,
+        pointer_ndc_x: 1.0,
+        pointer_ndc_y: 1.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 1u32,
+        is_dragging: 0u32,
+        guard_flags: GUARD_REDUCED_MOTION,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let rm_pose1 = step_camera_flight(mut rm_state, rm_in1)
+    assert cam_approx_eq(rm_state.scroll_progress, 0.4, 0.0001)
+    assert cam_approx_eq(rm_state.pointer.influence, 0.0, 0.0001)
+
+    let rm_in2 = FrameInput {
+        time_sec: 3.7,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 1.0,
+        pointer_ndc_y: 1.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 1u32,
+        is_dragging: 0u32,
+        guard_flags: GUARD_REDUCED_MOTION,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let rm_pose2 = step_camera_flight(mut rm_state, rm_in2)
+    assert cam_approx_eq(rm_pose1.position.y, rm_pose2.position.y, 0.0001)
+}
+
+test "drag look holds when stationary and gently realigns forward when scrolling resumes" {
+    let dt: f32 = 1.0 / 60.0
+    let state = CameraFlightState.new()
+    state.scroll_target = 56.0 / 66.5
+    state.scroll_progress = 56.0 / 66.5
+
+    // Apply drag offset post-crossing
+    let drag_in = FrameInput {
+        time_sec: 0.1,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 0.0,
+        pointer_ndc_y: 0.0,
+        drag_delta_x: 0.6,
+        drag_delta_y: 0.3,
+        pointer_active: 0u32,
+        is_dragging: 1u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let _ = step_camera_flight(mut state, drag_in)
+    let initial_yaw = state.drag_yaw
+    let initial_pitch = state.drag_pitch
+    assert std.f32.abs(initial_yaw) > 1.0
+    assert std.f32.abs(initial_pitch) > 0.4
+
+    // Stationary after drag release holds look angle
+    for i in 0u64..15u64 {
+        let _ = step_camera_flight(mut state, make_cam_frame_input(0.2 + i.to_f32() * dt, dt, 0.0))
+    }
+    assert cam_approx_eq(state.drag_yaw, initial_yaw, 0.0001)
+    assert cam_approx_eq(state.drag_pitch, initial_pitch, 0.0001)
+
+    // Resuming scroll gently realigns drag_yaw and drag_pitch toward 0
+    let prev_abs_yaw = std.f32.abs(state.drag_yaw)
+    for i in 0u64..30u64 {
+        let _ = step_camera_flight(mut state, make_cam_frame_input(0.6 + i.to_f32() * dt, dt, -0.008))
+        let curr_abs_yaw = std.f32.abs(state.drag_yaw)
+        assert curr_abs_yaw <= prev_abs_yaw
+        prev_abs_yaw = curr_abs_yaw
+    }
+    assert std.f32.abs(state.drag_yaw) < 0.15
+    assert std.f32.abs(state.drag_pitch) < 0.10
+}
+
+test "write_camera_to_frame_plan populates camera matrices and portal uniforms without clobbering" {
+    let dt: f32 = 1.0 / 60.0
+    let state = CameraFlightState.new()
+    state.scroll_target = 52.5 / 66.5
+    state.scroll_progress = 52.5 / 66.5 // z = -6.5 (exit wake peak)
+
+    let input = FrameInput {
+        time_sec: 4.25,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 1.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 0.5,
+        pointer_ndc_y: -0.5,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 1u32,
+        is_dragging: 0u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let pose = step_camera_flight(mut state, input)
+    for _ in 0u64..40u64 {
+        pose = step_camera_flight(mut state, input)
+    }
+
+    let plan = FramePlan {}
+    plan.sun_dir_pad[0] = -0.3
+    plan.sun_dir_pad[1] = 0.8
+    plan.sun_dir_pad[2] = -0.5
+    plan.composite_style[4] = 1.08
+
+    write_camera_to_frame_plan(state, pose, 4.25, mut plan)
+
+    assert cam_approx_eq(plan.camera_pos_fov[2], pose.position.z, 0.0001)
+    assert cam_approx_eq(plan.camera_pos_fov[3], CAMERA_FOV_Y_RAD, 0.0001)
+    assert cam_approx_eq(plan.timing_px[0], 4.25, 0.0001)
+    assert plan.timing_px[1] > 600.0
+    assert plan.timing_px[2] > 100.0
+    assert cam_approx_eq(plan.timing_px[3], pose.position.z, 0.0001)
+    assert plan.pointer_uniforms[0] > 0.45
+    assert plan.pointer_threshold[0] > 0.9
+    assert plan.pointer_threshold[1] > 0.5
+    assert plan.pointer_threshold[2] > 0.95
+    assert cam_approx_eq(plan.sun_dir_pad[0], -0.3, 0.0001)
+    assert cam_approx_eq(plan.sun_dir_pad[1], 0.8, 0.0001)
+    assert cam_approx_eq(plan.sun_dir_pad[2], -0.5, 0.0001)
+    assert plan.sun_dir_pad[3] > 0.8
+    assert plan.navigation_phase == NAV_PHASE_OPEN_EXPLORATION
+    assert cam_approx_eq(plan.composite_style[14], pose.weave_offset_x * 1.08, 0.001)
+    assert cam_approx_eq(plan.composite_style[15], pose.weave_offset_y * 1.08, 0.001)
+
+    // Verify OpenGL [-1, 1] NDC depth projection on near and far planes
+    let near_clip = pose.proj_matrix.mul_vec4(math.Vec4.new(0.0, 0.0, -CAMERA_Z_NEAR, 1.0))
+    let far_clip = pose.proj_matrix.mul_vec4(math.Vec4.new(0.0, 0.0, -CAMERA_Z_FAR, 1.0))
+    assert cam_approx_eq(near_clip.z / near_clip.w, -1.0, 0.001)
+    assert cam_approx_eq(far_clip.z / far_clip.w, 1.0, 0.001)
+
+    // Verify px_scale uses CSS logical height (invariant across device pixel_ratio = 1.0 vs 2.0)
+    let hidpi_input = FrameInput {
+        time_sec: 4.25,
+        dt_sec: dt,
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        pixel_ratio: 2.0,
+        scroll_delta: 0.0,
+        pointer_ndc_x: 0.0,
+        pointer_ndc_y: 0.0,
+        drag_delta_x: 0.0,
+        drag_delta_y: 0.0,
+        pointer_active: 0u32,
+        is_dragging: 0u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let hidpi_state = CameraFlightState.new()
+    let hidpi_pose = step_camera_flight(mut hidpi_state, hidpi_input)
+    assert cam_approx_eq(hidpi_pose.px_scale, pose.px_scale, 0.01)
+}
+
+test "reduced motion realigns drag faster and reverse scroll to corridor reframes portal" {
+    let dt: f32 = 1.0 / 60.0
+    let normal_state = CameraFlightState.new()
+    normal_state.scroll_target = 56.0 / 66.5
+    normal_state.scroll_progress = 56.0 / 66.5
+    normal_state.drag_yaw = 1.5
+    normal_state.drag_pitch = 0.4
+
+    let rm_state = CameraFlightState.new()
+    rm_state.scroll_target = 56.0 / 66.5
+    rm_state.scroll_progress = 56.0 / 66.5
+    rm_state.drag_yaw = 1.5
+    rm_state.drag_pitch = 0.4
+
+    for i in 0u64..5u64 {
+        let t = i.to_f32() * dt
+        let _ = step_camera_flight(mut normal_state, make_cam_frame_input(t, dt, -0.01))
+        let rm_in = FrameInput {
+            time_sec: t,
+            dt_sec: dt,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            pixel_ratio: 1.0,
+            scroll_delta: -0.01,
+            pointer_ndc_x: 0.0,
+            pointer_ndc_y: 0.0,
+            drag_delta_x: 0.0,
+            drag_delta_y: 0.0,
+            pointer_active: 0u32,
+            is_dragging: 0u32,
+            guard_flags: GUARD_REDUCED_MOTION,
+            key_action: KEY_ACTION_NONE,
+            reserved0: 0u32,
+            reserved1: 0u32,
+        }
+        let _ = step_camera_flight(mut rm_state, rm_in)
+    }
+    assert std.f32.abs(rm_state.drag_yaw) < std.f32.abs(normal_state.drag_yaw)
+    assert std.f32.abs(rm_state.drag_pitch) < std.f32.abs(normal_state.drag_pitch)
+
+    // Facing backward post-crossing, then scrolling all the way back to Entry Corridor (+30)
+    let back_state = CameraFlightState.new()
+    back_state.scroll_target = 58.0 / 66.5
+    back_state.scroll_progress = 58.0 / 66.5
+    back_state.drag_yaw = 2.6
+    back_state.drag_pitch = 0.6
+    let back_pose = step_camera_flight(mut back_state, make_cam_frame_input(0.0, dt, 0.0))
+    for i in 1u64..160u64 {
+        let scroll = if i <= 60u64 { -0.012 } else { 0.0 }
+        back_pose = step_camera_flight(mut back_state, make_cam_frame_input(i.to_f32() * dt, dt, scroll))
+    }
+    assert back_pose.position.z > 20.0
+    assert back_pose.forward.z < -0.99
+    assert std.f32.abs(back_state.drag_yaw) < 0.02
+    assert std.f32.abs(back_state.drag_pitch) < 0.02
+}
+
+test "non-finite and extreme inputs stay finite and clamped" {
+    let state = CameraFlightState.new()
+    let bad_input = FrameInput {
+        time_sec: std.f32.NAN,
+        dt_sec: 5.0,
+        viewport_width: 0.0,
+        viewport_height: -10.0,
+        pixel_ratio: 1.0,
+        scroll_delta: std.f32.INFINITY,
+        pointer_ndc_x: 99.0,
+        pointer_ndc_y: -99.0,
+        drag_delta_x: std.f32.NAN,
+        drag_delta_y: std.f32.NEG_INFINITY,
+        pointer_active: 1u32,
+        is_dragging: 0u32,
+        guard_flags: 0u32,
+        key_action: KEY_ACTION_NONE,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    let pose = step_camera_flight(mut state, bad_input)
+    let plan = FramePlan {}
+    write_camera_to_frame_plan(state, pose, std.f32.NAN, mut plan)
+
+    assert pose.position.is_finite()
+    assert pose.forward.is_finite()
+    assert pose.up.is_finite()
+    assert pose.view_matrix.is_finite()
+    assert pose.proj_matrix.is_finite()
+    assert std.f32.is_finite(pose.px_scale) && pose.px_scale > 0.0
+    assert std.f32.is_finite(plan.timing_px[0])
+    assert std.f32.abs(state.pointer.ndc_x) <= 1.0
+    assert std.f32.abs(state.pointer.ndc_y) <= 1.0
+    assert std.f32.abs(state.pointer.vel_x) <= 4.0
+    assert std.f32.abs(state.pointer.vel_y) <= 4.0
+}
+
+test "steady state camera stepping performs zero heap allocations" {
+    let checksum = run_steady_state_120_frames()
+    assert std.f32.is_finite(checksum)
+}

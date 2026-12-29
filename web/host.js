@@ -1,0 +1,2253 @@
+// Thin Vanilla WebGL2 MRT Host for the Painted Ignition Blood WASM engine.
+// Zero external dependencies; zero-copy @repr(C) linear-memory ABI matching abi_types.blood.
+
+const ABI_MAGIC = 0x5049474e
+const ABI_VERSION = 1
+
+const ATLAS_BYTE_LEN = 8_388_608 // 2048 * 1024 * 4
+const WEAVE_BYTE_LEN = 1_048_576 // 512 * 512 * 4
+const STRIP_VERTICES_FLOAT_LEN = 105 // 21 verts * 5 floats
+const STRIP_INDEX_COUNT = 72
+const STROKE_FLOATS = 31
+const STROKE_STRIDE_BYTES = 124
+
+const BLEND_OPAQUE = 0
+const BLEND_TRANSLUCENT = 1
+const BLEND_ADDITIVE = 2
+
+const BATCH_FLAG_DEPTH_TEST = 1
+const BATCH_FLAG_DEPTH_WRITE = 2
+const BATCH_FLAG_PORTAL_CLIP = 4
+
+const KEY_ACTION_NONE = 0
+const KEY_ACTION_NEXT_STYLE = 1
+const KEY_ACTION_STYLE_1 = 2
+const KEY_ACTION_STYLE_2 = 3
+const KEY_ACTION_STYLE_3 = 4
+const KEY_ACTION_STYLE_4 = 5
+const KEY_ACTION_STYLE_5 = 6
+
+const GUARD_COARSE_POINTER = 1
+const GUARD_REDUCED_MOTION = 2
+
+const NAV_PHASE_ENTRY_CORRIDOR = 0
+
+// FramePlan word layout (4-byte words; matches abi_types.blood verbatim)
+const PLAN_BATCH_COUNT_WORD = 180
+const PLAN_NAV_PHASE_WORD = 182
+const PLAN_BATCHES_START_WORD = 184
+const DRAW_BATCH_WORDS = 32
+
+const CLEAR_ZERO = new Float32Array([0, 0, 0, 0])
+const CLEAR_DEPTH_ONE = new Float32Array([1])
+
+// ============================================================================
+// GLSL ES 3.00 Shaders (Painted Ignition Stroke Cloud & 6-Pass MRT Composer)
+// ============================================================================
+
+const STROKE_CLOUD_VERTEX = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec2 uv;
+layout(location = 2) in vec4 aPosPart;
+layout(location = 3) in vec4 aDirLen;
+layout(location = 4) in vec4 aNormWid;
+layout(location = 5) in vec4 aColEmit;
+layout(location = 6) in vec4 aStyle;
+layout(location = 7) in vec4 aReveal;
+layout(location = 8) in vec4 aShape;
+layout(location = 9) in vec3 aCurvature;
+
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+uniform vec3 cameraPosition;
+
+uniform float uTime;
+uniform float uAwaken;
+uniform float uAwakenAge;
+uniform float uDabScale;
+uniform float uSwirlAmp;
+uniform float uTwoTone;
+uniform float uInkLine;
+uniform float uIrisRadius;
+uniform float uRetractRadius;
+uniform float uRevealHead;
+uniform float uOpacity;
+uniform float uSkyPaletteTint;
+uniform float uPxScale;
+uniform vec2 uPointerNdc;
+uniform vec2 uPointerVel;
+uniform float uPointerInfluence;
+
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundColor;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uFogHeight;
+uniform vec3 uUnderDark;
+uniform vec3 uUnderLight;
+
+uniform vec4 uPointLightPos[8];
+uniform vec4 uPointLightCol[8];
+
+out vec2 vUv;
+out vec3 vCol;
+out vec3 vCol2;
+out vec3 vUnderCol;
+out vec3 vWorldPos;
+out vec3 vN;
+out vec3 vT;
+out vec3 vB;
+out float vDist;
+out float vEmit;
+out float vBrush;
+out float vSeed;
+out float vProg;
+out float vWet;
+out float vFogAmt;
+out float vAlphaMul;
+out float vPointerWake;
+out float vScreenBodyK;
+out float vSunVis;
+flat out int vFlags;
+
+vec3 warmCoolSplit(vec3 c, float seed) {
+  float dir = seed > 0.5 ? 1.0 : -1.0;
+  vec3 shift = dir > 0.0
+    ? vec3(0.14, 0.04, -0.10)
+    : vec3(-0.08, 0.03, 0.14);
+  return max(c * (1.0 + shift) + shift * 0.04, vec3(0.0));
+}
+
+void main() {
+  float u = position.x;
+  float v = position.y;
+
+  int flags = int(aStyle.w + 0.5);
+  int facing = flags & 3;
+  bool isUnlit = ((flags >> 2) & 1) == 1;
+  bool noFog = ((flags >> 3) & 1) == 1;
+  int motion = (flags >> 4) & 3;
+  bool isPop = ((flags >> 8) & 1) == 1;
+  bool isDome = ((flags >> 11) & 1) == 1;
+
+  float seed = aStyle.x;
+  float brushIdx = aStyle.y;
+  float pressure = aStyle.z;
+
+  float delay = aReveal.x;
+  float growSpan = max(0.02, aReveal.y);
+  float ao = aReveal.z;
+  float sunVis = clamp(aCurvature.z, 0.0, 1.0);
+
+  float bend = aShape.x;
+  float lift = aShape.y;
+  float sway = aShape.z;
+  float aux = aShape.w;
+
+  // Paint Front awakening progression + wet edge decay
+  float head = uAwaken * (1.0 + growSpan);
+  float prog = clamp((head - delay) / growSpan, 0.0, 1.0);
+  float ageFromAwaken = max(0.0, uAwakenAge - delay * 2.2);
+  float wet = prog > 0.001 ? exp(-ageFromAwaken / 2.5) * smoothstep(0.0, 0.25, prog) : 0.0;
+
+  float threadVis = 1.0;
+  if (uRevealHead < 1.45) {
+    float partU = aPosPart.w;
+    threadVis = 1.0 - smoothstep(uRevealHead - 0.14, uRevealHead + 0.03, partU);
+  }
+
+  vec3 anchorW = (modelMatrix * vec4(aPosPart.xyz, 1.0)).xyz;
+  vec3 dirW = normalize(mat3(modelMatrix) * aDirLen.xyz);
+  vec3 normW = normalize(mat3(modelMatrix) * aNormWid.xyz);
+
+  float len = aDirLen.w * uDabScale;
+  float wid = aNormWid.w * uDabScale;
+
+  if (uRetractRadius > 0.01) {
+    float rOrigin = length(anchorW.xy);
+    float retractMask = smoothstep(uRetractRadius - 1.5, uRetractRadius + 1.5, rOrigin);
+    threadVis *= retractMask;
+  }
+
+  float irisRimBoost = 0.0;
+  if (uIrisRadius > 0.01) {
+    float rXY = length(anchorW.xy);
+    float swirlPerturb = sin(atan(anchorW.y, anchorW.x) * 3.0 + seed * 6.2831 - uTime * 0.9) * 0.65;
+    float effIris = max(0.0, uIrisRadius + swirlPerturb * smoothstep(0.1, 1.2, uIrisRadius));
+    float irisMask = smoothstep(effIris * 0.62, effIris * 1.08 + 0.45, rXY);
+    threadVis *= irisMask;
+    float rimDelta = (rXY - effIris) / max(1.0, uIrisRadius * 0.22 + 0.9);
+    irisRimBoost = exp(-rimDelta * rimDelta * 2.6) * smoothstep(0.05, 0.8, uIrisRadius) * (1.0 - smoothstep(11.5, 14.5, uIrisRadius));
+  }
+
+  // Motion modulation (wind sway, Van Gogh swirl drift, water/electric pulse)
+  if (motion == 1) {
+    float ph = uTime * (1.1 + sway) + seed * 6.2831 + anchorW.x * 0.18 + anchorW.z * 0.15;
+    anchorW += vec3(sin(ph), cos(ph * 0.7) * 0.35, cos(ph * 0.9)) * (0.14 * uSwirlAmp * (0.4 + u * 0.6));
+  } else if (motion == 2) {
+    float ph = uTime * (0.45 + abs(sway)) + seed * 6.2831;
+    bend += sin(ph) * 0.12 * uSwirlAmp;
+    if (!isDome && facing != 3) {
+      anchorW += dirW * sin(ph * 0.6) * 0.08 * uSwirlAmp;
+    }
+  } else if (motion == 3) {
+    float snap = floor(uTime * 10.0 + seed * 19.0);
+    float jag = fract(sin(snap * 12.9898 + u * 78.233) * 43758.5453) * 2.0 - 1.0;
+    anchorW += normW * jag * (0.18 * (0.3 + abs(sway))) * sin(u * 3.14159);
+  }
+
+  if (isPop && uAwaken < 0.999) {
+    float popScale = smoothstep(0.0, 0.35, prog);
+    len *= mix(0.25, 1.0, popScale);
+    wid *= mix(0.25, 1.0, popScale);
+  }
+
+  vec3 toCamVec = cameraPosition - anchorW;
+  float dist = max(0.001, length(toCamVec));
+  vec3 toCam = toCamVec / dist;
+
+  float nearThin = isDome ? 1.0 : smoothstep(0.12, 0.60, dist / max(len, 0.05));
+  wid *= mix(0.28, 1.0, nearThin);
+
+  vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+  vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+
+  float pointerWake = 0.0;
+  if (isDome && uPointerInfluence > 0.001) {
+    vec4 anchorClip = projectionMatrix * viewMatrix * vec4(anchorW, 1.0);
+    if (anchorClip.w > 0.001) {
+      vec2 anchorNdc = anchorClip.xy / anchorClip.w;
+      vec2 deltaNdc = anchorNdc - uPointerNdc;
+      float ndcDist = length(deltaNdc);
+      float radial = exp(-ndcDist * ndcDist * 6.5) * smoothstep(0.75, 0.08, ndcDist);
+      float velMag = length(uPointerVel);
+      float energy = uPointerInfluence * (0.42 + 0.58 * clamp(velMag * 0.55, 0.0, 1.0));
+      pointerWake = clamp(radial * energy, 0.0, 1.0);
+
+      if (pointerWake > 0.001) {
+        vec2 dirFromPtr = ndcDist > 0.002 ? (deltaNdc / ndcDist) : vec2(1.0, 0.0);
+        vec2 swirl2d = vec2(-dirFromPtr.y, dirFromPtr.x);
+        vec2 velDir = velMag > 0.04 ? (uPointerVel / velMag) : swirl2d;
+        float velWeight = clamp(velMag * 0.48, 0.0, 0.72);
+        vec2 flow2d = normalize(mix(swirl2d, velDir, velWeight) + vec2(0.0001, 0.0));
+
+        vec3 flowW = camRight * flow2d.x + camUp * flow2d.y;
+        vec3 viewDir = -toCam;
+        flowW = flowW - viewDir * dot(flowW, viewDir);
+        float flowLen = length(flowW);
+        if (flowLen > 0.001) {
+          flowW /= flowLen;
+          float styleFlow = mix(1.0, 1.32, clamp(uSwirlAmp, 0.0, 1.0));
+          dirW = normalize(mix(dirW, flowW, pointerWake * 0.24 * styleFlow));
+          bend += (dot(flowW, cross(viewDir, dirW)) * 0.22 + 0.06 * sin(uTime * 1.4 + seed * 6.2831)) * pointerWake;
+          float dispMag = dist * 0.0095 * pointerWake * styleFlow;
+          anchorW += flowW * dispMag * (0.45 + 0.55 * u);
+        }
+      }
+    }
+  }
+
+  vec3 tangentW = dirW;
+  vec3 sideW;
+  vec3 surfN = normW;
+  vec3 worldPos;
+
+  float uCentered = u - 0.5;
+  float curveOffset = bend * len * (0.25 - uCentered * uCentered) * 2.0;
+  float lat = v * wid + curveOffset;
+
+  if (facing == 3) {
+    float theta = aux + uTime * sway * (0.55 + uSwirlAmp * 0.75);
+    float arcAng = len / max(0.15, lift);
+    float localAng = theta + uCentered * arcAng;
+    vec3 radialDir = normalize(camRight * cos(localAng) + camUp * sin(localAng));
+    tangentW = normalize(-camRight * sin(localAng) + camUp * cos(localAng));
+    sideW = radialDir;
+    surfN = toCam;
+    worldPos = anchorW + radialDir * (lift + lat);
+  } else if (facing == 2) {
+    float ang = aux + seed * 6.28318 + uTime * sway * 0.25;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    tangentW = normalize(camRight * ca + camUp * sa);
+    sideW = normalize(-camRight * sa + camUp * ca);
+    surfN = toCam;
+    worldPos = anchorW + tangentW * (uCentered * len) + sideW * lat;
+  } else if (facing == 1) {
+    // Surface-conforming curved 6x2 strip with monotonic physical normal lift
+    float pLift = pressure > 0.0 ? (0.036 * pressure / (pressure + 0.22)) : 0.0;
+    float totalLift = lift + pLift;
+
+    vec3 s = cross(normW, dirW);
+    float sLen = length(s);
+    sideW = sLen > 0.001
+      ? s / sLen
+      : normalize(cross(abs(normW.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), normW));
+    tangentW = normalize(cross(sideW, normW));
+
+    float kAlong = clamp(aCurvature.x, -1.35 / max(len, 0.05), 1.35 / max(len, 0.05));
+    float kAcross = clamp(aCurvature.y, -1.35 / max(wid, 0.05), 1.35 / max(wid, 0.05));
+
+    float xAlong = uCentered * len;
+    float yAcross = lat;
+    float curvDrop = -0.5 * (kAlong * xAlong * xAlong + kAcross * yAcross * yAcross);
+
+    worldPos = anchorW + normW * (totalLift + curvDrop) + tangentW * xAlong + sideW * yAcross;
+    surfN = normalize(normW + tangentW * (kAlong * xAlong) + sideW * (kAcross * yAcross));
+  } else {
+    // facing == 0: anchored ribbon along dirW
+    vec3 s = cross(dirW, toCam);
+    float sLen = length(s);
+    if (sLen < 0.002) {
+      s = cross(dirW, camUp);
+      sLen = max(0.001, length(s));
+    }
+    sideW = s / sLen;
+    tangentW = dirW;
+    surfN = normalize(cross(sideW, tangentW));
+    if (dot(surfN, toCam) < 0.0) surfN = -surfN;
+    worldPos = anchorW + tangentW * (uCentered * len) + sideW * lat;
+  }
+
+  // Screen-size relief & specular attenuation prevents sub-pixel sparkle on distant / narrow strokes
+  float bodyK = clamp((wid * uPxScale / max(dist, 1e-3)) / 9.0, 0.28, 1.0);
+
+  vec3 pigment = aColEmit.rgb;
+  float emit = aColEmit.w;
+
+  float luma = dot(pigment, vec3(0.299, 0.587, 0.114));
+  vec3 underCol = mix(uUnderDark, uUnderLight, clamp(luma * 1.15 * ao * (0.65 + 0.35 * sunVis), 0.0, 1.0));
+
+  vec3 litCol = pigment;
+  if (!isUnlit) {
+    float ndl = dot(surfN, uSunDir);
+    float pool = 0.86 + 0.20 * sin(anchorW.x * 0.08 + uTime * 0.14) * cos(anchorW.z * 0.07 - uTime * 0.11);
+
+    // Blender EEVEE Sanctuary_SkyFill + cool hemisphere ambient fill (occluded by contact AO)
+    vec3 coolSkyFill = clamp(uSkyColor * 2.4 + vec3(0.18, 0.22, 0.30), 0.0, 1.0);
+    vec3 groundBounce = clamp(uGroundColor * 1.6 + uSkyColor * 0.6 + vec3(0.05, 0.05, 0.07), 0.0, 1.0);
+    vec3 hemi = mix(groundBounce, coolSkyFill, surfN.y * 0.5 + 0.5);
+    vec3 oppFillDir = normalize(vec3(-uSunDir.x, 0.62, -uSunDir.z * 0.5 - 0.35));
+    float oppFill = clamp(dot(surfN, oppFillDir) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambientLight = (hemi * 0.36 + coolSkyFill * (0.14 * oppFill)) * ao;
+
+    // Blender EEVEE Sanctuary_Sun crisp direct sun term gated 100% by directional sunVis
+    float directDiff = pow(clamp((ndl + 0.08) / 1.08, 0.0, 1.0), 0.95);
+    vec3 directSun = uSunColor * (1.26 * directDiff * pool * sunVis);
+
+    vec3 pointLightAccum = vec3(0.0);
+    for (int i = 0; i < 8; i++) {
+      float invRangeSq = uPointLightPos[i].w;
+      if (invRangeSq <= 0.0) continue;
+      vec3 toL = uPointLightPos[i].xyz - anchorW;
+      float d2 = dot(toL, toL);
+      float atten = clamp(1.0 - d2 * invRangeSq, 0.0, 1.0);
+      atten = atten * atten;
+      if (atten > 0.001) {
+        vec3 lDir = toL * inversesqrt(max(d2, 0.0001));
+        float pWrap = clamp((dot(surfN, lDir) + 0.55) / 1.55, 0.0, 1.0);
+        pointLightAccum += uPointLightCol[i].rgb * uPointLightCol[i].w * atten * pWrap;
+      }
+    }
+
+    float rim = isDome ? 0.0 : pow(clamp(1.0 - abs(dot(surfN, toCam)), 0.0, 1.0), 3.2) * (0.04 * sunVis);
+    litCol = pigment * (ambientLight + directSun + pointLightAccum * (ao * mix(0.22, 1.0, sunVis))) + uSunColor * rim;
+  }
+
+  if (emit > 0.0) {
+    litCol += pigment * emit;
+  }
+  if (irisRimBoost > 0.001) {
+    litCol += vec3(1.55, 0.46, 0.10) * irisRimBoost * 0.9;
+  }
+
+  if (uSkyPaletteTint > 0.001 && isDome) {
+    vec3 palTint = mix(uFogColor, uSkyColor, 0.65) + uSunColor * 0.06;
+    float baseLuma = max(0.004, dot(litCol, vec3(0.2126, 0.7152, 0.0722)));
+    float tintLuma = max(0.004, dot(palTint, vec3(0.2126, 0.7152, 0.0722)));
+    vec3 chromaMatched = palTint * clamp(baseLuma / tintLuma, 0.45, 1.35);
+    litCol = mix(litCol, chromaMatched, uSkyPaletteTint);
+  }
+
+  float fogAmt = 0.0;
+  if (!noFog && !isDome) {
+    float heightFactor = exp(-max(0.0, anchorW.y + 18.0) / max(8.0, uFogHeight));
+    fogAmt = clamp(1.0 - exp(-dist * uFogDensity * (0.45 + 0.55 * heightFactor)), 0.0, 0.78);
+  }
+
+  vUv = vec2(u, v + 0.5);
+  vCol = litCol;
+  vCol2 = warmCoolSplit(litCol, seed);
+  vUnderCol = underCol;
+  vWorldPos = worldPos;
+  vN = surfN;
+  vT = tangentW;
+  vB = sideW;
+  vDist = dist;
+  vEmit = emit + irisRimBoost * 0.6;
+  vBrush = brushIdx;
+  vSeed = seed;
+  vProg = prog;
+  vWet = wet;
+  vFogAmt = fogAmt;
+  vAlphaMul = threadVis * uOpacity * (isDome ? 1.0 : smoothstep(0.03, 0.14, nearThin));
+  vPointerWake = pointerWake;
+  vScreenBodyK = bodyK;
+  vSunVis = sunVis;
+  vFlags = flags;
+
+  vec4 clipPos = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  // On facing == 1 (SURFACE), rely purely on monotonic physical normal lift (no discrete clipPos.z nudge)
+  if (facing != 1) {
+    clipPos.z -= (aReveal.w - 1.0) * 0.00018 * clipPos.w;
+  }
+  gl_Position = clipPos;
+}
+`
+
+const STROKE_CLOUD_FRAGMENT = `#version 300 es
+precision highp float;
+
+uniform vec3 cameraPosition;
+
+uniform sampler2D uBrush;
+uniform float uTime;
+uniform float uHeight;
+uniform float uRelief;
+uniform float uMicro;
+uniform float uGloss;
+uniform float uTwoTone;
+uniform float uStreak;
+uniform float uWash;
+uniform float uKnifeBias;
+uniform float uGoldBoost;
+uniform float uAwaken;
+uniform float uIsAdditive;
+uniform float uIsTranslucent;
+
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundColor;
+uniform vec3 uFogColor;
+
+uniform float uPortalClipActive;
+uniform float uPortalApertureRadius;
+uniform float uPortalCamZ;
+uniform float uSkyPortalMode;
+uniform vec2 uPointerNdc;
+uniform vec2 uPointerVel;
+uniform float uPointerInfluence;
+
+in vec2 vUv;
+in vec3 vCol;
+in vec3 vCol2;
+in vec3 vUnderCol;
+in vec3 vWorldPos;
+in vec3 vN;
+in vec3 vT;
+in vec3 vB;
+in float vDist;
+in float vEmit;
+in float vBrush;
+in float vSeed;
+in float vProg;
+in float vWet;
+in float vFogAmt;
+in float vAlphaMul;
+in float vPointerWake;
+in float vScreenBodyK;
+in float vSunVis;
+flat in int vFlags;
+
+layout(location = 0) out vec4 gColor;
+layout(location = 1) out highp vec4 gAux;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float noise2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+void tipUvBounds(float brushIndex, vec2 localUv, out vec2 atlasUv, out vec2 tipMin, out vec2 tipMax) {
+  float idx = clamp(floor(brushIndex + 0.5), 0.0, 15.0);
+  float col = mod(idx, 4.0);
+  float row = floor(idx * 0.25);
+  vec2 tipBase = vec2(col, row) * 0.25;
+  // Half-texel clamp inside the 512x256 Brush Tip of the 2048x1024 atlas
+  tipMin = tipBase + vec2(0.5 / 2048.0, 0.5 / 1024.0);
+  tipMax = tipBase + vec2(0.25 - 0.5 / 2048.0, 0.25 - 0.5 / 1024.0);
+  vec2 insetUv = clamp(localUv, vec2(0.002, 0.004), vec2(0.998, 0.996));
+  atlasUv = tipBase + insetUv * 0.25;
+}
+
+void main() {
+  if (vAlphaMul < 0.01) discard;
+
+  int body = (vFlags >> 6) & 3;
+  bool isSolid = ((vFlags >> 9) & 1) == 1;
+  bool isDome = ((vFlags >> 11) & 1) == 1;
+  bool portalClip = ((vFlags >> 12) & 1) == 1;
+
+  if (portalClip && uPortalClipActive > 0.5 && uPortalCamZ > 0.25 && vWorldPos.z < 0.0) {
+    float denom = max(0.0001, uPortalCamZ - vWorldPos.z);
+    float tPlane = uPortalCamZ / denom;
+    vec2 hitXY = mix(cameraPosition.xy, vWorldPos.xy, tPlane);
+    if (length(hitXY) > uPortalApertureRadius) discard;
+  }
+
+  if (uSkyPortalMode > 0.5) {
+    bool isExteriorSky = uSkyPortalMode < 1.5;
+    if (uPortalCamZ > 0.25) {
+      bool portalOpen = uPortalApertureRadius > 0.05;
+      bool inFrontOfPortal = vWorldPos.z < 0.0 && vWorldPos.z < uPortalCamZ;
+      bool insideIris = false;
+      if (portalOpen && inFrontOfPortal) {
+        float denom = max(0.0001, uPortalCamZ - vWorldPos.z);
+        float tPlane = uPortalCamZ / denom;
+        vec2 hitXY = mix(cameraPosition.xy, vWorldPos.xy, tPlane);
+        insideIris = length(hitXY) <= uPortalApertureRadius;
+      }
+      if (isExteriorSky && insideIris) discard;
+      if (!isExteriorSky && !insideIris) discard;
+    } else if (isExteriorSky && uPortalApertureRadius > 0.05 && vWorldPos.z < 0.0) {
+      discard;
+    }
+  }
+
+  float effectiveBrush = vBrush;
+  if (uKnifeBias > 0.5 && vBrush < 8.0) {
+    effectiveBrush = mod(vBrush, 2.0) < 0.5 ? 8.0 : 9.0;
+  }
+
+  vec2 atlasUv;
+  vec2 tipMin;
+  vec2 tipMax;
+  tipUvBounds(effectiveBrush, vUv, atlasUv, tipMin, tipMax);
+  vec3 b = texture(uBrush, atlasUv).rgb;
+
+  if (uKnifeBias > 0.01 && uKnifeBias <= 0.5 && vBrush < 8.0) {
+    vec2 kUv;
+    vec2 kMin;
+    vec2 kMax;
+    tipUvBounds(8.0, vUv, kUv, kMin, kMax);
+    vec3 bk = texture(uBrush, kUv).rgb;
+    b = mix(b, bk, uKnifeBias * 2.0);
+  }
+
+  float a = b.g * vAlphaMul;
+
+  // Watercolour wash pigment variation:
+  // On opaque alphaToCoverage strokes, keep solid-core alpha intact (zero MSAA screen-door dithering)
+  // and express granulation / wet-edge pooling cleanly through pigment value & chroma.
+  float washAmt = uWash;
+  float rim = 1.0 - smoothstep(0.15, 0.85, b.g);
+  float washBlotch = 1.0;
+  if (washAmt > 0.01) {
+    float gran = noise2(vUv * vec2(7.5, 3.8) + vec2(vSeed * 31.7, vSeed * 17.3));
+    float gran2 = noise2(vUv * vec2(15.0, 7.5) - vec2(vSeed * 11.1, vSeed * 23.9));
+    washBlotch = 0.84 + 0.30 * (gran * 0.65 + gran2 * 0.35);
+    if (uIsTranslucent > 0.5) {
+      float alphaWashWeight = (isDome && isSolid && uSkyPortalMode > 1.5) ? 0.12 : 1.0;
+      a *= mix(1.0, clamp(washBlotch * (0.78 + 0.30 * rim), 0.25, 1.0), washAmt * alphaWashWeight);
+    }
+  }
+
+  if (a < 0.06) discard;
+
+  // Underpainting -> Paint Front bristle-tip draw reveal
+  float front = vUv.x + (b.b - 0.5) * 0.14;
+  float revealed = uAwaken >= 0.995
+    ? 1.0
+    : smoothstep(front - 0.08, front + 0.06, vProg);
+  float wf = uAwaken >= 0.995
+    ? 0.0
+    : exp(-pow((vProg - front) / 0.09, 2.0)) * smoothstep(0.02, 0.14, vProg) * (1.0 - smoothstep(0.92, 1.0, vProg));
+  float wet = clamp(vWet + wf * 0.85, 0.0, 1.0);
+
+  // Two-tone pigment split & subtle coherent bristle streak variation
+  vec3 fullCol = mix(vCol, vCol2, smoothstep(0.50, 0.82, b.b) * uTwoTone);
+  fullCol *= 1.0 + (b.b - 0.5) * uStreak;
+
+  if (washAmt > 0.01) {
+    fullCol *= mix(1.0, washBlotch, washAmt * 0.55);
+    fullCol *= 1.0 - 0.28 * rim * washAmt;
+  }
+
+  vec3 col = mix(vUnderCol * (0.86 + 0.28 * b.b), fullCol, revealed);
+  col += fullCol * wf * 0.40 + vec3(0.28, 0.24, 0.18) * wf * 0.26;
+
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  if (dot(N, V) < 0.0) N = -N;
+
+  float bodyK = vScreenBodyK;
+  float sunVis = clamp(vSunVis, 0.0, 1.0);
+  float domeReliefMul = isDome ? 0.09 : 1.0;
+  float reliefScale = uRelief * domeReliefMul * (1.0 - washAmt * 0.72) * mix(0.45, 1.0, bodyK);
+
+  if (reliefScale > 0.01 && uIsAdditive < 0.5) {
+    vec2 texStep = vec2(1.6 / 2048.0, 1.6 / 1024.0);
+    float hR = texture(uBrush, clamp(atlasUv + vec2(texStep.x, 0.0), tipMin, tipMax)).r;
+    float hL = texture(uBrush, clamp(atlasUv - vec2(texStep.x, 0.0), tipMin, tipMax)).r;
+    float hU = texture(uBrush, clamp(atlasUv + vec2(0.0, texStep.y), tipMin, tipMax)).r;
+    float hD = texture(uBrush, clamp(atlasUv - vec2(0.0, texStep.y), tipMin, tipMax)).r;
+
+    float hx = (hR - hL) * reliefScale;
+    float hy = (hU - hD) * reliefScale * 0.5;
+    vec3 perturbed = normalize(N - normalize(vT) * hx - normalize(vB) * hy);
+
+    float microDiff = (dot(perturbed, uSunDir) - dot(N, uSunDir)) * uMicro * mix(0.28, 1.0, sunVis);
+    col *= max(0.42, 1.0 + microDiff);
+
+    // Wet Blinn-Phong sun specular sheen gated by direct sunVis and attenuated by bodyK
+    if (!isDome) {
+      vec3 H = normalize(uSunDir + V);
+      float shininess = mix(28.0, 68.0, wet);
+      float spec = pow(max(dot(perturbed, H), 0.0), shininess) * uGloss * (0.35 + 0.95 * wet) * b.r * bodyK * sunVis;
+      col += uSunColor * spec * 0.52;
+    }
+    N = perturbed;
+  }
+
+  // Warm grazing backlight rim restricted strictly to sunlit vertical/curved silhouettes
+  if (!isDome && uIsAdditive < 0.5) {
+    float ndv = abs(dot(N, V));
+    float grazing = pow(clamp(1.0 - ndv, 0.0, 1.0), 2.4);
+    float backBias = 0.45 + 0.55 * clamp(-dot(N, uSunDir) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 warmRimTint = mix(vec3(1.0, 0.82, 0.58), uSunColor, 0.55);
+    float rimStyleScale = mix(1.0, 0.78, washAmt);
+    float vertMask = 1.0 - smoothstep(0.45, 0.82, abs(N.y));
+    float lumaMask = clamp(dot(col, vec3(0.299, 0.587, 0.114)) * 3.2, 0.06, 1.0);
+    float rimEnergy = grazing * backBias * (0.32 + 0.68 * revealed) * rimStyleScale * (0.08 + 0.92 * sunVis) * vertMask * lumaMask;
+    col += warmRimTint * rimEnergy * 0.22;
+  }
+
+  // Gold Leaf metallic reflection (body == 3 or luminous accents under Gold Leaf style)
+  float goldWeight = body == 3
+    ? (0.65 + 0.35 * uGoldBoost)
+    : (uGoldBoost > 0.45 && vEmit > 0.15 ? (uGoldBoost - 0.45) * 1.15 : 0.0);
+
+  if (goldWeight > 0.01 && uIsAdditive < 0.5) {
+    vec3 R = reflect(-V, N);
+    float skyLand = smoothstep(-0.25, 0.45, R.y);
+    vec3 goldSky = vec3(1.18, 0.92, 0.48);
+    vec3 goldLand = vec3(0.46, 0.28, 0.08);
+    vec3 giltRefl = mix(goldLand, goldSky, skyLand);
+    vec3 H = normalize(uSunDir + V);
+    float metalFlash = pow(max(dot(N, H), 0.0), 14.0) * 1.65 * bodyK * sunVis;
+    vec3 giltCol = giltRefl * (0.72 + 0.32 * b.r) + vec3(1.35, 1.02, 0.46) * metalFlash;
+    col = mix(col, giltCol, clamp(goldWeight * revealed, 0.0, 0.92));
+  }
+
+  if (isDome && uPointerInfluence > 0.001 && vPointerWake > 0.001) {
+    float velBoost = 0.55 + 0.45 * clamp(length(uPointerVel) * 0.45, 0.0, 1.0);
+    float ridge = smoothstep(0.28, 0.88, b.r) * (0.65 + 0.35 * b.b);
+    float oilSheen = ridge * mix(0.22, 0.52, clamp(uGloss, 0.0, 1.0)) * (1.0 - washAmt * 0.78);
+    float washBloom = (0.35 + 0.65 * (1.0 - rim)) * washAmt * 0.14;
+    float shimmer = clamp(vPointerWake * velBoost * (oilSheen + washBloom), 0.0, 0.16);
+    vec3 shimmerTint = mix(
+      mix(uSkyColor * 1.45 + vec3(0.08, 0.10, 0.14), uSunColor * 0.72 + vec3(0.18, 0.15, 0.11), 0.42),
+      vec3(0.95, 0.76, 0.40),
+      clamp(uGoldBoost * 0.55, 0.0, 0.55)
+    );
+    if (uIsAdditive < 0.5) {
+      col += shimmerTint * shimmer * (0.35 + 0.65 * (1.0 - washAmt * 0.5));
+    } else {
+      col *= 1.0 + shimmer * 0.55;
+    }
+  }
+
+  if (uIsAdditive < 0.5 && vFogAmt > 0.001) {
+    col = mix(col, uFogColor, vFogAmt);
+  }
+
+  if (uIsAdditive > 0.5) {
+    gColor = vec4(col * a, 0.0);
+    gAux = vec4(0.0);
+    return;
+  }
+
+  float bodyWeight = isSolid ? 1.08 : (body == 3 ? 1.22 : (body == 1 ? 0.78 : 1.0));
+  // Attenuate gAux.r paintHeight by bodyK so distant/foreshortened strokes fuse smoothly
+  float paintHeight = clamp(b.r * uHeight * bodyWeight * bodyK * (0.45 + 0.55 * revealed), 0.0, 2.0);
+  paintHeight *= isDome ? 0.09 : 1.0;
+
+  float logDepth = isDome ? 1.0 : clamp(log2(1.0 + vDist) / 11.0, 0.01, 0.92);
+  float emitOut = max(0.0, vEmit * revealed + wf * 0.45 + (body == 3 ? 0.25 * goldWeight : 0.0));
+
+  gColor = vec4(col, a);
+  gAux = vec4(paintHeight, logDepth, emitOut, uIsTranslucent > 0.5 ? a : 1.0);
+}
+`
+
+const FULLSCREEN_VERT = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  float x = float((gl_VertexID & 1) << 2) - 1.0;
+  float y = float((gl_VertexID & 2) << 1) - 1.0;
+  vUv = vec2(x, y) * 0.5 + 0.5;
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`
+
+const BLOOM_EXTRACT_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D tColor;
+uniform sampler2D tAux;
+uniform float uThreshold;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+  vec4 col = texture(tColor, vUv);
+  vec4 aux = texture(tAux, vUv);
+  float passFlag = smoothstep(-0.25, -0.75, aux.b);
+  float emitBoost = max(0.0, aux.b);
+
+  float luma = max(col.r, max(col.g, col.b));
+  float brightMask = smoothstep(uThreshold, uThreshold + 0.55, luma);
+  vec3 bloomCol = col.rgb * max(brightMask, clamp(emitBoost * 0.85, 0.0, 1.25));
+  bloomCol *= (1.0 - passFlag);
+  fragColor = vec4(max(bloomCol, vec3(0.0)), 1.0);
+}
+`
+
+const GAUSSIAN_BLUR_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D tInput;
+uniform vec2 uTexelStep;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+  vec3 sum = texture(tInput, vUv).rgb * 0.2270270270;
+  sum += texture(tInput, vUv + uTexelStep * 1.3846153846).rgb * 0.3162162162;
+  sum += texture(tInput, vUv - uTexelStep * 1.3846153846).rgb * 0.3162162162;
+  sum += texture(tInput, vUv + uTexelStep * 3.2307692308).rgb * 0.0702702703;
+  sum += texture(tInput, vUv - uTexelStep * 3.2307692308).rgb * 0.0702702703;
+  fragColor = vec4(sum, 1.0);
+}
+`
+
+const LIGHT_SHAFTS_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D tColor;
+uniform sampler2D tAux;
+uniform vec2 uLightScreenPos;
+uniform vec3 uRayColor;
+uniform float uRayActive;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+  if (uRayActive < 0.005) {
+    fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  vec2 delta = (vUv - uLightScreenPos) * (0.86 / 32.0);
+  vec2 coord = vUv;
+  float decay = 1.0;
+  vec3 accum = vec3(0.0);
+
+  for (int i = 0; i < 32; i++) {
+    coord -= delta;
+    if (coord.x < 0.0 || coord.x > 1.0 || coord.y < 0.0 || coord.y > 1.0) break;
+    vec4 sCol = texture(tColor, coord);
+    vec4 sAux = texture(tAux, coord);
+    float passMask = 1.0 - smoothstep(-0.25, -0.75, sAux.b);
+    float emitTerm = max(0.0, sAux.b);
+    float bright = smoothstep(0.62, 1.45, max(sCol.r, max(sCol.g, sCol.b)));
+    float openSky = 1.0 - clamp(sAux.a * 0.72, 0.0, 0.85);
+    float shaftEnergy = (emitTerm * 0.65 + bright * 0.55 + openSky * 0.08) * passMask;
+    accum += mix(sCol.rgb, uRayColor, 0.45) * shaftEnergy * decay;
+    decay *= 0.945;
+  }
+
+  float distOrigin = length(vUv - uLightScreenPos);
+  float radialEnv = exp(-distOrigin * 1.45) * uRayActive;
+  fragColor = vec4(accum * (radialEnv / 18.0), 1.0);
+}
+`
+
+const COMPOSITE_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D tColor;
+uniform sampler2D tAux;
+uniform sampler2D tWeave;
+uniform sampler2D tBloomQuarter;
+uniform sampler2D tBloomTwelfth;
+uniform sampler2D tRays;
+
+uniform vec2 uResolution;
+uniform vec2 uWeaveOffset;
+uniform vec3 uCanvas;
+uniform float uWeaveStrength;
+uniform float uWeaveScale;
+uniform float uImpastoRelief;
+uniform float uCreviceAO;
+uniform float uCompositeGloss;
+uniform float uBloomStrength;
+uniform float uRayStrength;
+uniform float uContourStrength;
+uniform float uSaturation;
+uniform float uExposure;
+uniform float uWarmPaper;
+
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+vec3 linearToSrgb(vec3 c) {
+  vec3 clamped = max(c, vec3(0.0));
+  vec3 lo = clamped * 12.92;
+  vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
+
+float resolveAuxDepth(vec4 auxSample) {
+  return auxSample.a < 0.02 ? 1.0 : auxSample.g;
+}
+
+float sampleNeighborContourDepth(vec2 uv, float fallbackDepth) {
+  vec4 s = texture(tAux, uv);
+  if (s.b < -0.5) return fallbackDepth;
+  return resolveAuxDepth(s);
+}
+
+void main() {
+  vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+  vec4 rawSample = texture(tColor, vUv);
+  vec4 aux = texture(tAux, vUv);
+
+  vec3 raw = max(rawSample.rgb, vec3(0.0));
+  float cov = clamp(aux.a, 0.0, 1.0);
+  float h = aux.r;
+  float flag = aux.b;
+
+  // Crisp pass-through typography bypass (gAux.b = -1.0)
+  float passFlag = smoothstep(-0.25, -0.75, flag);
+
+  // Camera-tracking linen weave / cold-press paper UV
+  vec2 weaveUv = (vUv * uResolution / 512.0) * uWeaveScale + uWeaveOffset;
+  vec3 wSample = texture(tWeave, weaveUv).rgb;
+  float bgTex = mix(wSample.r, wSample.b, uWarmPaper * 0.78);
+  float paperTex = wSample.b;
+
+  // Uncovered background mask: strictly zero on opaque 3D painted surfaces
+  float bgOnly = 1.0 - smoothstep(0.02, 0.20, cov);
+
+  // Subtle linen weave confined strictly to uncovered background canvas (1.0 - cov)
+  vec3 canvasGround = uCanvas * (1.0 + (bgTex - 0.5) * (0.20 * uWeaveStrength));
+
+  // Paper tooth confined strictly to Watercolour Paint Style (uWarmPaper); 1.0 for all oil/gilt styles
+  float paperTooth = mix(1.0, 0.94 + 0.12 * paperTex, uWarmPaper * 0.72);
+  vec3 col = canvasGround * (1.0 - cov) + raw * paperTooth;
+
+  // Impasto height-slope relief strictly from 3D stroke paintHeight (tAux.r)
+  float hR = texture(tAux, vUv + vec2(texel.x * 1.25, 0.0)).r;
+  float hL = texture(tAux, vUv - vec2(texel.x * 1.25, 0.0)).r;
+  float hU = texture(tAux, vUv + vec2(0.0, texel.y * 1.25)).r;
+  float hD = texture(tAux, vUv - vec2(0.0, texel.y * 1.25)).r;
+  vec2 paintSlope = vec2(hR - hL, hU - hD);
+
+  // Linen weave slope strictly on uncovered background canvas (bgOnly == 0 on 3D paint)
+  vec2 bgWeaveSlope = vec2(0.0);
+  if (bgOnly > 0.005) {
+    vec2 wStep = (texel * uResolution / 512.0) * uWeaveScale * 1.35;
+    float wR = texture(tWeave, weaveUv + vec2(wStep.x, 0.0)).r;
+    float wL = texture(tWeave, weaveUv - vec2(wStep.x, 0.0)).r;
+    float wU = texture(tWeave, weaveUv + vec2(0.0, wStep.y)).r;
+    float wD = texture(tWeave, weaveUv - vec2(0.0, wStep.y)).r;
+    bgWeaveSlope = vec2(wR - wL, wU - wD) * (uWeaveStrength * 0.45 * bgOnly);
+  }
+
+  // Soft cold-press paper slope strictly in Watercolour mode
+  vec2 paperSlope = vec2(0.0);
+  if (uWarmPaper > 0.01) {
+    vec2 pStep = (texel * uResolution / 512.0) * uWeaveScale * 1.6;
+    float pR = texture(tWeave, weaveUv + vec2(pStep.x, 0.0)).b;
+    float pL = texture(tWeave, weaveUv - vec2(pStep.x, 0.0)).b;
+    float pU = texture(tWeave, weaveUv + vec2(0.0, pStep.y)).b;
+    float pD = texture(tWeave, weaveUv - vec2(0.0, pStep.y)).b;
+    paperSlope = vec2(pR - pL, pU - pD) * (0.38 * uWarmPaper);
+  }
+
+  float thickMask = clamp(h * 1.15, 0.0, 1.0);
+  vec2 combinedSlope = paintSlope * uImpastoRelief * cov + bgWeaveSlope + paperSlope;
+
+  // Upper-left studio directional lighting: normalize(-0.5, 0.62, 0.6)
+  vec3 L = normalize(vec3(-0.5, 0.62, 0.6));
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  vec3 H = normalize(L + V);
+  vec3 N = normalize(vec3(-combinedSlope.x * 2.2, -combinedSlope.y * 2.2, 1.0));
+
+  float baseDiff = dot(vec3(0.0, 0.0, 1.0), L);
+  float slopeDiff = dot(N, L) - baseDiff;
+  col *= clamp(1.0 + slopeDiff * (0.50 + 0.30 * thickMask), 0.64, 1.42);
+
+  // Subtle crevice AO strictly along sculpted 3D paint ridges
+  float hAvg = 0.25 * (hR + hL + hU + hD);
+  float crevice = max(0.0, hAvg - h) * uCreviceAO * 2.2 * cov;
+  col *= clamp(1.0 - crevice, 0.72, 1.0);
+
+  // Smooth wet oil studio gloss on sunlit foreground impasto ridges (suppressed on sky dome / dark cast shadows)
+  float resolvedDepth = resolveAuxDepth(aux);
+  float worldGlossMask = 1.0 - smoothstep(0.92, 0.96, resolvedDepth);
+  float shadowGlossMask = smoothstep(0.03, 0.24, dot(raw, vec3(0.2126, 0.7152, 0.0722)));
+  float gloss = pow(max(dot(N, H), 0.0), 38.0) * uCompositeGloss * smoothstep(0.12, 0.68, h) * cov * worldGlossMask * shadowGlossMask;
+  col += vec3(1.0, 0.96, 0.88) * gloss * 0.40;
+
+  // Clean charcoal/umber silhouette contour strictly across large depth jumps (> 0.14)
+  // Excludes pass-through crisp typography (gAux.b < -0.5) and uses zero white-noise grain
+  float contourStrength = max(uContourStrength, 0.14);
+  if (contourStrength > 0.005 && passFlag < 0.5) {
+    float dR = sampleNeighborContourDepth(vUv + vec2(texel.x * 1.25, 0.0), resolvedDepth);
+    float dL = sampleNeighborContourDepth(vUv - vec2(texel.x * 1.25, 0.0), resolvedDepth);
+    float dU = sampleNeighborContourDepth(vUv + vec2(0.0, texel.y * 1.25), resolvedDepth);
+    float dD = sampleNeighborContourDepth(vUv - vec2(0.0, texel.y * 1.25), resolvedDepth);
+
+    float maxDepthJump = max(
+      max(abs(resolvedDepth - dR), abs(resolvedDepth - dL)),
+      max(abs(resolvedDepth - dU), abs(resolvedDepth - dD))
+    );
+
+    float silhouetteEdge = smoothstep(0.14, 0.24, maxDepthJump);
+    float edgeMod = mix(0.88, 0.70 + 0.42 * paperTex, uWarmPaper);
+    float ink = silhouetteEdge * edgeMod * contourStrength * (1.0 - passFlag);
+    vec3 inkCol = mix(vec3(0.032, 0.024, 0.026), vec3(0.095, 0.068, 0.052), uWarmPaper);
+    col = mix(col, inkCol, clamp(ink * 0.74, 0.0, 0.74));
+  }
+
+  // Dual-radius Gaussian bloom (1/4 + 1/12 res) + 32-tap radial crepuscular light shafts
+  vec3 bloomQ = texture(tBloomQuarter, vUv).rgb;
+  vec3 bloomT = texture(tBloomTwelfth, vUv).rgb;
+  vec3 rays = texture(tRays, vUv).rgb;
+  col += (bloomQ * 0.56 + bloomT * 0.46) * uBloomStrength * (1.0 - passFlag);
+  col += rays * uRayStrength * (1.0 - passFlag);
+
+  // Subtle warm cold-press paper tint strictly in Watercolour mode
+  if (uWarmPaper > 0.01) {
+    col *= mix(1.0, 0.96 + 0.07 * paperTex, uWarmPaper * 0.65);
+  }
+
+  // Exposure + shadow-floor-preserving saturation
+  col *= uExposure;
+  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float satWeight = smoothstep(0.02, 0.14, luma);
+  col = mix(vec3(luma), col, mix(1.0, uSaturation, satWeight));
+  col = max(col, vec3(0.0));
+
+  // Color-preserving tanh highlight shoulder (m > 0.59)
+  float m = max(col.r, max(col.g, col.b));
+  if (m > 0.59) {
+    float k = 0.59 + 0.41 * tanh((m - 0.59) / 0.41);
+    col *= k / m;
+  }
+
+  // Exact pass-through bypass restores crisp un-embossed typography
+  vec3 passRaw = canvasGround * (1.0 - max(cov, clamp(rawSample.a, 0.0, 1.0))) + raw;
+  col = mix(col, passRaw, passFlag);
+
+  fragColor = vec4(linearToSrgb(col), 1.0);
+}
+`
+
+// ============================================================================
+// WebGL2 Helpers
+// ============================================================================
+
+function compileShader(gl, type, source) {
+  const shader = gl.createShader(type)
+  gl.shaderSource(shader, source)
+  gl.compileShader(shader)
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader) || 'unknown shader error'
+    gl.deleteShader(shader)
+    throw new Error(`Shader compile failed: ${log}`)
+  }
+  return shader
+}
+
+function createProgram(gl, vertSrc, fragSrc, uniformNames) {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc)
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc)
+  const prog = gl.createProgram()
+  gl.attachShader(prog, vs)
+  gl.attachShader(prog, fs)
+  gl.linkProgram(prog)
+  gl.deleteShader(vs)
+  gl.deleteShader(fs)
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || 'unknown link error'
+    gl.deleteProgram(prog)
+    throw new Error(`Program link failed: ${log}`)
+  }
+  const u = Object.create(null)
+  for (const name of uniformNames) {
+    u[name] = gl.getUniformLocation(prog, name)
+  }
+  return { prog, u }
+}
+
+function createColorTexture(gl, width, height, internalFormat, texType) {
+  const tex = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, gl.RGBA, texType, null)
+  return tex
+}
+
+function createSingleTargetFbo(gl, width, height, internalFormat, texType) {
+  const tex = createColorTexture(gl, width, height, internalFormat, texType)
+  const fbo = gl.createFramebuffer()
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+  return { fbo, tex, width, height }
+}
+
+function disposeSingleTargetFbo(gl, target) {
+  if (!target) return
+  gl.deleteFramebuffer(target.fbo)
+  gl.deleteTexture(target.tex)
+}
+
+function createBlackPixelTexture(gl) {
+  const tex = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]))
+  return tex
+}
+
+function selectSupportedSamples(gl, internalFormat, desiredMax) {
+  let supported = null
+  if (typeof gl.getInternalformatParameter === 'function') {
+    try {
+      supported = gl.getInternalformatParameter(gl.RENDERBUFFER, internalFormat, gl.SAMPLES)
+    } catch {
+      supported = null
+    }
+  }
+  if (supported && supported.length > 0) {
+    let best = 0
+    for (let i = 0; i < supported.length; i++) {
+      const s = supported[i] | 0
+      if (s <= desiredMax && s > best) best = s
+    }
+    return best
+  }
+  const maxSamples = gl.getParameter(gl.MAX_SAMPLES) || 0
+  return Math.min(desiredMax, maxSamples)
+}
+
+function createRenderTargets(gl, width, height, hasFloatRt) {
+  const w = Math.max(2, width | 0)
+  const h = Math.max(2, height | 0)
+  const qw = Math.max(2, Math.floor(w / 4))
+  const qh = Math.max(2, Math.floor(h / 4))
+  const tw = Math.max(2, Math.floor(w / 12))
+  const th = Math.max(2, Math.floor(h / 12))
+
+  const internalFormat = hasFloatRt ? gl.RGBA16F : gl.RGBA8
+  const texType = hasFloatRt ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE
+
+  let samples = selectSupportedSamples(gl, internalFormat, 4)
+
+  const colorTex = createColorTexture(gl, w, h, internalFormat, texType)
+  const auxTex = createColorTexture(gl, w, h, internalFormat, texType)
+
+  let msaaFbo = null
+  let colorRb = null
+  let auxRb = null
+  let depthRb = null
+  let resolveColorFbo = null
+  let resolveAuxFbo = null
+  let singleMrtFbo = null
+
+  if (samples > 0) {
+    msaaFbo = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo)
+
+    colorRb = gl.createRenderbuffer()
+    gl.bindRenderbuffer(gl.RENDERBUFFER, colorRb)
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, w, h)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRb)
+
+    auxRb = gl.createRenderbuffer()
+    gl.bindRenderbuffer(gl.RENDERBUFFER, auxRb)
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, w, h)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, auxRb)
+
+    depthRb = gl.createRenderbuffer()
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
+
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+    if (status === gl.FRAMEBUFFER_COMPLETE) {
+      resolveColorFbo = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resolveColorFbo)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
+
+      resolveAuxFbo = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resolveAuxFbo)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, auxTex, 0)
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+      gl.deleteFramebuffer(msaaFbo)
+      gl.deleteRenderbuffer(colorRb)
+      gl.deleteRenderbuffer(auxRb)
+      gl.deleteRenderbuffer(depthRb)
+      msaaFbo = null
+      colorRb = null
+      auxRb = null
+      depthRb = null
+      samples = 0
+    }
+  }
+
+  if (samples === 0) {
+    singleMrtFbo = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, singleMrtFbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, auxTex, 0)
+
+    depthRb = gl.createRenderbuffer()
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb)
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb)
+
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error(`MRT framebuffer incomplete: 0x${status.toString(16)}`)
+    }
+  }
+
+  const bloomQuarterA = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
+  const bloomQuarterB = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
+  const bloomTwelfthA = createSingleTargetFbo(gl, tw, th, internalFormat, texType)
+  const bloomTwelfthB = createSingleTargetFbo(gl, tw, th, internalFormat, texType)
+  const rayTarget = createSingleTargetFbo(gl, qw, qh, internalFormat, texType)
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+
+  return {
+    w,
+    h,
+    qw,
+    qh,
+    tw,
+    th,
+    samples,
+    msaaFbo,
+    singleMrtFbo,
+    colorRb,
+    auxRb,
+    depthRb,
+    resolveColorFbo,
+    resolveAuxFbo,
+    colorTex,
+    auxTex,
+    bloomQuarterA,
+    bloomQuarterB,
+    bloomTwelfthA,
+    bloomTwelfthB,
+    rayTarget,
+  }
+}
+
+function disposeRenderTargets(gl, rt) {
+  if (!rt) return
+  if (rt.msaaFbo) gl.deleteFramebuffer(rt.msaaFbo)
+  if (rt.singleMrtFbo) gl.deleteFramebuffer(rt.singleMrtFbo)
+  if (rt.resolveColorFbo) gl.deleteFramebuffer(rt.resolveColorFbo)
+  if (rt.resolveAuxFbo) gl.deleteFramebuffer(rt.resolveAuxFbo)
+  if (rt.colorRb) gl.deleteRenderbuffer(rt.colorRb)
+  if (rt.auxRb) gl.deleteRenderbuffer(rt.auxRb)
+  if (rt.depthRb) gl.deleteRenderbuffer(rt.depthRb)
+  gl.deleteTexture(rt.colorTex)
+  gl.deleteTexture(rt.auxTex)
+  disposeSingleTargetFbo(gl, rt.bloomQuarterA)
+  disposeSingleTargetFbo(gl, rt.bloomQuarterB)
+  disposeSingleTargetFbo(gl, rt.bloomTwelfthA)
+  disposeSingleTargetFbo(gl, rt.bloomTwelfthB)
+  disposeSingleTargetFbo(gl, rt.rayTarget)
+}
+
+// ============================================================================
+// WASM Linear Memory View Cache (re-acquires views on memory.grow)
+// ============================================================================
+
+function createMemoryViews(memory) {
+  let buf = null
+  let u8 = null
+  let u32 = null
+  let f32 = null
+
+  function sync() {
+    if (memory.buffer !== buf) {
+      buf = memory.buffer
+      u8 = new Uint8Array(buf)
+      u32 = new Uint32Array(buf)
+      f32 = new Float32Array(buf)
+    }
+  }
+
+  return {
+    u8() {
+      sync()
+      return u8
+    },
+    u32() {
+      sync()
+      return u32
+    },
+    f32() {
+      sync()
+      return f32
+    },
+    subU8(ptr, byteLen) {
+      sync()
+      return new Uint8Array(buf, ptr, byteLen)
+    },
+    subF32(ptr, floatLen) {
+      sync()
+      return new Float32Array(buf, ptr, floatLen)
+    },
+    subU32(ptr, wordLen) {
+      sync()
+      return new Uint32Array(buf, ptr, wordLen)
+    },
+  }
+}
+
+// ============================================================================
+// Main Bootstrap & Render Loop
+// ============================================================================
+
+async function boot() {
+  const canvas = document.getElementById('painted-canvas')
+  if (!canvas) throw new Error('Missing #painted-canvas element')
+
+  // 1. Instantiate Blood WASM module with empty imports
+  const wasmResp = await fetch('./painted_ignition.wasm')
+  if (!wasmResp.ok) {
+    throw new Error(`Failed to fetch painted_ignition.wasm (${wasmResp.status})`)
+  }
+  let instance
+  if (typeof WebAssembly.instantiateStreaming === 'function') {
+    try {
+      const streamed = await WebAssembly.instantiateStreaming(wasmResp.clone(), {})
+      instance = streamed.instance
+    } catch {
+      const bytes = await wasmResp.arrayBuffer()
+      instance = (await WebAssembly.instantiate(bytes, {})).instance
+    }
+  } else {
+    const bytes = await wasmResp.arrayBuffer()
+    instance = (await WebAssembly.instantiate(bytes, {})).instance
+  }
+
+  const exports = instance.exports
+  if (typeof exports.__wasm_call_ctors === 'function') {
+    exports.__wasm_call_ctors()
+  }
+
+  const memory = exports.memory
+  const mem = createMemoryViews(memory)
+
+  const engineBytes = exports.ignition_engine_bytes() >>> 0
+  const manifestBytes = exports.ignition_manifest_bytes() >>> 0
+  const inputBytes = exports.ignition_input_bytes() >>> 0
+  const planBytes = exports.ignition_plan_bytes() >>> 0
+  const maxStrokes = exports.ignition_max_strokes() >>> 0
+
+  const alloc = (bytes) => {
+    const ptr = exports.blood_alloc(bytes, 16) >>> 0
+    if (ptr === 0) throw new Error(`blood_alloc(${bytes}, 16) failed`)
+    return ptr
+  }
+
+  const enginePtr = alloc(engineBytes)
+  const manifestPtr = alloc(manifestBytes)
+  const inputPtr = alloc(inputBytes)
+  const planPtr = alloc(planBytes)
+  const ptrsPtr = alloc(20)
+  const atlasPtr = alloc(ATLAS_BYTE_LEN)
+  const weavePtr = alloc(WEAVE_BYTE_LEN)
+  const stripVertsPtr = alloc(STRIP_VERTICES_FLOAT_LEN * 4)
+  const stripIndicesPtr = alloc(160) // 72 * 2 = 144 bytes, 16-byte aligned
+  const strokesPtr = alloc(maxStrokes * STROKE_STRIDE_BYTES)
+
+  // Write BufferPointers after all allocations (post any memory.grow)
+  const ptrsView = mem.subU32(ptrsPtr, 5)
+  ptrsView[0] = atlasPtr
+  ptrsView[1] = weavePtr
+  ptrsView[2] = stripVertsPtr
+  ptrsView[3] = stripIndicesPtr
+  ptrsView[4] = strokesPtr
+
+  // Initialize Blood engine: populates atlas, weave, 6x2 strip mesh, stroke cloud, and manifest
+  exports.ignition_init(
+    enginePtr,
+    manifestPtr,
+    atlasPtr,
+    ATLAS_BYTE_LEN,
+    weavePtr,
+    WEAVE_BYTE_LEN,
+    stripVertsPtr,
+    STRIP_VERTICES_FLOAT_LEN,
+    stripIndicesPtr,
+    STRIP_INDEX_COUNT,
+    strokesPtr,
+    maxStrokes * STROKE_FLOATS,
+    ptrsPtr
+  )
+
+  const mU32 = mem.subU32(manifestPtr, 20)
+  const manifest = {
+    magic: mU32[0] >>> 0,
+    version: mU32[1] >>> 0,
+    atlasPtr: mU32[2] >>> 0,
+    atlasWidth: mU32[3] >>> 0,
+    atlasHeight: mU32[4] >>> 0,
+    atlasByteLen: mU32[5] >>> 0,
+    weavePtr: mU32[6] >>> 0,
+    weaveWidth: mU32[7] >>> 0,
+    weaveHeight: mU32[8] >>> 0,
+    weaveByteLen: mU32[9] >>> 0,
+    stripVertsPtr: mU32[10] >>> 0,
+    stripVertexCount: mU32[11] >>> 0,
+    stripVertexStrideBytes: mU32[12] >>> 0,
+    stripIndicesPtr: mU32[13] >>> 0,
+    stripIndexCount: mU32[14] >>> 0,
+    strokesPtr: mU32[15] >>> 0,
+    totalStrokeCount: mU32[16] >>> 0,
+    strokeStrideBytes: mU32[17] >>> 0,
+    registeredBatchCount: mU32[18] >>> 0,
+  }
+
+  if (manifest.magic !== ABI_MAGIC || manifest.version !== ABI_VERSION) {
+    throw new Error(
+      `Invalid InitManifest header: magic=0x${manifest.magic.toString(16)}, version=${manifest.version}`
+    )
+  }
+
+  // 2. WebGL2 context & extensions
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+  })
+  if (!gl) throw new Error('WebGL2 is not supported in this browser')
+  gl.depthFunc(gl.LEQUAL)
+
+  const hasFloatRt =
+    Boolean(gl.getExtension('EXT_color_buffer_float')) ||
+    Boolean(gl.getExtension('EXT_color_buffer_half_float'))
+
+  // 3. Compile shaders
+  const strokeProg = createProgram(gl, STROKE_CLOUD_VERTEX, STROKE_CLOUD_FRAGMENT, [
+    'modelMatrix',
+    'viewMatrix',
+    'projectionMatrix',
+    'cameraPosition',
+    'uBrush',
+    'uTime',
+    'uAwaken',
+    'uAwakenAge',
+    'uDabScale',
+    'uSwirlAmp',
+    'uTwoTone',
+    'uInkLine',
+    'uIrisRadius',
+    'uRetractRadius',
+    'uRevealHead',
+    'uOpacity',
+    'uSkyPaletteTint',
+    'uPxScale',
+    'uPointerNdc',
+    'uPointerVel',
+    'uPointerInfluence',
+    'uSunDir',
+    'uSunColor',
+    'uSkyColor',
+    'uGroundColor',
+    'uFogColor',
+    'uFogDensity',
+    'uFogHeight',
+    'uUnderDark',
+    'uUnderLight',
+    'uPointLightPos',
+    'uPointLightCol',
+    'uHeight',
+    'uRelief',
+    'uMicro',
+    'uGloss',
+    'uStreak',
+    'uWash',
+    'uKnifeBias',
+    'uGoldBoost',
+    'uIsAdditive',
+    'uIsTranslucent',
+    'uPortalClipActive',
+    'uPortalApertureRadius',
+    'uPortalCamZ',
+    'uSkyPortalMode',
+  ])
+
+  const extractProg = createProgram(gl, FULLSCREEN_VERT, BLOOM_EXTRACT_FRAG, [
+    'tColor',
+    'tAux',
+    'uThreshold',
+  ])
+
+  const blurProg = createProgram(gl, FULLSCREEN_VERT, GAUSSIAN_BLUR_FRAG, ['tInput', 'uTexelStep'])
+
+  const rayProg = createProgram(gl, FULLSCREEN_VERT, LIGHT_SHAFTS_FRAG, [
+    'tColor',
+    'tAux',
+    'uLightScreenPos',
+    'uRayColor',
+    'uRayActive',
+  ])
+
+  const compositeProg = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, [
+    'tColor',
+    'tAux',
+    'tWeave',
+    'tBloomQuarter',
+    'tBloomTwelfth',
+    'tRays',
+    'uResolution',
+    'uWeaveOffset',
+    'uCanvas',
+    'uWeaveStrength',
+    'uWeaveScale',
+    'uImpastoRelief',
+    'uCreviceAO',
+    'uCompositeGloss',
+    'uBloomStrength',
+    'uRayStrength',
+    'uContourStrength',
+    'uSaturation',
+    'uExposure',
+    'uWarmPaper',
+  ])
+
+  // Bind fixed sampler units once per program
+  gl.useProgram(strokeProg.prog)
+  gl.uniform1i(strokeProg.u.uBrush, 0)
+
+  gl.useProgram(extractProg.prog)
+  gl.uniform1i(extractProg.u.tColor, 0)
+  gl.uniform1i(extractProg.u.tAux, 1)
+
+  gl.useProgram(blurProg.prog)
+  gl.uniform1i(blurProg.u.tInput, 0)
+
+  gl.useProgram(rayProg.prog)
+  gl.uniform1i(rayProg.u.tColor, 0)
+  gl.uniform1i(rayProg.u.tAux, 1)
+
+  gl.useProgram(compositeProg.prog)
+  gl.uniform1i(compositeProg.u.tColor, 0)
+  gl.uniform1i(compositeProg.u.tAux, 1)
+  gl.uniform1i(compositeProg.u.tWeave, 2)
+  gl.uniform1i(compositeProg.u.tBloomQuarter, 3)
+  gl.uniform1i(compositeProg.u.tBloomTwelfth, 4)
+  gl.uniform1i(compositeProg.u.tRays, 5)
+
+  // 4. Zero-copy GPU uploads from WASM linear memory
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+
+  const brushTex = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, brushTex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA8,
+    manifest.atlasWidth,
+    manifest.atlasHeight,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    mem.subU8(manifest.atlasPtr, manifest.atlasByteLen)
+  )
+  gl.generateMipmap(gl.TEXTURE_2D)
+  const extAniso =
+    gl.getExtension('EXT_texture_filter_anisotropic') ||
+    gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
+    gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
+  if (extAniso) {
+    const maxAniso = gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1
+    gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxAniso))
+  }
+
+  const weaveTex = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, weaveTex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT)
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA8,
+    manifest.weaveWidth,
+    manifest.weaveHeight,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    mem.subU8(manifest.weavePtr, manifest.weaveByteLen)
+  )
+  gl.generateMipmap(gl.TEXTURE_2D)
+
+  const blackTex = createBlackPixelTexture(gl)
+
+  // 6x2 strip mesh + instanced Stroke Cloud VAO
+  const strokeVao = gl.createVertexArray()
+  gl.bindVertexArray(strokeVao)
+
+  const stripVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, stripVbo)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    mem.subU8(manifest.stripVertsPtr, manifest.stripVertexCount * manifest.stripVertexStrideBytes),
+    gl.STATIC_DRAW
+  )
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, manifest.stripVertexStrideBytes, 0)
+  gl.enableVertexAttribArray(1)
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, manifest.stripVertexStrideBytes, 12)
+
+  const stripIbo = gl.createBuffer()
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripIbo)
+  gl.bufferData(
+    gl.ELEMENT_ARRAY_BUFFER,
+    mem.subU8(manifest.stripIndicesPtr, manifest.stripIndexCount * 2),
+    gl.STATIC_DRAW
+  )
+
+  const strokesVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
+  const strokesByteLen = Math.max(
+    STROKE_STRIDE_BYTES,
+    manifest.totalStrokeCount * manifest.strokeStrideBytes
+  )
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    mem.subU8(manifest.strokesPtr, strokesByteLen),
+    gl.STATIC_DRAW
+  )
+
+  const INSTANCE_ATTRS = [
+    [2, 4, 0],
+    [3, 4, 16],
+    [4, 4, 32],
+    [5, 4, 48],
+    [6, 4, 64],
+    [7, 4, 80],
+    [8, 4, 96],
+    [9, 3, 112],
+  ]
+  for (const [loc, size, offset] of INSTANCE_ATTRS) {
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, STROKE_STRIDE_BYTES, offset)
+    gl.vertexAttribDivisor(loc, 1)
+  }
+
+  const fullscreenVao = gl.createVertexArray()
+  gl.bindVertexArray(null)
+
+  // 5. Render targets, native scroll track sync, & resize handling
+  const scrollTrack = document.getElementById('scroll-track')
+  let viewportW = 1
+  let viewportH = 1
+  let pixelRatio = 1
+  let targets = null
+
+  function getMaxScrollY() {
+    const trackHeight = scrollTrack
+      ? scrollTrack.scrollHeight
+      : document.documentElement.scrollHeight
+    return Math.max(1, trackHeight - (window.innerHeight || viewportH || 1))
+  }
+
+  function readScrollNorm() {
+    const norm = (window.scrollY || 0) / getMaxScrollY()
+    return Math.min(1, Math.max(0, Number.isFinite(norm) ? norm : 0))
+  }
+
+  let lastScrollNorm = readScrollNorm()
+  let expectedScrollY = null
+
+  // 6. Input state (native scrollbar + wheel/keys + mouse drag-look + multi-touch scroll/look)
+  let pendingScrollDelta = lastScrollNorm
+  let pendingDragX = 0
+  let pendingDragY = 0
+  let pendingKeyAction = KEY_ACTION_NONE
+  let pointerNdcX = 0
+  let pointerNdcY = 0
+  let pointerActive = 0
+  let isDragging = 0
+  let activeMousePointerId = null
+  let lastMouseX = 0
+  let lastMouseY = 0
+  const activeTouches = new Map()
+  let touchSingleMode = 'scroll' // 'scroll' in Entry Corridor, 'look' in Open Exploration
+  let twoFingerPrevY = null
+  let lastNavPhase = NAV_PHASE_ENTRY_CORRIDOR
+
+  function applyVirtualScrollDelta(deltaNorm) {
+    if (!Number.isFinite(deltaNorm) || deltaNorm === 0) return
+    const nextNorm = Math.min(1, Math.max(0, lastScrollNorm + deltaNorm))
+    const applied = nextNorm - lastScrollNorm
+    if (applied === 0) return
+    pendingScrollDelta += applied
+    lastScrollNorm = nextNorm
+    const targetY = nextNorm * getMaxScrollY()
+    expectedScrollY = targetY
+    window.scrollTo(0, targetY)
+  }
+
+  function resize() {
+    pixelRatio = Math.min(window.devicePixelRatio || 1, 2)
+    viewportW = Math.max(1, window.innerWidth || canvas.clientWidth || 1280)
+    viewportH = Math.max(1, window.innerHeight || canvas.clientHeight || 720)
+    const fbW = Math.max(2, Math.floor(viewportW * pixelRatio))
+    const fbH = Math.max(2, Math.floor(viewportH * pixelRatio))
+
+    // Preserve normalized scroll position across viewport height changes without phantom delta
+    const targetY = lastScrollNorm * getMaxScrollY()
+    if (Math.abs((window.scrollY || 0) - targetY) > 1.5) {
+      expectedScrollY = targetY
+      window.scrollTo(0, targetY)
+    }
+
+    if (targets && targets.w === fbW && targets.h === fbH) return
+
+    canvas.width = fbW
+    canvas.height = fbH
+    disposeRenderTargets(gl, targets)
+    targets = createRenderTargets(gl, fbW, fbH, hasFloatRt)
+  }
+
+  resize()
+  window.addEventListener('resize', resize)
+
+  window.addEventListener(
+    'scroll',
+    () => {
+      const y = window.scrollY || 0
+      if (expectedScrollY !== null && Math.abs(y - expectedScrollY) <= 1.5) {
+        expectedScrollY = null
+        return
+      }
+      expectedScrollY = null
+      const nextNorm = readScrollNorm()
+      const delta = nextNorm - lastScrollNorm
+      if (delta !== 0) {
+        pendingScrollDelta += delta
+        lastScrollNorm = nextNorm
+      }
+    },
+    { passive: true }
+  )
+
+  function getTouchCentroidY() {
+    let sumY = 0
+    let count = 0
+    for (const pt of activeTouches.values()) {
+      sumY += pt.y
+      count++
+      if (count === 2) break
+    }
+    return count > 0 ? sumY / count : 0
+  }
+
+  function clearAllDragState() {
+    activeMousePointerId = null
+    activeTouches.clear()
+    twoFingerPrevY = null
+    isDragging = 0
+  }
+
+  const coarseMq = window.matchMedia('(pointer: coarse)')
+  const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+  let guardFlags = 0
+  function updateGuardFlags() {
+    guardFlags =
+      (coarseMq.matches ? GUARD_COARSE_POINTER : 0) |
+      (reducedMotionMq.matches ? GUARD_REDUCED_MOTION : 0)
+  }
+  updateGuardFlags()
+  coarseMq.addEventListener?.('change', updateGuardFlags)
+  reducedMotionMq.addEventListener?.('change', updateGuardFlags)
+
+  // Trusted mouse wheel & trackpad scroll flow natively through #scroll-track -> window 'scroll'
+  // (zero double-counting); untrusted synthetic WheelEvents are synced cleanly via applyVirtualScrollDelta.
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      if (e.isTrusted) return
+      const scale = e.deltaMode === 1 ? 0.04 : e.deltaMode === 2 ? 0.35 : 0.0012
+      applyVirtualScrollDelta(e.deltaY * scale)
+    },
+    { passive: true }
+  )
+
+  canvas.addEventListener('pointerdown', (e) => {
+    pointerNdcX = (e.clientX / viewportW) * 2 - 1
+    pointerNdcY = -(e.clientY / viewportH) * 2 + 1
+    pointerActive = 1
+
+    if (e.pointerType === 'touch') {
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      canvas.setPointerCapture?.(e.pointerId)
+      if (activeTouches.size === 1) {
+        touchSingleMode = lastNavPhase === NAV_PHASE_ENTRY_CORRIDOR ? 'scroll' : 'look'
+        isDragging = touchSingleMode === 'look' ? 1 : 0
+        twoFingerPrevY = null
+      } else {
+        // 2+ fingers: switch cleanly to two-finger vertical scroll in any phase
+        isDragging = 0
+        twoFingerPrevY = getTouchCentroidY()
+      }
+      return
+    }
+
+    if (e.button !== 0) return
+    activeMousePointerId = e.pointerId
+    lastMouseX = e.clientX
+    lastMouseY = e.clientY
+    isDragging = 1
+    canvas.setPointerCapture?.(e.pointerId)
+  })
+
+  canvas.addEventListener('pointermove', (e) => {
+    pointerNdcX = (e.clientX / viewportW) * 2 - 1
+    pointerNdcY = -(e.clientY / viewportH) * 2 + 1
+    pointerActive = 1
+
+    const invH = 1 / Math.max(1, viewportH)
+
+    if (e.pointerType === 'touch') {
+      const prev = activeTouches.get(e.pointerId)
+      if (!prev) return
+      const dx = (e.clientX - prev.x) * invH
+      const dy = (e.clientY - prev.y) * invH
+      prev.x = e.clientX
+      prev.y = e.clientY
+
+      if (activeTouches.size >= 2) {
+        const avgY = getTouchCentroidY()
+        if (twoFingerPrevY !== null) {
+          applyVirtualScrollDelta(-(avgY - twoFingerPrevY) * invH * 2.2)
+        }
+        twoFingerPrevY = avgY
+        isDragging = 0
+      } else if (touchSingleMode === 'scroll') {
+        applyVirtualScrollDelta(-dy * 1.8)
+        isDragging = 0
+      } else {
+        pendingDragX += dx
+        pendingDragY += dy
+        isDragging = 1
+      }
+      return
+    }
+
+    if (activeMousePointerId !== null && e.pointerId === activeMousePointerId) {
+      // Guard against missed pointerup outside the window
+      if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+        activeMousePointerId = null
+        isDragging = activeTouches.size === 1 && touchSingleMode === 'look' ? 1 : 0
+        return
+      }
+      const dx = (e.clientX - lastMouseX) * invH
+      const dy = (e.clientY - lastMouseY) * invH
+      lastMouseX = e.clientX
+      lastMouseY = e.clientY
+      pendingDragX += dx
+      pendingDragY += dy
+    }
+  })
+
+  const endPointer = (e) => {
+    if (e.pointerType === 'touch' || activeTouches.has(e.pointerId)) {
+      activeTouches.delete(e.pointerId)
+      if (activeTouches.size >= 2) {
+        twoFingerPrevY = getTouchCentroidY()
+        isDragging = 0
+      } else if (activeTouches.size === 1) {
+        twoFingerPrevY = null
+        touchSingleMode = lastNavPhase === NAV_PHASE_ENTRY_CORRIDOR ? 'scroll' : 'look'
+        isDragging = touchSingleMode === 'look' ? 1 : 0
+      } else {
+        twoFingerPrevY = null
+        if (activeMousePointerId === null) {
+          isDragging = 0
+          pointerActive = 0
+        }
+      }
+    }
+    if (e.pointerId === activeMousePointerId) {
+      activeMousePointerId = null
+      isDragging = activeTouches.size === 1 && touchSingleMode === 'look' ? 1 : 0
+    }
+  }
+  canvas.addEventListener('pointerup', endPointer)
+  canvas.addEventListener('pointercancel', endPointer)
+  canvas.addEventListener('lostpointercapture', endPointer)
+  canvas.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'touch' && activeMousePointerId === null) {
+      pointerActive = 0
+    }
+  })
+  window.addEventListener('blur', clearAllDragState)
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearAllDragState()
+  })
+
+  window.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    switch (e.code) {
+      case 'KeyP':
+        pendingKeyAction = KEY_ACTION_NEXT_STYLE
+        break
+      case 'Digit1':
+        pendingKeyAction = KEY_ACTION_STYLE_1
+        break
+      case 'Digit2':
+        pendingKeyAction = KEY_ACTION_STYLE_2
+        break
+      case 'Digit3':
+        pendingKeyAction = KEY_ACTION_STYLE_3
+        break
+      case 'Digit4':
+        pendingKeyAction = KEY_ACTION_STYLE_4
+        break
+      case 'Digit5':
+        pendingKeyAction = KEY_ACTION_STYLE_5
+        break
+      case 'ArrowDown':
+        if (!e.isTrusted) applyVirtualScrollDelta(0.12)
+        break
+      case 'ArrowUp':
+        if (!e.isTrusted) applyVirtualScrollDelta(-0.12)
+        break
+      case 'PageDown':
+        if (!e.isTrusted) applyVirtualScrollDelta(0.35)
+        break
+      case 'PageUp':
+        if (!e.isTrusted) applyVirtualScrollDelta(-0.35)
+        break
+      default:
+        break
+    }
+  })
+
+  // Reusable scratch buffers & cached linear-memory views for zero-GC render loop
+  const clearColor0 = new Float32Array(4)
+  let cachedBuf = null
+  let inF32 = null
+  let inU32 = null
+  let pF32 = null
+  let pU32 = null
+
+  function syncFrameViews() {
+    if (memory.buffer !== cachedBuf) {
+      cachedBuf = memory.buffer
+      inF32 = new Float32Array(cachedBuf, inputPtr, 16)
+      inU32 = new Uint32Array(cachedBuf, inputPtr, 16)
+      pF32 = new Float32Array(cachedBuf, planPtr, 952)
+      pU32 = new Uint32Array(cachedBuf, planPtr, 952)
+    }
+  }
+
+  // 7. Single-crossing frame loop
+  let startTimeMs = null
+  let prevTimeMs = null
+
+  function renderFrame(nowMs) {
+    if (startTimeMs === null) {
+      startTimeMs = nowMs
+      prevTimeMs = nowMs - 16.6667
+    }
+    const timeSec = (nowMs - startTimeMs) * 0.001
+    const rawDt = (nowMs - prevTimeMs) * 0.001
+    const dtSec = Math.min(0.1, Math.max(0.001, rawDt))
+    prevTimeMs = nowMs
+
+    // Write FrameInput directly into WASM linear memory
+    syncFrameViews()
+    inF32[0] = timeSec
+    inF32[1] = dtSec
+    inF32[2] = viewportW
+    inF32[3] = viewportH
+    inF32[4] = pixelRatio
+    inF32[5] = pendingScrollDelta
+    inF32[6] = pointerNdcX
+    inF32[7] = pointerNdcY
+    inF32[8] = pendingDragX
+    inF32[9] = pendingDragY
+    inU32[10] = pointerActive
+    inU32[11] = isDragging
+    inU32[12] = guardFlags
+    inU32[13] = pendingKeyAction
+    inU32[14] = 0
+    inU32[15] = 0
+
+    // Reset one-shot input accumulators
+    pendingScrollDelta = 0
+    pendingDragX = 0
+    pendingDragY = 0
+    pendingKeyAction = KEY_ACTION_NONE
+
+    // Single WASM crossing per frame
+    exports.ignition_frame(enginePtr, inputPtr, planPtr)
+    syncFrameViews()
+
+    const batchCount = Math.min(24, pU32[PLAN_BATCH_COUNT_WORD] >>> 0)
+    lastNavPhase = pU32[PLAN_NAV_PHASE_WORD] >>> 0
+
+    // ------------------------------------------------------------------
+    // Pass 0: Render 3D Stroke Cloud batches into 4x MSAA Dual-Target MRT
+    // ------------------------------------------------------------------
+    // Unbind previous frame's MRT textures on units 1..5 to avoid feedback warnings when samples == 0
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    gl.activeTexture(gl.TEXTURE3)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    gl.activeTexture(gl.TEXTURE4)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    gl.activeTexture(gl.TEXTURE5)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+
+    const mrtFbo = targets.samples > 0 ? targets.msaaFbo : targets.singleMrtFbo
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mrtFbo)
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+    gl.viewport(0, 0, targets.w, targets.h)
+    gl.disable(gl.CULL_FACE)
+    gl.colorMask(true, true, true, true)
+    gl.depthMask(true)
+
+    clearColor0[0] = pF32[177]
+    clearColor0[1] = pF32[178]
+    clearColor0[2] = pF32[179]
+    clearColor0[3] = 0.0
+    gl.clearBufferfv(gl.COLOR, 0, clearColor0)
+    gl.clearBufferfv(gl.COLOR, 1, CLEAR_ZERO)
+    gl.clearBufferfv(gl.DEPTH, 0, CLEAR_DEPTH_ONE)
+
+    gl.useProgram(strokeProg.prog)
+    const su = strokeProg.u
+
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, brushTex)
+
+    // Frame-level uniforms
+    gl.uniformMatrix4fv(su.viewMatrix, false, pF32, 0, 16)
+    gl.uniformMatrix4fv(su.projectionMatrix, false, pF32, 16, 16)
+    gl.uniform3f(su.cameraPosition, pF32[32], pF32[33], pF32[34])
+
+    gl.uniform1f(su.uTime, pF32[36])
+    gl.uniform1f(su.uPxScale, pF32[37])
+    gl.uniform1f(su.uPortalApertureRadius, pF32[38])
+    gl.uniform1f(su.uPortalCamZ, pF32[39])
+
+    gl.uniform2f(su.uPointerNdc, pF32[40], pF32[41])
+    gl.uniform2f(su.uPointerVel, pF32[42], pF32[43])
+    gl.uniform1f(su.uPointerInfluence, pF32[44])
+
+    gl.uniform3f(su.uSunDir, pF32[48], pF32[49], pF32[50])
+    gl.uniform3f(su.uSunColor, pF32[52], pF32[53], pF32[54])
+    gl.uniform3f(su.uSkyColor, pF32[56], pF32[57], pF32[58])
+    gl.uniform3f(su.uGroundColor, pF32[60], pF32[61], pF32[62])
+    gl.uniform3f(su.uFogColor, pF32[64], pF32[65], pF32[66])
+    gl.uniform1f(su.uFogDensity, pF32[67])
+    gl.uniform3f(su.uUnderDark, pF32[68], pF32[69], pF32[70])
+    gl.uniform1f(su.uFogHeight, pF32[71])
+    gl.uniform3f(su.uUnderLight, pF32[72], pF32[73], pF32[74])
+
+    gl.uniform4fv(su.uPointLightPos, pF32, 76, 32)
+    gl.uniform4fv(su.uPointLightCol, pF32, 108, 32)
+
+    // Paint Style stroke uniforms (words 140..151)
+    gl.uniform1f(su.uHeight, pF32[140])
+    gl.uniform1f(su.uRelief, pF32[141])
+    gl.uniform1f(su.uMicro, pF32[142])
+    gl.uniform1f(su.uGloss, pF32[143])
+    gl.uniform1f(su.uTwoTone, pF32[144])
+    gl.uniform1f(su.uStreak, pF32[145])
+    gl.uniform1f(su.uWash, pF32[146])
+    gl.uniform1f(su.uKnifeBias, pF32[147])
+    gl.uniform1f(su.uSwirlAmp, pF32[148])
+    gl.uniform1f(su.uGoldBoost, pF32[149])
+    gl.uniform1f(su.uDabScale, pF32[150])
+    gl.uniform1f(su.uInkLine, pF32[151])
+
+    gl.bindVertexArray(strokeVao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
+
+    for (let i = 0; i < batchCount; i++) {
+      const b = PLAN_BATCHES_START_WORD + i * DRAW_BATCH_WORDS
+      const firstStroke = pU32[b + 0] >>> 0
+      const strokeCount = pU32[b + 1] >>> 0
+      const blendMode = pU32[b + 2] >>> 0
+      const flags = pU32[b + 3] >>> 0
+      const opacity = pF32[b + 20]
+
+      if (strokeCount === 0 || opacity <= 0.001) continue
+
+      if ((flags & BATCH_FLAG_DEPTH_TEST) !== 0) {
+        gl.enable(gl.DEPTH_TEST)
+      } else {
+        gl.disable(gl.DEPTH_TEST)
+      }
+      gl.depthMask((flags & BATCH_FLAG_DEPTH_WRITE) !== 0)
+      gl.uniform1f(su.uPortalClipActive, (flags & BATCH_FLAG_PORTAL_CLIP) !== 0 ? 1.0 : 0.0)
+
+      if (blendMode === BLEND_ADDITIVE) {
+        gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+        gl.enable(gl.BLEND)
+        gl.blendEquation(gl.FUNC_ADD)
+        gl.blendFunc(gl.ONE, gl.ONE)
+        gl.uniform1f(su.uIsAdditive, 1.0)
+        gl.uniform1f(su.uIsTranslucent, 0.0)
+      } else if (blendMode === BLEND_TRANSLUCENT) {
+        gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+        gl.enable(gl.BLEND)
+        gl.blendEquation(gl.FUNC_ADD)
+        gl.blendFuncSeparate(
+          gl.SRC_ALPHA,
+          gl.ONE_MINUS_SRC_ALPHA,
+          gl.ONE,
+          gl.ONE_MINUS_SRC_ALPHA
+        )
+        gl.uniform1f(su.uIsAdditive, 0.0)
+        gl.uniform1f(su.uIsTranslucent, 1.0)
+      } else {
+        // BLEND_OPAQUE
+        gl.disable(gl.BLEND)
+        gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+        gl.uniform1f(su.uIsAdditive, 0.0)
+        gl.uniform1f(su.uIsTranslucent, 0.0)
+      }
+
+      gl.uniformMatrix4fv(su.modelMatrix, false, pF32, b + 4, 16)
+      gl.uniform1f(su.uOpacity, opacity)
+      gl.uniform1f(su.uAwaken, pF32[b + 21])
+      gl.uniform1f(su.uAwakenAge, pF32[b + 22])
+      gl.uniform1f(su.uIrisRadius, pF32[b + 23])
+      gl.uniform1f(su.uRetractRadius, pF32[b + 24])
+      gl.uniform1f(su.uRevealHead, pF32[b + 25])
+      gl.uniform1f(su.uSkyPortalMode, pF32[b + 26])
+      gl.uniform1f(su.uSkyPaletteTint, pF32[b + 27])
+
+      const byteBase = firstStroke * STROKE_STRIDE_BYTES
+      gl.vertexAttribPointer(2, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 0)
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 16)
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 32)
+      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 48)
+      gl.vertexAttribPointer(6, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 64)
+      gl.vertexAttribPointer(7, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 80)
+      gl.vertexAttribPointer(8, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 96)
+      gl.vertexAttribPointer(9, 3, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 112)
+
+      gl.drawElementsInstanced(
+        gl.TRIANGLES,
+        manifest.stripIndexCount,
+        gl.UNSIGNED_SHORT,
+        0,
+        strokeCount
+      )
+    }
+
+    // Resolve MSAA dual attachments into single-sample textures
+    if (targets.samples > 0) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets.msaaFbo)
+
+      gl.readBuffer(gl.COLOR_ATTACHMENT0)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, targets.resolveColorFbo)
+      gl.blitFramebuffer(
+        0,
+        0,
+        targets.w,
+        targets.h,
+        0,
+        0,
+        targets.w,
+        targets.h,
+        gl.COLOR_BUFFER_BIT,
+        gl.NEAREST
+      )
+
+      gl.readBuffer(gl.COLOR_ATTACHMENT1)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, targets.resolveAuxFbo)
+      gl.blitFramebuffer(
+        0,
+        0,
+        targets.w,
+        targets.h,
+        0,
+        0,
+        targets.w,
+        targets.h,
+        gl.COLOR_BUFFER_BIT,
+        gl.NEAREST
+      )
+    }
+
+    // ------------------------------------------------------------------
+    // Fullscreen Post Passes (reset blend/depth/coverage state)
+    // ------------------------------------------------------------------
+    gl.disable(gl.BLEND)
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+    gl.disable(gl.DEPTH_TEST)
+    gl.depthMask(false)
+    gl.bindVertexArray(fullscreenVao)
+
+    const bloomEnabled = pF32[168] > 0.5
+    const bloomThreshold = pF32[169]
+    const lightShaftsEnabled = pF32[170] > 0.5
+
+    if (bloomEnabled) {
+      // Pass 1: Bloom bright + emissive extract -> 1/4 res
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomQuarterA.fbo)
+      gl.viewport(0, 0, targets.qw, targets.qh)
+      gl.useProgram(extractProg.prog)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, targets.colorTex)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, targets.auxTex)
+      gl.uniform1f(extractProg.u.uThreshold, bloomThreshold)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+      // Pass 2 & 3: Tight Gaussian blur H & V (1/4 res)
+      gl.useProgram(blurProg.prog)
+      gl.activeTexture(gl.TEXTURE0)
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomQuarterB.fbo)
+      gl.bindTexture(gl.TEXTURE_2D, targets.bloomQuarterA.tex)
+      gl.uniform2f(blurProg.u.uTexelStep, 1.2 / targets.qw, 0.0)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomQuarterA.fbo)
+      gl.bindTexture(gl.TEXTURE_2D, targets.bloomQuarterB.tex)
+      gl.uniform2f(blurProg.u.uTexelStep, 0.0, 1.2 / targets.qh)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+      // Pass 4 & 5: Wide Gaussian blur H & V (1/12 res)
+      gl.viewport(0, 0, targets.tw, targets.th)
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomTwelfthB.fbo)
+      gl.bindTexture(gl.TEXTURE_2D, targets.bloomQuarterA.tex)
+      gl.uniform2f(blurProg.u.uTexelStep, 1.5 / targets.tw, 0.0)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomTwelfthA.fbo)
+      gl.bindTexture(gl.TEXTURE_2D, targets.bloomTwelfthB.tex)
+      gl.uniform2f(blurProg.u.uTexelStep, 0.0, 1.5 / targets.th)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+    }
+
+    if (lightShaftsEnabled) {
+      // Pass 6: 32-tap radial crepuscular light shafts -> 1/4 res
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.rayTarget.fbo)
+      gl.viewport(0, 0, targets.qw, targets.qh)
+      gl.useProgram(rayProg.prog)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, targets.colorTex)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, targets.auxTex)
+      gl.uniform2f(rayProg.u.uLightScreenPos, pF32[171], pF32[172])
+      gl.uniform1f(rayProg.u.uRayActive, pF32[173])
+      gl.uniform3f(rayProg.u.uRayColor, pF32[174], pF32[175], pF32[176])
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+    }
+
+    // Pass 7: Final Noise-Free Painterly Canvas Composite -> screen
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, targets.w, targets.h)
+    gl.useProgram(compositeProg.prog)
+    const cu = compositeProg.u
+
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, targets.colorTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, targets.auxTex)
+    gl.activeTexture(gl.TEXTURE2)
+    gl.bindTexture(gl.TEXTURE_2D, weaveTex)
+    gl.activeTexture(gl.TEXTURE3)
+    gl.bindTexture(gl.TEXTURE_2D, bloomEnabled ? targets.bloomQuarterA.tex : blackTex)
+    gl.activeTexture(gl.TEXTURE4)
+    gl.bindTexture(gl.TEXTURE_2D, bloomEnabled ? targets.bloomTwelfthA.tex : blackTex)
+    gl.activeTexture(gl.TEXTURE5)
+    gl.bindTexture(gl.TEXTURE_2D, lightShaftsEnabled ? targets.rayTarget.tex : blackTex)
+
+    gl.uniform2f(cu.uResolution, targets.w, targets.h)
+    gl.uniform3f(cu.uCanvas, pF32[152], pF32[153], pF32[154])
+    gl.uniform1f(cu.uWeaveStrength, pF32[155])
+    gl.uniform1f(cu.uWeaveScale, pF32[156])
+    gl.uniform1f(cu.uImpastoRelief, pF32[157])
+    gl.uniform1f(cu.uCreviceAO, pF32[158])
+    gl.uniform1f(cu.uCompositeGloss, pF32[159])
+    gl.uniform1f(cu.uBloomStrength, pF32[160])
+    gl.uniform1f(cu.uRayStrength, pF32[161])
+    gl.uniform1f(cu.uContourStrength, pF32[162])
+    gl.uniform1f(cu.uSaturation, pF32[163])
+    gl.uniform1f(cu.uExposure, pF32[164])
+    gl.uniform1f(cu.uWarmPaper, pF32[165])
+    gl.uniform2f(cu.uWeaveOffset, pF32[166], pF32[167])
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+    requestAnimationFrame(renderFrame)
+  }
+
+  requestAnimationFrame(renderFrame)
+}
+
+boot().catch((err) => {
+  console.error('[Painted Ignition]', err)
+})

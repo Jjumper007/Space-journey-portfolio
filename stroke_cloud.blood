@@ -1,0 +1,457 @@
+namespace painted_ignition
+
+// Stroke Cloud data model: 13-bit per-stroke flags, 6x2 subdivided brushstroke strip mesh,
+// IEC 61966-2-1 sRGB/linear pigment conversion, and 31-float (124-byte) interleaved StrokeBuffer.
+
+// Facing modes packed into bits 0..1 of StrokeFlags
+pub const STROKE_FACING_RIBBON: u32 = 0u32
+pub const STROKE_FACING_SURFACE: u32 = 1u32
+pub const STROKE_FACING_BILLBOARD: u32 = 2u32
+pub const STROKE_FACING_HALO: u32 = 3u32
+
+// Motion modes packed into bits 4..5 of StrokeFlags
+pub const STROKE_MOTION_NONE: u32 = 0u32
+pub const STROKE_MOTION_WIND: u32 = 1u32
+pub const STROKE_MOTION_SWIRL: u32 = 2u32
+pub const STROKE_MOTION_PULSE: u32 = 3u32
+
+// Material body classes packed into bits 6..7 of StrokeFlags
+pub const STROKE_BODY_STANDARD: u32 = 0u32
+pub const STROKE_BODY_WATER: u32 = 1u32
+pub const STROKE_BODY_FOLIAGE: u32 = 2u32
+pub const STROKE_BODY_GOLD_LEAF: u32 = 3u32
+
+@derive(Copy, Eq)
+pub struct StrokeFlags {
+    pub facing: u32 = STROKE_FACING_RIBBON
+    pub unlit: bool = false
+    pub nofog: bool = false
+    pub motion: u32 = STROKE_MOTION_NONE
+    pub body: u32 = STROKE_BODY_STANDARD
+    pub pop: bool = false
+    pub solid: bool = false
+    pub axial: bool = false
+    pub dome: bool = false
+    pub portal_clip: bool = false
+}
+
+pub fn pack_stroke_flags(f: StrokeFlags) -> u32 {
+    let bits: u32 = (f.facing & 3u32)
+    bits = bits | ((if f.unlit { 1u32 } else { 0u32 }) << 2u32)
+    bits = bits | ((if f.nofog { 1u32 } else { 0u32 }) << 3u32)
+    bits = bits | ((f.motion & 3u32) << 4u32)
+    bits = bits | ((f.body & 3u32) << 6u32)
+    bits = bits | ((if f.pop { 1u32 } else { 0u32 }) << 8u32)
+    bits = bits | ((if f.solid { 1u32 } else { 0u32 }) << 9u32)
+    bits = bits | ((if f.axial { 1u32 } else { 0u32 }) << 10u32)
+    bits = bits | ((if f.dome { 1u32 } else { 0u32 }) << 11u32)
+    bits = bits | ((if f.portal_clip { 1u32 } else { 0u32 }) << 12u32)
+    bits
+}
+
+pub fn unpack_stroke_flags(bits: u32) -> StrokeFlags {
+    StrokeFlags {
+        facing: bits & 3u32,
+        unlit: ((bits >> 2u32) & 1u32) == 1u32,
+        nofog: ((bits >> 3u32) & 1u32) == 1u32,
+        motion: (bits >> 4u32) & 3u32,
+        body: (bits >> 6u32) & 3u32,
+        pop: ((bits >> 8u32) & 1u32) == 1u32,
+        solid: ((bits >> 9u32) & 1u32) == 1u32,
+        axial: ((bits >> 10u32) & 1u32) == 1u32,
+        dome: ((bits >> 11u32) & 1u32) == 1u32,
+        portal_clip: ((bits >> 12u32) & 1u32) == 1u32,
+    }
+}
+
+/// Generates the subdivided 6x2 brushstroke strip mesh into caller-provided buffers:
+/// 7 columns (u in 0..=6 / 6.0) x 3 rows (v_uv in 0..=2 / 2.0, v = v_uv - 0.5)
+/// = 21 vertices (105 interleaved f32: [pos_x, pos_y, 0.0, uv_u, uv_v]) and 72 u16 triangle indices.
+pub fn generate_stroke_strip_mesh_into(mut out_verts: [f32], mut out_indices: [u16]) {
+    let segs_u: u32 = STRIP_SEGS_U
+    let segs_v: u32 = STRIP_SEGS_V
+    let cols: u32 = segs_u + 1u32
+    let rows: u32 = segs_v + 1u32
+    if out_verts.len() < STRIP_VERTICES_FLOAT_LEN.to_u64() || out_indices.len() < STRIP_INDEX_COUNT.to_u64() {
+        return
+    }
+
+    let vi: u64 = 0u64
+    for r in 0u32..rows {
+        let v_uv: f32 = r.to_f32() / segs_v.to_f32()
+        let v: f32 = v_uv - 0.5
+        for c in 0u32..cols {
+            let u: f32 = c.to_f32() / segs_u.to_f32()
+            let base = vi * 5u64
+            out_verts[base] = u
+            out_verts[base + 1u64] = v
+            out_verts[base + 2u64] = 0.0
+            out_verts[base + 3u64] = u
+            out_verts[base + 4u64] = v_uv
+            vi += 1u64
+        }
+    }
+
+    let ii: u64 = 0u64
+    for r in 0u32..segs_v {
+        for c in 0u32..segs_u {
+            let i0: u16 = (r * cols + c).to_u16()
+            let i1: u16 = i0 + 1u16
+            let i2: u16 = i0 + cols.to_u16()
+            let i3: u16 = i2 + 1u16
+            out_indices[ii] = i0
+            out_indices[ii + 1u64] = i1
+            out_indices[ii + 2u64] = i3
+            out_indices[ii + 3u64] = i0
+            out_indices[ii + 4u64] = i3
+            out_indices[ii + 5u64] = i2
+            ii += 6u64
+        }
+    }
+}
+
+/// Converts a single sRGB channel in [0, 1] to linear light (IEC 61966-2-1).
+pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0
+    }
+    if c < 0.04045 {
+        return c / 12.92
+    }
+    std.f32.pow((c + 0.055) / 1.055, 2.4)
+}
+
+/// Converts a single linear light channel in [0, 1] to sRGB (IEC 61966-2-1).
+pub fn linear_channel_to_srgb(c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0
+    }
+    if c < 0.0031308 {
+        return c * 12.92
+    }
+    1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+}
+
+/// Converts an 0xRRGGBB sRGB color to linear RGB and applies a value_shift scale factor.
+pub fn hex_to_linear_rgb(hex_rgb: u32, value_shift: f32) -> math.Vec3 {
+    let r = srgb_channel_to_linear(((hex_rgb >> 16u32) & 0xFFu32).to_f32() / 255.0)
+    let g = srgb_channel_to_linear(((hex_rgb >> 8u32) & 0xFFu32).to_f32() / 255.0)
+    let b = srgb_channel_to_linear((hex_rgb & 0xFFu32).to_f32() / 255.0)
+    if value_shift != 0.0 {
+        let k = std.f32.max(0.05, 1.0 + value_shift)
+        return math.Vec3.new(
+            std.f32.max(0.0, r * k),
+            std.f32.max(0.0, g * k),
+            std.f32.max(0.0, b * k),
+        )
+    }
+    math.Vec3.new(r, g, b)
+}
+
+/// Rec. 709 sRGB luminance in [0, 1] for an 0xRRGGBB color.
+pub fn srgb_luminance_hex(hex_rgb: u32) -> f32 {
+    let r = ((hex_rgb >> 16u32) & 0xFFu32).to_f32() / 255.0
+    let g = ((hex_rgb >> 8u32) & 0xFFu32).to_f32() / 255.0
+    let b = (hex_rgb & 0xFFu32).to_f32() / 255.0
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+@derive(Copy)
+pub struct BoundingSphere {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct StrokeSpec {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub part_id: f32 = 0.0
+    pub dir: math.Vec3 = math.Vec3.X
+    pub len: f32 = 1.0
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub wid: f32 = 0.28
+    pub color: math.Vec3 = math.Vec3.ONE
+    pub emit: f32 = 0.0
+    pub seed: f32 = -1.0
+    pub brush: u32 = 0u32
+    pub pressure: f32 = -1.0
+    pub flags: StrokeFlags = StrokeFlags {}
+    pub delay: f32 = 0.05
+    pub grow: f32 = 0.18
+    pub ao: f32 = 1.0
+    pub layer_pass: f32 = 1.0
+    pub bend: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub sway: f32 = 0.0
+    pub aux: f32 = 0.0
+    pub kappa_along: f32 = 0.0
+    pub kappa_across: f32 = 0.0
+    pub sun_vis: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct LayeredStrokeOptions {
+    pub under: bool = true
+    pub top: bool = false
+    pub under_scale: f32 = 1.42
+    pub top_scale: f32 = 0.56
+    pub under_brush: u32 = 2u32
+    pub top_brush: u32 = 6u32
+    pub override_under_brush: bool = false
+}
+
+pub struct HaloRingSpec {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 2.0
+    pub count: u32 = 12u32
+    pub color: math.Vec3 = math.Vec3.new(1.0, 0.70, 0.35)
+    pub emit: f32 = 0.8
+    pub brush: u32 = 0u32
+    pub width: f32 = 0.24
+    pub arc_fill: f32 = 0.62
+    pub speed: f32 = 0.18
+    pub seed: f32 = 0.1
+    pub dome: bool = false
+    pub portal_clip: bool = false
+    pub body: u32 = STROKE_BODY_STANDARD
+    pub bend: f32 = 0.14
+    pub phase_offset: f32 = 0.0
+}
+
+/// CPU-side builder holding interleaved 31-float (124-byte) brushstroke instances and AABB bounds.
+pub struct StrokeBuffer {
+    pub data: Vec<f32>
+    pub count: u32
+    pub min_v: math.Vec3
+    pub max_v: math.Vec3
+    pub max_extent: f32
+}
+
+pub fn StrokeBuffer.with_capacity(stroke_cap: u32) -> StrokeBuffer {
+    let cap: u64 = if stroke_cap < 16u32 { 16u64 } else { stroke_cap.to_u64() }
+    StrokeBuffer {
+        data: Vec.with_capacity<f32>(cap * STROKE_FLOATS.to_u64()),
+        count: 0u32,
+        min_v: math.Vec3.splat(std.f32.INFINITY),
+        max_v: math.Vec3.splat(std.f32.NEG_INFINITY),
+        max_extent: 1.0,
+    }
+}
+
+pub fn StrokeBuffer.new() -> StrokeBuffer {
+    StrokeBuffer.with_capacity(512u32)
+}
+
+priv fn normalize_or_fallback(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let len_sq = v.length_sq()
+    if !std.f32.is_finite(len_sq) || len_sq < 1e-12 {
+        return fallback
+    }
+    v.scale(1.0 / std.f32.sqrt(len_sq))
+}
+
+priv fn sanitize_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Appends one brushstroke in the exact 31-float interleaved ABI layout.
+pub fn add_stroke(mut buf: StrokeBuffer, spec: StrokeSpec) {
+    let px = sanitize_finite(spec.pos.x, 0.0)
+    let py = sanitize_finite(spec.pos.y, 0.0)
+    let pz = sanitize_finite(spec.pos.z, 0.0)
+    let dir = normalize_or_fallback(spec.dir, math.Vec3.X)
+    let normal = normalize_or_fallback(spec.normal, math.Vec3.Y)
+
+    let len = std.f32.max(0.01, sanitize_finite(spec.len, 1.0))
+    let wid = std.f32.max(0.005, sanitize_finite(spec.wid, len * 0.28))
+    let brush: u32 = if spec.brush > 15u32 { 15u32 } else { spec.brush }
+    let flags_bits = pack_stroke_flags(spec.flags)
+
+    let seed = if spec.seed < 0.0 || !std.f32.is_finite(spec.seed) {
+        std.f32.fract(buf.count.to_f32() * 0.6180339887)
+    } else {
+        spec.seed
+    }
+
+    let delay = sanitize_finite(spec.delay, 0.05)
+    let grow = std.f32.max(0.02, sanitize_finite(spec.grow, 0.18))
+    let ao = sanitize_finite(spec.ao, 1.0)
+    let layer_pass = sanitize_finite(spec.layer_pass, 1.0)
+
+    let pressure = if spec.pressure < 0.0 || !std.f32.is_finite(spec.pressure) {
+        if (flags_bits & 3u32) == STROKE_FACING_SURFACE {
+            std.f32.max(0.02, std.f32.max(0.0, layer_pass) * wid * 0.45 + seed * wid * 0.35)
+        } else {
+            0.0
+        }
+    } else {
+        spec.pressure
+    }
+
+    let bend = sanitize_finite(spec.bend, 0.0)
+    let lift = sanitize_finite(spec.lift, 0.0)
+    let sway = sanitize_finite(spec.sway, 0.0)
+    let aux = sanitize_finite(spec.aux, 0.0)
+    let kappa_along = sanitize_finite(spec.kappa_along, 0.0)
+    let kappa_across = sanitize_finite(spec.kappa_across, 0.0)
+    let sun_vis = std.f32.clamp(sanitize_finite(spec.sun_vis, 1.0), 0.0, 1.0)
+
+    // [0..4] aPosPart
+    buf.data.push(px)
+    buf.data.push(py)
+    buf.data.push(pz)
+    buf.data.push(sanitize_finite(spec.part_id, 0.0))
+    // [4..8] aDirLen
+    buf.data.push(dir.x)
+    buf.data.push(dir.y)
+    buf.data.push(dir.z)
+    buf.data.push(len)
+    // [8..12] aNormWid
+    buf.data.push(normal.x)
+    buf.data.push(normal.y)
+    buf.data.push(normal.z)
+    buf.data.push(wid)
+    // [12..16] aColEmit
+    buf.data.push(std.f32.max(0.0, sanitize_finite(spec.color.x, 1.0)))
+    buf.data.push(std.f32.max(0.0, sanitize_finite(spec.color.y, 1.0)))
+    buf.data.push(std.f32.max(0.0, sanitize_finite(spec.color.z, 1.0)))
+    buf.data.push(sanitize_finite(spec.emit, 0.0))
+    // [16..20] aStyle
+    buf.data.push(seed)
+    buf.data.push(brush.to_f32())
+    buf.data.push(pressure)
+    buf.data.push(flags_bits.to_f32())
+    // [20..24] aReveal
+    buf.data.push(delay)
+    buf.data.push(grow)
+    buf.data.push(ao)
+    buf.data.push(layer_pass)
+    // [24..28] aShape
+    buf.data.push(bend)
+    buf.data.push(lift)
+    buf.data.push(sway)
+    buf.data.push(aux)
+    // [28..31] aCurvature
+    buf.data.push(kappa_along)
+    buf.data.push(kappa_across)
+    buf.data.push(sun_vis)
+
+    let p = math.Vec3.new(px, py, pz)
+    buf.min_v = buf.min_v.min(p)
+    buf.max_v = buf.max_v.max(p)
+    let extent = std.f32.max(len, std.f32.max(wid, std.f32.abs(lift)))
+    if extent > buf.max_extent {
+        buf.max_extent = extent
+    }
+    buf.count += 1u32
+}
+
+/// Emits a layered stroke stack (optional solid under pass + main pass + optional bright top accent)
+/// with monotonic physical pressure lift to prevent coplanar Z-fighting.
+pub fn add_layered_stroke(mut buf: StrokeBuffer, spec: StrokeSpec, opts: LayeredStrokeOptions) {
+    let base_len = std.f32.max(0.01, sanitize_finite(spec.len, 1.0))
+    let base_wid = std.f32.max(0.005, sanitize_finite(spec.wid, base_len * 0.28))
+    let base_lift = sanitize_finite(spec.lift, 0.0)
+    let base_delay = sanitize_finite(spec.delay, 0.08)
+    let main_pressure = if spec.pressure < 0.0 { base_wid * 0.6 } else { spec.pressure }
+
+    if opts.under {
+        let under_flags = spec.flags
+        under_flags.solid = true
+        let under_spec = spec
+        under_spec.len = base_len * opts.under_scale
+        under_spec.wid = base_wid * opts.under_scale
+        under_spec.color = spec.color.scale(0.95)
+        under_spec.lift = base_lift - 0.025
+        under_spec.pressure = 0.0
+        under_spec.delay = std.f32.max(0.01, base_delay - 0.04)
+        under_spec.layer_pass = 0.0
+        under_spec.brush = if opts.override_under_brush { opts.under_brush } else { spec.brush }
+        under_spec.flags = under_flags
+        add_stroke(mut buf, under_spec)
+    }
+
+    let main_spec = spec
+    main_spec.pressure = main_pressure
+    main_spec.layer_pass = 1.0
+    add_stroke(mut buf, main_spec)
+
+    if opts.top {
+        let top_flags = spec.flags
+        top_flags.pop = true
+        let top_spec = spec
+        top_spec.len = base_len * opts.top_scale
+        top_spec.wid = base_wid * opts.top_scale * 1.12
+        top_spec.color = spec.color.scale(1.14)
+        top_spec.lift = base_lift + 0.02
+        top_spec.pressure = main_pressure + base_wid * 0.6
+        top_spec.delay = std.f32.min(0.96, base_delay + 0.05)
+        top_spec.layer_pass = 2.0
+        top_spec.brush = opts.top_brush
+        top_spec.flags = top_flags
+        add_stroke(mut buf, top_spec)
+    }
+}
+
+/// Emits a concentric Halo ring of orbiting dashes around `ring.center` in the camera plane.
+pub fn add_halo_ring(mut buf: StrokeBuffer, ring: HaloRingSpec) {
+    let n: u32 = if ring.count < 3u32 { 3u32 } else { ring.count }
+    let circumference = std.f32.TAU * std.f32.max(0.05, ring.radius)
+    let dash_len = (circumference / n.to_f32()) * ring.arc_fill
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_HALO,
+        unlit: true,
+        nofog: ring.dome,
+        motion: STROKE_MOTION_SWIRL,
+        body: ring.body,
+        dome: ring.dome,
+        portal_clip: ring.portal_clip,
+    }
+    for i in 0u32..n {
+        let ang = ring.phase_offset + (i.to_f32() / n.to_f32()) * std.f32.TAU
+        add_stroke(mut buf, StrokeSpec {
+            pos: ring.center,
+            dir: math.Vec3.X,
+            normal: math.Vec3.Z,
+            len: dash_len,
+            wid: ring.width,
+            color: ring.color,
+            emit: ring.emit,
+            brush: ring.brush,
+            pressure: 0.0,
+            flags: flags,
+            delay: 0.04,
+            bend: ring.bend,
+            lift: ring.radius,
+            sway: ring.speed,
+            aux: ang,
+            seed: std.f32.fract(ring.seed + i.to_f32() * 0.137),
+        })
+    }
+}
+
+/// Computes an enclosing bounding sphere padded by the maximum stroke extent + margin.
+pub fn bounding_sphere(buf: StrokeBuffer) -> BoundingSphere {
+    if buf.count == 0u32 {
+        return BoundingSphere { center: math.Vec3.ZERO, radius: 1.0 }
+    }
+    let center = buf.min_v.add(buf.max_v).scale(0.5)
+    let half = buf.max_v.sub(center)
+    let radius = half.length() + buf.max_extent + 2.0
+    BoundingSphere { center: center, radius: radius }
+}
+
+/// Copies `buf.data` into `dst_strokes` starting at `start_stroke * 31` floats and returns copied stroke count.
+pub fn copy_into_slab(buf: StrokeBuffer, mut dst_strokes: [f32], start_stroke: u32) -> u32 {
+    let start_float: u64 = start_stroke.to_u64() * STROKE_FLOATS.to_u64()
+    if start_float >= dst_strokes.len() || buf.count == 0u32 {
+        return 0u32
+    }
+    let avail_strokes: u64 = (dst_strokes.len() - start_float) / STROKE_FLOATS.to_u64()
+    let copy_strokes: u64 = if avail_strokes < buf.count.to_u64() { avail_strokes } else { buf.count.to_u64() }
+    let copy_floats: u64 = copy_strokes * STROKE_FLOATS.to_u64()
+    for i in 0u64..copy_floats {
+        dst_strokes[start_float + i] = buf.data[i]
+    }
+    copy_strokes.to_u32()
+}

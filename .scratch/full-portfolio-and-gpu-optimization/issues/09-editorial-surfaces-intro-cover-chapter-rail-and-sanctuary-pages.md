@@ -1,0 +1,12 @@
+# 09: Stateless Vanilla Editorial Surfaces — Intro Cover, Chapter Rail, and Three-Act Sanctuary Pages
+
+**What to build:** All four editorial 2D surfaces—the opening `Intro Cover`, the edge `Chapter Rail`, the frameless three-act `Sanctuary Pages` for every `Discipline Sanctuary` and `Project Sanctuary`, and keyboard clean-canvas mode (`H`)—render in dependency-free vanilla HTML/CSS/JS projected strictly from Blood's `FramePlan` state (`0` React, `0` external JS libraries), unifying scroll flight, direct chapter jumps (`[` / `]` or rail clicks), interactive Act 2/3 project and `Companion Robot` controls, and sculptural typography.
+
+**Blocked by:** 03: One Thread, Glider, and Unified Scroll Flight Choreography
+
+**Status:** ready-for-agent
+
+- [ ] On initial load (unless bypassed by `?shot=`), Blood starts in the `Intro Cover` state over the `Entry Corridor` while the thin DOM projector renders the editorial cover with subtle pointer parallax (`--intro-px`, `--intro-py`, suppressed on coarse pointers and reduced motion) and smoothly dismisses it into `One Thread` scroll flight upon click, `Enter`, wheel scroll, or vertical touch swipe.
+- [ ] Once flight begins, the edge `Chapter Rail` reflects Blood's normalized `One Thread` timeline progress and active `Sanctuary` stop without per-frame DOM thrash, supporting direct smooth jumps to any of the seven `Sanctuaries` via rail clicks or `[` and `]` keyboard shortcuts (while signaling the `Web Worker` to prioritize that `Sanctuary`'s stream if still downloading).
+- [ ] Entering any `Sanctuary` inspection range unfolds its frameless 3-act `Sanctuary Page` in the choreographed negative-space text zone (`left` or `right`) using local *Schibsted Grotesk* and *IBM Plex Mono* fonts: sculptural multi-segment headlines, prose, metrics, external GitHub links, Act 2 interactive selectors for `ValenHack` routes, `DataHelper` modes, and `AYA` audit cases (with keyboard arrow navigation), and Act 3 `Companion Robot` Q&A prompt dialogue in `Python & AI`—sending all selections back to Blood via `FrameInput` action codes.
+- [ ] Pressing `H` toggles *Clean Canvas* mode in Blood (ignoring shortcuts when focus is inside an editable element), cleanly hiding and restoring all 2D editorial surfaces while keeping 3D flight and `P` / `1–5` `Paint Style` shortcuts active; native `blood test` and browser E2E checks verify state transitions, accessibility attributes, and zero console errors.

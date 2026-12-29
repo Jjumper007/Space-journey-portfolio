@@ -1,0 +1,1484 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Painted Ignition — Arquitectura del Render 3D: Blood WASM vs Original</title>
+  <style>
+    :root {
+      --bg: #0b0a0f;
+      --bg-elev: #13111a;
+      --bg-card: #181622;
+      --bg-card-hover: #1f1c2c;
+      --border: rgba(255, 240, 214, 0.1);
+      --border-strong: rgba(255, 240, 214, 0.22);
+      --text: #f3ede2;
+      --text-dim: #a9a197;
+      --text-muted: #766f68;
+      --blood: #ff8648;
+      --blood-soft: rgba(255, 134, 72, 0.14);
+      --blood-glow: rgba(255, 134, 72, 0.35);
+      --orig: #64a8ff;
+      --orig-soft: rgba(100, 168, 255, 0.14);
+      --orig-glow: rgba(100, 168, 255, 0.32);
+      --gold: #e8c07d;
+      --gold-soft: rgba(232, 192, 125, 0.14);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.14);
+      --warn: #facc15;
+      --warn-soft: rgba(250, 204, 21, 0.14);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+      --radius: 14px;
+      --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 520px at 14% -5%, rgba(255, 134, 72, 0.11), transparent 60%),
+        radial-gradient(850px 500px at 88% 8%, rgba(100, 168, 255, 0.1), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(14px);
+      background: rgba(11, 10, 15, 0.82);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1260px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-size: 15px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--blood), var(--gold));
+      box-shadow: 0 0 12px var(--blood-glow);
+    }
+    .nav-links {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--text-dim);
+      text-decoration: none;
+      font-size: 13px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      transition: all 0.18s ease;
+    }
+    .nav-links a:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    /* Layout */
+    main {
+      max-width: 1260px;
+      margin: 0 auto;
+      padding: 36px 24px 96px;
+    }
+    section {
+      margin-top: 56px;
+      scroll-margin-top: 76px;
+    }
+    .section-eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--gold);
+      margin-bottom: 6px;
+    }
+    h1 {
+      font-size: clamp(28px, 4vw, 44px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin-bottom: 14px;
+    }
+    h2 {
+      font-size: clamp(21px, 2.5vw, 28px);
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+    h3 {
+      font-size: 16px;
+      letter-spacing: -0.01em;
+      margin-bottom: 6px;
+    }
+    .lead {
+      color: var(--text-dim);
+      max-width: 78ch;
+      font-size: 15.5px;
+    }
+
+    .pill-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-family: var(--mono);
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+    .pill.blood { border-color: rgba(255, 134, 72, 0.4); color: var(--blood); background: var(--blood-soft); }
+    .pill.orig { border-color: rgba(100, 168, 255, 0.4); color: var(--orig); background: var(--orig-soft); }
+    .pill.gold { border-color: rgba(232, 192, 125, 0.4); color: var(--gold); background: var(--gold-soft); }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px;
+      margin-top: 28px;
+    }
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 2px;
+      background: linear-gradient(90deg, var(--blood), var(--gold));
+      opacity: 0.7;
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      font-family: var(--mono);
+    }
+    .kpi-val {
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      margin: 4px 0 2px;
+      color: var(--text);
+    }
+    .kpi-val span { color: var(--ok); font-size: 14px; font-weight: 700; margin-left: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--text-muted); font-family: var(--mono); }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      margin-top: 20px;
+    }
+    @media (max-width: 900px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .card.blood-accent { border-color: rgba(255, 134, 72, 0.35); }
+    .card.orig-accent { border-color: rgba(100, 168, 255, 0.35); }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .badge.blood { background: var(--blood-soft); color: var(--blood); }
+    .badge.orig { background: var(--orig-soft); color: var(--orig); }
+    .badge.ok { background: var(--ok-soft); color: var(--ok); }
+    .badge.warn { background: var(--warn-soft); color: var(--warn); }
+    .badge.danger { background: var(--danger-soft); color: var(--danger); }
+
+    /* Section 1: Stroke Anatomy Canvas */
+    .stroke-lab {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 18px;
+      margin-top: 20px;
+    }
+    @media (max-width: 940px) {
+      .stroke-lab { grid-template-columns: 1fr; }
+    }
+    .canvas-box {
+      background: #0d0c12;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    #strokeCanvas {
+      width: 100%;
+      height: 310px;
+      border-radius: 10px;
+      background: radial-gradient(circle at 50% 45%, #1c1928 0%, #0d0c10 78%);
+      display: block;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      padding-top: 4px;
+    }
+    .ctrl label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--text-dim);
+      margin-bottom: 4px;
+    }
+    .ctrl input[type="range"] {
+      width: 100%;
+      accent-color: var(--blood);
+      cursor: pointer;
+    }
+    .toggle-group {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text-dim);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { color: var(--text); border-color: var(--gold); }
+    .btn.active {
+      background: var(--blood-soft);
+      color: var(--blood);
+      border-color: var(--blood);
+    }
+    .btn.primary {
+      background: linear-gradient(135deg, #ff8648, #e8a75d);
+      color: #140f0c;
+      border: none;
+      font-weight: 700;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+
+    /* Instance Attribute List */
+    .attr-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .attr-item {
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: grid;
+      grid-template-columns: 52px 115px 1fr;
+      gap: 8px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .attr-item:hover, .attr-item.active {
+      border-color: var(--blood);
+      background: rgba(255, 134, 72, 0.08);
+    }
+    .attr-loc { font-family: var(--mono); font-size: 11px; color: var(--gold); }
+    .attr-name { font-family: var(--mono); font-weight: 700; color: var(--text); }
+    .attr-desc { color: var(--text-dim); font-size: 12px; }
+
+    /* Section 2: Architecture Flow Comparison */
+    .flow-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 18px;
+    }
+    .pipe-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .pipe-step {
+      position: relative;
+      padding: 13px 15px;
+      border-radius: 10px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      transition: all 0.25s ease;
+    }
+    .pipe-step.pulse-blood {
+      border-color: var(--blood);
+      box-shadow: 0 0 0 1px var(--blood), 0 0 22px var(--blood-glow);
+      transform: translateX(4px);
+    }
+    .pipe-step.pulse-orig {
+      border-color: var(--orig);
+      box-shadow: 0 0 0 1px var(--orig), 0 0 22px var(--orig-glow);
+      transform: translateX(4px);
+    }
+    .pipe-step-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+    .pipe-step-title { font-weight: 700; font-size: 13.5px; }
+    .pipe-step-time { font-family: var(--mono); font-size: 11.5px; color: var(--gold); }
+    .pipe-step p { font-size: 12.5px; color: var(--text-dim); }
+    .arrow-down {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+      line-height: 1;
+      margin: -4px 0;
+    }
+
+    /* Section 3: 6-Pass MRT Explorer */
+    .mrt-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .pass-node {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+      position: relative;
+    }
+    .pass-node:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+    .pass-node.active {
+      border-color: var(--blood);
+      background: linear-gradient(180deg, rgba(255, 134, 72, 0.12), var(--bg-card));
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+    .pass-num { font-family: var(--mono); font-size: 11px; color: var(--gold); }
+    .pass-name { font-weight: 700; font-size: 13.5px; margin: 4px 0; }
+    .pass-res { font-family: var(--mono); font-size: 11px; color: var(--text-muted); }
+
+    .pass-detail {
+      margin-top: 14px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 20px;
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 860px) {
+      .pass-detail { grid-template-columns: 1fr; }
+    }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .kv {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .kv-k { font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); text-transform: uppercase; }
+    .kv-v { font-family: var(--mono); font-size: 12.5px; color: var(--text); margin-top: 3px; }
+
+    /* Section 4: Linear Memory Map */
+    .mem-bar {
+      display: flex;
+      height: 54px;
+      border-radius: 11px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      margin-top: 18px;
+      background: var(--bg-elev);
+    }
+    .mem-seg {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: #0e0c12;
+      cursor: pointer;
+      transition: filter 0.15s ease, transform 0.15s ease;
+      overflow: hidden;
+      white-space: nowrap;
+      padding: 0 6px;
+      border-right: 1px solid rgba(0, 0, 0, 0.3);
+    }
+    .mem-seg:hover, .mem-seg.active { filter: brightness(1.18); }
+    .mem-detail {
+      margin-top: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    /* Section 5: Benchmark Bars */
+    .chart-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin-top: 16px;
+    }
+    .bar-row {
+      margin-top: 14px;
+    }
+    .bar-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      margin-bottom: 6px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .bar-label strong { font-weight: 600; }
+    .bar-label span { font-family: var(--mono); font-size: 12px; color: var(--text-dim); }
+    .bar-track {
+      height: 11px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      overflow: hidden;
+      margin-bottom: 5px;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .bar-fill.blood { background: linear-gradient(90deg, #ff7a38, #f2b46d); }
+    .bar-fill.orig { background: linear-gradient(90deg, #4f8ef7, #8ec5ff); }
+    .bar-fill.ok { background: linear-gradient(90deg, #22c55e, #86efac); }
+    .bar-fill.warn { background: linear-gradient(90deg, #eab308, #fde047); }
+    .bar-fill.danger { background: linear-gradient(90deg, #ef4444, #fca5a5); }
+
+    .legend {
+      display: flex;
+      gap: 16px;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--text-dim);
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+    .legend i {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    /* Section 6: Hardware Estimator */
+    .fps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    @media (max-width: 820px) {
+      .fps-grid { grid-template-columns: 1fr; }
+    }
+    .fps-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .fps-num {
+      font-size: 32px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-family: var(--mono);
+      margin: 6px 0 2px;
+    }
+    .fps-num.ok { color: var(--ok); }
+    .fps-num.warn { color: var(--warn); }
+    .fps-num.danger { color: var(--danger); }
+
+    .callout {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 11px;
+      background: var(--gold-soft);
+      border: 1px solid rgba(232, 192, 125, 0.35);
+      font-size: 13px;
+      color: var(--text);
+    }
+    .callout strong { color: var(--gold); }
+
+    footer {
+      margin-top: 64px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-family: var(--mono);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Painted Ignition · Render 3D Comparativo</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#stroke-cloud">1. Stroke Cloud 3D</a>
+        <a href="#arquitectura">2. Blood vs Original</a>
+        <a href="#mrt-pipeline">3. Pipeline MRT (6+1 pases)</a>
+        <a href="#abi-memoria">4. Memoria Linear WASM</a>
+        <a href="#benchmarks">5. Benchmarks RTX 5070</a>
+        <a href="#estimador">6. PC Gama Baja & Móvil</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <div>
+      <div class="section-eyebrow">Arquitectura Gráfica · Comparativa Técnica</div>
+      <h1>Cómo funciona el Render 3D de Painted Ignition</h1>
+      <p class="lead">
+        En lugar de renderizar mallas PBR con un filtro 2D tipo Kuwahara (que "nada" al mover la cámara y emborrona siluetas),
+        <strong>Painted Ignition</strong> construye todo el universo con millones de <strong>pinceladas 3D instanciadas en espacio mundo</strong>
+        (<code>Stroke Cloud</code>) que escriben en un framebuffer dual MRT (<code>Color + Aux</code>) y se componen como pintura al óleo o acuarela sobre lienzo.
+        Esta guía compara el <strong>Original (<code>paintbrushrework</code>)</strong> con el <strong>Rewrite en Blood WASM (<code>blood-rewrite</code>)</strong>.
+      </p>
+
+      <div class="pill-row">
+        <span class="pill blood">● Rewrite: Blood → wasm32 (213 KB) + Vanilla WebGL2 (75 KB) · 0 deps</span>
+        <span class="pill orig">● Original: React 19 + R3F + Three.js (1.50 MB core + 30.6 MB .bin)</span>
+        <span class="pill gold">● Hardware medido: RTX 5070 Laptop · 1920×1080 · Chrome 157</span>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Bundle Core (raw)</div>
+          <div class="kpi-val">289.7 KB <span>5.2×</span></div>
+          <div class="kpi-sub">vs 1,497.7 KB (Original)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Time to First Frame</div>
+          <div class="kpi-val">351 ms <span>2.9×</span></div>
+          <div class="kpi-sub">vs 1,034 ms (Mediana 3x)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">JS Heap (Idle)</div>
+          <div class="kpi-val">1.86 MB <span>33×</span></div>
+          <div class="kpi-sub">vs 60.8 MB (+17.2 MB WASM fija)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">CPU / Frame (1:1)</div>
+          <div class="kpi-val">0.16 ms <span>2.9×</span></div>
+          <div class="kpi-sub">5.3 µs WASM vs 0.46–3.71 ms</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Allocs / Frame</div>
+          <div class="kpi-val">0 B <span>Zero-GC</span></div>
+          <div class="kpi-sub">vs +5.2 MB / 3s en R3F+Three</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Shaders / Programs</div>
+          <div class="kpi-val">10 / 5 <span>3×</span></div>
+          <div class="kpi-sub">vs 30 shaders / 15 programs</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 1: STROKE CLOUD ANATOMY -->
+    <section id="stroke-cloud">
+      <div class="section-eyebrow">01 · La Primitiva Fundamental</div>
+      <h2>El Universo entero es una sola tira curva 6×2 instanciada</h2>
+      <p class="lead">
+        Tanto el original como el rewrite reducen toda la geometría 3D — <code>Entry Corridor</code>, <code>Anchor Monoliths</code>,
+        <code>Event Horizon</code>, <code>Alignment Beams</code> y <code>Painted Sky Dome</code> — a una <strong>única malla base de 21 vértices y 24 triángulos</strong>
+        instanciada miles de veces. Cada pincelada ocupa exactamente <strong>124 bytes (31 floats)</strong> en GPU y lee su perfil del <strong>Brush Tip Atlas</strong> (4×4 pinceles en 2048×1024).
+      </p>
+
+      <div class="stroke-lab">
+        <div class="canvas-box">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <strong style="font-size:13.5px;">Laboratorio interactivo de una pincelada 3D (6×2 strip)</strong>
+            <div class="toggle-group" id="atlasModeBtns">
+              <button class="btn active" data-mode="painted">Pintura Final</button>
+              <button class="btn" data-mode="wire">Malla 6×2 (24 tris)</button>
+              <button class="btn" data-mode="height">Atlas R: Altura Impasto</button>
+              <button class="btn" data-mode="alpha">Atlas G: Cobertura</button>
+              <button class="btn" data-mode="streak">Atlas B: Cerdas</button>
+            </div>
+          </div>
+          <canvas id="strokeCanvas" width="760" height="310"></canvas>
+          <div class="controls">
+            <div class="ctrl">
+              <label><span>Curvatura (aShape.x)</span><span id="valBend">0.42</span></label>
+              <input id="slBend" type="range" min="-0.85" max="0.85" step="0.01" value="0.42" />
+            </div>
+            <div class="ctrl">
+              <label><span>Paint Front (uAwaken)</span><span id="valAwaken">0.78</span></label>
+              <input id="slAwaken" type="range" min="0.05" max="1.0" step="0.01" value="0.78" />
+            </div>
+            <div class="ctrl">
+              <label><span>Escala pincel (uDabScale)</span><span id="valScale">1.00</span></label>
+              <input id="slScale" type="range" min="0.6" max="1.45" step="0.01" value="1.0" />
+            </div>
+            <div class="ctrl">
+              <label><span>Relieve Impasto (uRelief)</span><span id="valRelief">0.85</span></label>
+              <input id="slRelief" type="range" min="0.0" max="1.4" step="0.01" value="0.85" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <h3>Estructura por instancia: 124 bytes</h3>
+            <span class="badge blood">31 × f32</span>
+          </div>
+          <p style="font-size:12.5px; color:var(--text-dim); margin-bottom:6px;">
+            En el rewrite viven contiguos en un único VBO estático en GPU (<code>2.63 MB</code> para todo el universo de entrada). Haz clic en un atributo:
+          </p>
+          <div class="attr-list" id="attrList">
+            <div class="attr-item active" data-attr="pos">
+              <span class="attr-loc">loc 2</span>
+              <span class="attr-name">aPosPart (vec4)</span>
+              <span class="attr-desc">Ancla 3D en mundo (xyz) + orden a lo largo del trazo (w)</span>
+            </div>
+            <div class="attr-item" data-attr="dir">
+              <span class="attr-loc">loc 3</span>
+              <span class="attr-name">aDirLen (vec4)</span>
+              <span class="attr-desc">Tangente del pincel (xyz) + longitud de la pincelada (w)</span>
+            </div>
+            <div class="attr-item" data-attr="norm">
+              <span class="attr-loc">loc 4</span>
+              <span class="attr-name">aNormWid (vec4)</span>
+              <span class="attr-desc">Normal de superficie (xyz) + ancho de la pincelada (w)</span>
+            </div>
+            <div class="attr-item" data-attr="col">
+              <span class="attr-loc">loc 5</span>
+              <span class="attr-name">aColEmit (vec4)</span>
+              <span class="attr-desc">Pigmento RGB lineal + emisión HDR para Bloom / Light Shafts</span>
+            </div>
+            <div class="attr-item" data-attr="style">
+              <span class="attr-loc">loc 6</span>
+              <span class="attr-name">aStyle (vec4)</span>
+              <span class="attr-desc">Seed, índice Brush Tip (0–15), presión y bitmask de flags</span>
+            </div>
+            <div class="attr-item" data-attr="reveal">
+              <span class="attr-loc">loc 7</span>
+              <span class="attr-name">aReveal (vec4)</span>
+              <span class="attr-desc">Delay &amp; span del Paint Front + AO baked + brillo húmedo</span>
+            </div>
+            <div class="attr-item" data-attr="shape">
+              <span class="attr-loc">loc 8</span>
+              <span class="attr-name">aShape (vec4)</span>
+              <span class="attr-desc">Bend lateral, lift en arco, amplitud de sway/swirl</span>
+            </div>
+            <div class="attr-item" data-attr="curv">
+              <span class="attr-loc">loc 9</span>
+              <span class="attr-name">aCurvature (vec3)</span>
+              <span class="attr-desc">Curvatura local + visibilidad solar directa (sunVis)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: ARCHITECTURE COMPARISON -->
+    <section id="arquitectura">
+      <div class="section-eyebrow">02 · Comparativa por Frame (CPU → GPU)</div>
+      <h2>Blood WASM + Vanilla WebGL2 vs React + R3F + Three.js</h2>
+      <div class="flow-header">
+        <p class="lead">
+          Ambos ejecutan visualmente la misma idea pictórica en GPU, pero el camino desde el evento de entrada hasta los comandos WebGL2 cambia radicalmente.
+        </p>
+        <button class="btn primary" id="btnSimFrame">▶ Simular 1 Frame en paralelo</button>
+      </div>
+
+      <div class="grid-2">
+        <!-- BLOOD REWRITE -->
+        <div class="card blood-accent">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+            <div>
+              <span class="badge blood">BLOOD REWRITE (blood-rewrite)</span>
+              <h3 style="margin-top:6px;">Cruce único WASM + FramePlan declarativo</h3>
+            </div>
+            <div style="text-align:right; font-family:var(--mono); font-size:12px;">
+              <div style="color:var(--ok); font-weight:700;">0.16–0.35 ms CPU</div>
+              <div style="color:var(--text-muted);">0 heap allocs</div>
+            </div>
+          </div>
+
+          <div class="pipe-col" id="colBlood">
+            <div class="pipe-step" data-step="0">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">1. Captura de inputs → FrameInput (64 B)</span>
+                <span class="pipe-step-time">~0.005 ms</span>
+              </div>
+              <p><code>host.js</code> escribe 16 floats/u32 (scroll, puntero, drag, tecla estilo 1–5) directamente en la vista cacheada de memoria lineal WASM. Cero objetos nuevos.</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="1">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">2. Único cruce FFI: exports.ignition_frame()</span>
+                <span class="pipe-step-time">0.0053 ms (5.3 µs)</span>
+              </div>
+              <p>Blood actualiza cámara reversible, apertura del <code>Event Horizon</code>, retracción de <code>Alignment Beams</code>, interpolación de <code>Paint Style</code>, proyección de light shafts y rellena <code>FramePlan</code> (3,808 B) con hasta 24 <code>DrawBatch</code>.</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="2">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">3. Envío WebGL2 directo (sin grafo de escena)</span>
+                <span class="pipe-step-time">~0.14 ms</span>
+              </div>
+              <p>Bucle plano sobre 9–14 <code>DrawBatch</code> desde 1 único VBO estático: <strong>16–21 draw calls</strong>, <strong>5 cambios de shader</strong>, <strong>11 binds de FBO</strong>. Sin reconciliación DOM ni traversals.</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="3">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">4. GPU ejecuta MRT + 6 pases Post-FX → Pantalla</span>
+                <span class="pipe-step-time">p50 1.10–2.54 ms GPU</span>
+              </div>
+              <p>Memoria lineal fija de <code>17.19 MB</code> y JS Heap de <code>1.86 MB</code>. Sin pausas de Garbage Collector ni al cambiar estilos ni al cruzar el portal.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- ORIGINAL -->
+        <div class="card orig-accent">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+            <div>
+              <span class="badge orig">ORIGINAL (paintbrushrework)</span>
+              <h3 style="margin-top:6px;">React 19 + React Three Fiber + Three.js</h3>
+            </div>
+            <div style="text-align:right; font-family:var(--mono); font-size:12px;">
+              <div style="color:var(--warn); font-weight:700;">0.46–3.71 ms CPU</div>
+              <div style="color:var(--text-muted);">+5.2 MB/3s churn</div>
+            </div>
+          </div>
+
+          <div class="pipe-col" id="colOrig">
+            <div class="pipe-step" data-step="0">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">1. Eventos DOM + Estado React / Stores</span>
+                <span class="pipe-step-time">~0.10–1.5 ms</span>
+              </div>
+              <p>Scroll y teclas actualizan <code>gameState</code> / <code>paintStyleStore</code>; al cambiar <code>Paint Style</code> o foco, React re-renderiza componentes UI y propaga uniformes por múltiples materiales.</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="1">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">2. ~15 hooks useFrame() + Scene Graph Traversal</span>
+                <span class="pipe-step-time">~0.25–1.8 ms</span>
+              </div>
+              <p>R3F ejecuta callbacks de vuelo, portales, <code>SectorShell</code>, <code>AtmosphereController</code> y <code>PaintedCanvasComposer</code>; Three.js actualiza matrices mundiales y frustum culling sobre decenas de nodos.</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="2">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">3. Three.js WebGLRenderer + MRT Patching</span>
+                <span class="pipe-step-time">~0.30–3.0 ms (picos 57 ms)</span>
+              </div>
+              <p><strong>22–94 draw calls</strong>, <strong>8–22 programas</strong>, <strong>19–91 VAOs</strong>, <strong>19 FBO binds</strong>. Al abrir el portal por primera vez, suben 847 buffers extra de los 7 Sanctuaries (<code>33.25 MB</code> → tirón de <strong>57.2 ms</strong>).</p>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="pipe-step" data-step="3">
+              <div class="pipe-step-top">
+                <span class="pipe-step-title">4. GPU ejecuta MRT + Composer Three.js → Pantalla</span>
+                <span class="pipe-step-time">p50 1.54–7.18 ms GPU</span>
+              </div>
+              <p>JS Heap de <code>60.8 MB</code> (picos <code>116.6 MB</code> en precarga de <code>30.6 MB</code> de <code>.bin</code>). Mayor presión sobre CPU en dispositivos lentos y cambios de estilo.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>Nota de equidad de alcance:</strong> <code>paintbrushrework</code> ya renderiza los 7 <code>Sanctuaries</code> bakeados (~241K strokes), <code>Glider</code> y <code>Companion Robot</code> tras cruzar el portal (~276K strokes totales frente a 18.5K–22.2K en <code>blood-rewrite</code>). Por eso, la comparativa de motor puro <strong>1:1</strong> es <strong>Entry Corridor Idle</strong> (donde los Sanctuaries están sellados tras el portal) y <strong>Style Cycling</strong>.
+      </div>
+    </section>
+
+    <!-- SECTION 3: 6-PASS MRT PIPELINE -->
+    <section id="mrt-pipeline">
+      <div class="section-eyebrow">03 · Pipeline GPU Paso a Paso</div>
+      <h2>El pipeline MRT de 6+1 pases (y dónde están los cuellos de botella)</h2>
+      <p class="lead">
+        Haz clic en cualquier pase para inspeccionar qué texturas lee y escribe, cómo difiere la implementación entre el original y Blood, y qué optimización de GPU está especificada para llevarlo a 60 FPS en gama baja y móvil.
+      </p>
+
+      <div class="mrt-strip" id="mrtStrip">
+        <div class="pass-node active" data-pass="0">
+          <div class="pass-num">PASS 0</div>
+          <div class="pass-name">Stroke Cloud MRT</div>
+          <div class="pass-res">1× res · 4× MSAA · 2 RT</div>
+        </div>
+        <div class="pass-node" data-pass="1">
+          <div class="pass-num">RESOLVE</div>
+          <div class="pass-name">Dual Blit MSAA</div>
+          <div class="pass-res">1× res · Color + Aux</div>
+        </div>
+        <div class="pass-node" data-pass="2">
+          <div class="pass-num">PASS 1</div>
+          <div class="pass-name">Bloom Extract</div>
+          <div class="pass-res">1/4 res · RGBA16F</div>
+        </div>
+        <div class="pass-node" data-pass="3">
+          <div class="pass-num">PASS 2–5</div>
+          <div class="pass-name">Dual Gaussian Blur</div>
+          <div class="pass-res">1/4 + 1/12 res · H/V</div>
+        </div>
+        <div class="pass-node" data-pass="4">
+          <div class="pass-num">PASS 6</div>
+          <div class="pass-name">Crepuscular Rays</div>
+          <div class="pass-res">1/4 res · 32 taps × 2</div>
+        </div>
+        <div class="pass-node" data-pass="5">
+          <div class="pass-num">PASS 7</div>
+          <div class="pass-name">Canvas Composite</div>
+          <div class="pass-res">1× res → Screen sRGB</div>
+        </div>
+      </div>
+
+      <div class="pass-detail" id="passDetail"></div>
+    </section>
+
+    <!-- SECTION 4: ZERO-COPY LINEAR MEMORY ABI -->
+    <section id="abi-memoria">
+      <div class="section-eyebrow">04 · Exclusivo del Blood Rewrite</div>
+      <h2>Mapa de Memoria Lineal WASM Zero-Copy (17.19 MB fijos)</h2>
+      <p class="lead">
+        Blood no importa ninguna función de JavaScript y nunca asigna memoria en el bucle de render. Todo el motor cabe en una única losa lineal compartida que <code>web/host.js</code> lee directamente con vistas tipadas (<code>Float32Array</code> / <code>Uint8Array</code>) para subir a WebGL2 sin copiar bytes.
+      </p>
+
+      <div class="mem-bar" id="memBar">
+        <div class="mem-seg active" data-mem="atlas" style="flex:8.0; background:#ff8648;">Brush Atlas · 8.0 MB</div>
+        <div class="mem-seg" data-mem="strokes" style="flex:4.25; background:#e8c07d;">Stroke Slab · 4.25 MB</div>
+        <div class="mem-seg" data-mem="weave" style="flex:1.0; background:#64a8ff;">Weave · 1 MB</div>
+        <div class="mem-seg" data-mem="runtime" style="flex:3.94; background:#94a3b8;">Stack/Heap Init + ABI · 3.94 MB</div>
+      </div>
+
+      <div class="mem-detail" id="memDetail"></div>
+    </section>
+
+    <!-- SECTION 5: REAL BENCHMARKS -->
+    <section id="benchmarks">
+      <div class="section-eyebrow">05 · Datos Reales Medidos (RTX 5070 Laptop · 1920×1080×1)</div>
+      <h2>Resultados del Benchmark Comparativo</h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-top:12px;">
+        <div class="toggle-group" id="benchTabs">
+          <button class="btn active" data-tab="boot">Arranque &amp; Red</button>
+          <button class="btn" data-tab="cpu">CPU / Frame (1× y 4×)</button>
+          <button class="btn" data-tab="gpu">GPU &amp; WebGL2</button>
+          <button class="btn" data-tab="mem">Memoria &amp; GC</button>
+        </div>
+        <div class="legend">
+          <span><i style="background:#ff8648"></i>blood-rewrite (Blood WASM)</span>
+          <span><i style="background:#64a8ff"></i>paintbrushrework (Original)</span>
+        </div>
+      </div>
+
+      <div class="chart-card" id="benchChart"></div>
+    </section>
+
+    <!-- SECTION 6: LOW-END PC & MOBILE ESTIMATOR -->
+    <section id="estimador">
+      <div class="section-eyebrow">06 · Proyección Hardware Limitado (Spec de Optimización)</div>
+      <h2>Estimación Teórica de FPS: PC Gama Baja vs Móvil</h2>
+      <p class="lead">
+        Cambia el perfil de optimización GPU definido en <code>.scratch/gpu-and-boot-optimization/spec.md</code> para ver cómo evolucionan los FPS estimados y el margen GPU libre para los futuros <code>Sanctuaries</code>.
+      </p>
+
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:16px;" id="tierBtns">
+        <button class="btn active" data-tier="now">Estado Actual (1080p / DPR 2 · 4× MSAA)</button>
+        <button class="btn" data-tier="a">Nivel A: Shaders sin pérdida (1.9× GPU)</button>
+        <button class="btn" data-tier="b">Nivel B: Tier Adaptativo Gama Baja / Móvil (6×–8.5× GPU)</button>
+      </div>
+
+      <div class="fps-grid" id="fpsGrid"></div>
+
+      <div class="card" style="margin-top:16px;">
+        <h3 id="tierTitle">Resumen de cuellos de botella en este estado</h3>
+        <p id="tierNotes" style="font-size:13.5px; color:var(--text-dim); margin-top:6px;"></p>
+      </div>
+    </section>
+
+    <footer>
+      <span>Painted Ignition · Generado desde el código real de blood-rewrite &amp; paintbrushrework</span>
+      <span>Spec de optimización: .scratch/gpu-and-boot-optimization/spec.md</span>
+    </footer>
+  </main>
+
+  <script>
+    // =========================================================================
+    // 1. INTERACTIVE 3D BRUSHSTROKE CANVAS LAB
+    // =========================================================================
+    const canvas = document.getElementById('strokeCanvas');
+    const ctx = canvas.getContext('2d');
+    const slBend = document.getElementById('slBend');
+    const slAwaken = document.getElementById('slAwaken');
+    const slScale = document.getElementById('slScale');
+    const slRelief = document.getElementById('slRelief');
+    let atlasMode = 'painted';
+    let activeAttr = 'pos';
+
+    document.getElementById('atlasModeBtns').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-mode]');
+      if (!btn) return;
+      atlasMode = btn.dataset.mode;
+      document.querySelectorAll('#atlasModeBtns .btn').forEach(b => b.classList.toggle('active', b === btn));
+      drawStrokeLab();
+    });
+
+    document.getElementById('attrList').addEventListener('click', (e) => {
+      const item = e.target.closest('.attr-item');
+      if (!item) return;
+      activeAttr = item.dataset.attr;
+      document.querySelectorAll('#attrList .attr-item').forEach(i => i.classList.toggle('active', i === item));
+      drawStrokeLab();
+    });
+
+    [slBend, slAwaken, slScale, slRelief].forEach(el => el.addEventListener('input', drawStrokeLab));
+
+    function drawStrokeLab() {
+      const bend = parseFloat(slBend.value);
+      const awaken = parseFloat(slAwaken.value);
+      const scale = parseFloat(slScale.value);
+      const relief = parseFloat(slRelief.value);
+
+      document.getElementById('valBend').textContent = bend.toFixed(2);
+      document.getElementById('valAwaken').textContent = awaken.toFixed(2);
+      document.getElementById('valScale').textContent = scale.toFixed(2);
+      document.getElementById('valRelief').textContent = relief.toFixed(2);
+
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      // Subtle canvas linen grid background
+      ctx.strokeStyle = 'rgba(255,240,214,0.035)';
+      ctx.lineWidth = 1;
+      for (let x = 0; x < W; x += 28) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+      for (let y = 0; y < H; y += 28) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+      const segsU = 6, segsV = 2;
+      const len = 430 * scale;
+      const wid = 104 * scale;
+      const cx = W * 0.5, cy = H * 0.54;
+
+      function stripPt(u, v) {
+        const s = u - 0.5;
+        const t = v - 0.5;
+        const arch = (1 - 4 * s * s) * bend * 105;
+        const taper = 0.72 + 0.28 * Math.sin(u * Math.PI);
+        const x = cx + s * len;
+        const y = cy - arch + t * wid * taper;
+        return { x, y };
+      }
+
+      // Draw painted stroke body
+      if (atlasMode !== 'wire') {
+        const cols = 48, rows = 14;
+        for (let i = 0; i < cols; i++) {
+          const u0 = i / cols, u1 = (i + 1) / cols;
+          const uMid = (u0 + u1) * 0.5;
+          for (let j = 0; j < rows; j++) {
+            const v0 = j / rows, v1 = (j + 1) / rows;
+            const vMid = (v0 + v1) * 0.5;
+
+            // Simulated Brush Tip Atlas channels
+            const edgeU = Math.min(uMid * 6, (1 - uMid) * 6, 1);
+            const edgeV = Math.min(vMid * 4.5, (1 - vMid) * 4.5, 1);
+            const bristle = 0.5 + 0.5 * Math.sin(vMid * 36 + Math.sin(uMid * 7) * 1.4);
+            const coverage = Math.max(0, Math.min(1, edgeU * edgeV * (0.85 + 0.15 * bristle)));
+            const impastoH = Math.max(0, Math.min(1, coverage * (0.55 + 0.45 * Math.sin(vMid * Math.PI)) * (0.82 + 0.18 * bristle)));
+
+            if (coverage < 0.08) continue;
+
+            const revealed = uMid <= awaken;
+            const wetEdge = Math.exp(-Math.pow((uMid - awaken) / 0.065, 2)) * (awaken < 0.99 ? 1 : 0);
+
+            let fill;
+            if (atlasMode === 'height') {
+              const g = Math.round(impastoH * 255);
+              fill = `rgba(${g}, ${Math.round(g * 0.65)}, ${Math.round(g * 0.3)}, 0.95)`;
+            } else if (atlasMode === 'alpha') {
+              const g = Math.round(coverage * 255);
+              fill = `rgba(${Math.round(g * 0.35)}, ${g}, ${Math.round(g * 0.55)}, 0.95)`;
+            } else if (atlasMode === 'streak') {
+              const g = Math.round(bristle * 255);
+              fill = `rgba(${Math.round(g * 0.4)}, ${Math.round(g * 0.7)}, ${g}, 0.95)`;
+            } else {
+              // Painted mode: underpainting vs full two-tone pigment + impasto highlight + wet front
+              const shade = 1 + (0.5 - vMid) * 0.42 * relief + (bristle - 0.5) * 0.22 * relief;
+              let r, g, b;
+              if (revealed) {
+                const twoTone = bristle > 0.6 ? 1 : 0;
+                r = (twoTone ? 248 : 226) * shade + wetEdge * 95;
+                g = (twoTone ? 154 : 108) * shade + wetEdge * 80;
+                b = (twoTone ? 88 : 74) * shade + wetEdge * 55;
+              } else {
+                // Muted earthy Underpainting
+                r = 72 * shade; g = 64 * shade; b = 70 * shade;
+              }
+              fill = `rgba(${Math.min(255, Math.max(0, r))|0}, ${Math.min(255, Math.max(0, g))|0}, ${Math.min(255, Math.max(0, b))|0}, ${coverage.toFixed(2)})`;
+            }
+
+            const p00 = stripPt(u0, v0), p10 = stripPt(u1, v0), p11 = stripPt(u1, v1), p01 = stripPt(u0, v1);
+            ctx.fillStyle = fill;
+            ctx.beginPath();
+            ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+      }
+
+      // Draw 6x2 strip wireframe overlay (always in wire mode, subtle in painted)
+      ctx.strokeStyle = atlasMode === 'wire' ? 'rgba(255, 166, 98, 0.88)' : 'rgba(255, 240, 214, 0.16)';
+      ctx.lineWidth = atlasMode === 'wire' ? 1.4 : 0.8;
+      for (let i = 0; i < segsU; i++) {
+        for (let j = 0; j < segsV; j++) {
+          const p00 = stripPt(i / segsU, j / segsV);
+          const p10 = stripPt((i + 1) / segsU, j / segsV);
+          const p11 = stripPt((i + 1) / segsU, (j + 1) / segsV);
+          const p01 = stripPt(i / segsU, (j + 1) / segsV);
+          ctx.beginPath();
+          ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y); ctx.closePath();
+          ctx.moveTo(p00.x, p00.y); ctx.lineTo(p11.x, p11.y);
+          ctx.stroke();
+        }
+      }
+
+      // Highlight selected instance attribute vectors
+      const pCenter = stripPt(0.5, 0.5);
+      const pRight = stripPt(0.75, 0.5);
+      const pUp = { x: pCenter.x, y: pCenter.y - 68 };
+
+      if (activeAttr === 'pos') {
+        ctx.fillStyle = '#4ade80';
+        ctx.beginPath(); ctx.arc(pCenter.x, pCenter.y, 7, 0, Math.PI * 2); ctx.fill();
+        ctx.font = '12px monospace'; ctx.fillText('aPosPart.xyz (Ancla en mundo)', pCenter.x + 12, pCenter.y + 4);
+      } else if (activeAttr === 'dir') {
+        drawArrow(pCenter.x, pCenter.y, pRight.x + 50, pRight.y, '#ff8648', 'aDirLen (Tangente + Longitud)');
+      } else if (activeAttr === 'norm') {
+        drawArrow(pCenter.x, pCenter.y, pUp.x, pUp.y, '#64a8ff', 'aNormWid (Normal + Ancho)');
+      } else if (activeAttr === 'reveal') {
+        const pf = stripPt(awaken, 0.5);
+        ctx.strokeStyle = '#fde047'; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(pf.x, pf.y - 64); ctx.lineTo(pf.x, pf.y + 64); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#fde047'; ctx.font = '12px monospace';
+        ctx.fillText('Paint Front húmedo (uAwaken)', pf.x - 85, pf.y - 72);
+      }
+
+      // Legend footer inside canvas
+      ctx.fillStyle = 'rgba(243,237,226,0.75)';
+      ctx.font = '11.5px monospace';
+      ctx.fillText('Geometría compartida: 21 verts · 72 índices (24 tris) · Stride instancia: 124 B', 14, H - 14);
+    }
+
+    function drawArrow(x1, y1, x2, y2, color, label) {
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      const ang = Math.atan2(y2 - y1, x2 - x1);
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - 10 * Math.cos(ang - 0.4), y2 - 10 * Math.sin(ang - 0.4));
+      ctx.lineTo(x2 - 10 * Math.cos(ang + 0.4), y2 - 10 * Math.sin(ang + 0.4));
+      ctx.closePath(); ctx.fill();
+      ctx.font = '12px monospace';
+      ctx.fillText(label, x2 + 8, y2 + 4);
+    }
+    drawStrokeLab();
+
+    // =========================================================================
+    // 2. FRAME SIMULATOR ANIMATION
+    // =========================================================================
+    let simTimer = null;
+    document.getElementById('btnSimFrame').addEventListener('click', () => {
+      if (simTimer) { clearTimeout(simTimer); simTimer = null; }
+      const bSteps = [...document.querySelectorAll('#colBlood .pipe-step')];
+      const oSteps = [...document.querySelectorAll('#colOrig .pipe-step')];
+      bSteps.forEach(s => s.classList.remove('pulse-blood'));
+      oSteps.forEach(s => s.classList.remove('pulse-orig'));
+
+      // Blood runs faster through CPU steps (steps 0..2), then GPU step 3
+      const schedule = [
+        [0, () => { bSteps[0].classList.add('pulse-blood'); oSteps[0].classList.add('pulse-orig'); }],
+        [180, () => { bSteps[0].classList.remove('pulse-blood'); bSteps[1].classList.add('pulse-blood'); }],
+        [320, () => { bSteps[1].classList.remove('pulse-blood'); bSteps[2].classList.add('pulse-blood'); }],
+        [520, () => { bSteps[2].classList.remove('pulse-blood'); bSteps[3].classList.add('pulse-blood'); oSteps[0].classList.remove('pulse-orig'); oSteps[1].classList.add('pulse-orig'); }],
+        [1050, () => { oSteps[1].classList.remove('pulse-orig'); oSteps[2].classList.add('pulse-orig'); }],
+        [1750, () => { oSteps[2].classList.remove('pulse-orig'); oSteps[3].classList.add('pulse-orig'); }],
+        [2550, () => { bSteps[3].classList.remove('pulse-blood'); oSteps[3].classList.remove('pulse-orig'); }],
+      ];
+      schedule.forEach(([ms, fn]) => { simTimer = setTimeout(fn, ms); });
+    });
+
+    // =========================================================================
+    // 3. 6-PASS MRT PIPELINE INSPECTOR
+    // =========================================================================
+    const PASS_DATA = [
+      {
+        title: 'Pass 0 · Stroke Cloud Instanciado → Dual-Target MRT (4× MSAA)',
+        desc: 'Renderiza todos los batches visibles (Entry Corridor, Anchor Monoliths, Event Horizon, Alignment Beams, Painted Sky Dome y Celestial Bodies) escribiendo simultáneamente en 2 buffers HDR.',
+        inputs: 'Brush Tip Atlas (2048×1024 RGBA8, aniso 8×) + VBO estático de instancias (124 B/stroke) + Strip 6×2',
+        outputs: 'RT0 gColor (RGBA16F: color iluminado + alfa) · RT1 gAux (RGBA16F: [paintHeight, logDepth, emit/flag, coverage]) + DEPTH24',
+        bloodVsOrig: 'Blood: 9–14 drawElementsInstanced desde 1 VBO y 1 shader · Original: 14–86 meshes en Three.js con múltiples ShaderMaterial parcheados vía mrtMaterialPatch.',
+        bottleneck: 'CRÍTICO: 5–6 lecturas uBrush por fragmento (incluso en los 18.5K strokes del cielo) + 4× MSAA RGBA16F (80 B/px) + discard que anula Early-Z en móviles TBDR.',
+        opt: 'Omitir 4-tap relief en isDome + mapa de gradiente pre-bakeado + 1 VAO por batch + 0×/2× MSAA y RGBA8/R11G11B10F en tiers Balanced/Low.',
+        sev: 'danger'
+      },
+      {
+        title: 'MSAA Resolve · Dual blitFramebuffer',
+        desc: 'Resuelve las 4 muestras por píxel de gColor y gAux desde los renderbuffers multisampled a dos texturas 2D muestreables (colorTex y auxTex) para los pases de post-proceso.',
+        inputs: 'msaaFbo (COLOR_ATTACHMENT0 + COLOR_ATTACHMENT1, 4× MSAA)',
+        outputs: 'colorTex (1× res RGBA16F) + auxTex (1× res RGBA16F)',
+        bloodVsOrig: 'Blood: 2 gl.blitFramebuffer explícitos (resolveColorFbo + resolveAuxFbo) · Original: resolución implícita gestionada por Three.js WebGLRenderTarget (más binds redundantes de FBO: 19 vs 11).',
+        bottleneck: 'ALTO en iGPU/Móvil: mueve ~166 MB/frame en 1080p entre renderbuffers MSAA y texturas resueltas.',
+        opt: 'En tier Low (samples = 0) se renderiza directo a singleMrtFbo y se eliminan por completo ambos blits y la memoria MSAA.',
+        sev: 'warn'
+      },
+      {
+        title: 'Pass 1 · Bloom Bright & Emissive Extract',
+        desc: 'Extrae a un cuarto de resolución las zonas más luminosas (luma > uThreshold) y los pigmentos emisivos (aux.b > 0, como el núcleo del Event Horizon y Alignment Beams), ignorando tipografía pass-through (aux.b < -0.5).',
+        inputs: 'tColor (1× res) + tAux (1× res)',
+        outputs: 'bloomQuarterA (1/4 res RGBA16F)',
+        bloodVsOrig: 'Shader prácticamente idéntico en ambos; Blood usa un triángulo fullscreen sin VBO (gl_VertexID) y cero objetos de cámara/escena ortográfica.',
+        bottleneck: 'BAJO: corre a 1/16 del total de píxeles (480×270 en 1080p).',
+        opt: 'Reutilizar su salida (o empacar sky openness en su canal alfa) como fuente única del pase de Crepuscular Light Shafts.',
+        sev: 'ok'
+      },
+      {
+        title: 'Pass 2–5 · Dual-Radius Separable Gaussian Blur (1/4 + 1/12)',
+        desc: 'Aplica un desenfoque gaussiano separable de 5 taps (H + V) a 1/4 res para halo ajustado, y un segundo par H + V a 1/12 res para un resplandor atmosférico amplio alrededor del portal.',
+        inputs: 'bloomQuarterA → ping-pong bloomQuarterB → bloomTwelfthB → bloomTwelfthA',
+        outputs: 'bloomQuarterA (halo fino) + bloomTwelfthA (halo amplio)',
+        bloodVsOrig: '4 draws fullscreen (triángulo único) con el mismo programa blurProg en Blood; 4 renders de quadScene con OrthographicCamera en Three.js.',
+        bottleneck: 'MUY BAJO: 1/16 y 1/144 de píxeles; coste mínimo incluso en móvil gama baja.',
+        opt: 'Usar R11F_G11F_B10F o RGBA8 en tiers Balanced/Low para reducir aún más el ancho de banda.',
+        sev: 'ok'
+      },
+      {
+        title: 'Pass 6 · Crepuscular Light Shafts (32-Tap Radial March)',
+        desc: 'Traza rayos volumétricos radiales desde el núcleo del Entry Portal (z > 2) y transiciona suavemente hacia el sol interior de Origins al cruzar (z ≤ 2), atenuándose cuando la fuente sale de pantalla.',
+        inputs: 'tColor (1× res RGBA16F) + tAux (1× res RGBA16F) + uLightScreenPos proyectado en Blood',
+        outputs: 'rayTarget (1/4 res RGBA16F)',
+        bloodVsOrig: 'Blood proyecta la posición de pantalla del portal/sol en Ignition WASM (0 allocs); ambos ejecutan 32 pasos × 2 texturas full-res.',
+        bottleneck: 'CRÍTICO: 64 lecturas aleatorias de texturas full-res RGBA16F por píxel (8.3 millones de fetches en 1080p con baja localidad de caché).',
+        opt: 'Reducir a 12–16 pasos con interleaved gradient noise (dither) leyendo 1 sola textura a 1/4 res → 4×–6× más rápido y sin banding.',
+        sev: 'danger'
+      },
+      {
+        title: 'Pass 7 · Noise-Free Painterly Canvas Composite → Pantalla',
+        desc: 'Combina color, textura de lienzo/papel acuarela (solo en 1 - cov o Watercolour), iluminación de relieve impasto por gradiente de tAux.r, crevice AO, brillo húmedo de óleo, contornos carboncillo en saltos de profundidad (>0.14), bloom dual, rayos, hombro tonal tanh y sRGB.',
+        inputs: 'tColor, tAux, tWeave (512×512), tBloomQuarter, tBloomTwelfth, tRays',
+        outputs: 'Default Framebuffer (Pantalla sRGB)',
+        bloodVsOrig: 'Shader pictórico idéntico (ADR 0001/0002). Blood evita el wrapper de Three.js y mantiene 1 único draw fullscreen limpio.',
+        bottleneck: 'MODERADO-ALTO: samplea los 4 vecinos ±1.25 texels de tAux DOS veces (relieve + contornos = 4 fetches RGBA16F duplicados) más 4–8 fetches de tWeave.',
+        opt: 'Reutilizar los 4 vec4 de tAux (ahorro gratuito sin cambio visual) y pre-bakear derivadas del lienzo en los canales G/A libres de tWeave.',
+        sev: 'warn'
+      }
+    ];
+
+    function renderPassDetail(idx) {
+      const p = PASS_DATA[idx];
+      const badgeCls = p.sev === 'danger' ? 'danger' : p.sev === 'warn' ? 'warn' : 'ok';
+      const badgeTxt = p.sev === 'danger' ? 'Cuello de botella alto' : p.sev === 'warn' ? 'Optimizable' : 'Ligero';
+      document.getElementById('passDetail').innerHTML = `
+        <div>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+            <h3 style="margin:0;">${p.title}</h3>
+            <span class="badge ${badgeCls}">${badgeTxt}</span>
+          </div>
+          <p style="font-size:13.5px; color:var(--text-dim);">${p.desc}</p>
+          <div class="kv-grid">
+            <div class="kv"><div class="kv-k">Entradas</div><div class="kv-v">${p.inputs}</div></div>
+            <div class="kv"><div class="kv-k">Salidas</div><div class="kv-v">${p.outputs}</div></div>
+          </div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:10px;">
+          <div class="kv">
+            <div class="kv-k">Blood Rewrite vs Original</div>
+            <div class="kv-v" style="font-family:var(--sans); color:var(--text-dim);">${p.bloodVsOrig}</div>
+          </div>
+          <div class="kv" style="border-color:rgba(248,113,113,0.3);">
+            <div class="kv-k" style="color:var(--danger);">Cuello de botella GPU</div>
+            <div class="kv-v" style="font-family:var(--sans); color:var(--text);">${p.bottleneck}</div>
+          </div>
+          <div class="kv" style="border-color:rgba(74,222,128,0.3);">
+            <div class="kv-k" style="color:var(--ok);">Optimización planificada (Spec)</div>
+            <div class="kv-v" style="font-family:var(--sans); color:var(--text);">${p.opt}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    document.getElementById('mrtStrip').addEventListener('click', (e) => {
+      const node = e.target.closest('.pass-node');
+      if (!node) return;
+      document.querySelectorAll('.pass-node').forEach(n => n.classList.toggle('active', n === node));
+      renderPassDetail(parseInt(node.dataset.pass, 10));
+    });
+    renderPassDetail(0);
+
+    // =========================================================================
+    // 4. LINEAR MEMORY MAP
+    // =========================================================================
+    const MEM_DATA = {
+      atlas: {
+        title: 'Brush Tip Atlas · 8,388,608 bytes (8.0 MB)',
+        desc: 'Cuadrícula procedural 4×4 de 16 Brush Tips (512×256 c/u → 2048×1024 RGBA8): R=altura impasto, G=cobertura AA, B=cerdas coherentes, A=255. En tier Low móvil puede reducirse a 1024×512 (2.0 MB, 4× más rápido de generar).',
+        upload: 'gl.texImage2D(..., new Uint8Array(memory.buffer, atlasPtr, 8388608)) — 0 copias en JS'
+      },
+      strokes: {
+        title: 'Stroke Cloud Slab · hasta 4,464,000 bytes (4.25 MB máx · 2.63 MB usados)',
+        desc: 'Capacidad para 36,000 instancias × 124 bytes (31 floats). El universo de Entry Portal ocupa 22,218 strokes contiguos agrupados en 14 BatchSlice. Cada DrawBatch solo pasa firstStroke y strokeCount.',
+        upload: 'gl.bufferData(ARRAY_BUFFER, new Uint8Array(memory.buffer, strokesPtr, byteLen), STATIC_DRAW)'
+      },
+      weave: {
+        title: 'Linen Canvas-Weave · 1,048,576 bytes (1.0 MB)',
+        desc: 'Textura tileable 512×512 RGBA8: R=trama de lino, B=grano de papel frío para Watercolour. Los canales G y A están libres para pre-bakear derivadas de relieve y eliminar 4–8 fetches en el composite.',
+        upload: 'gl.texImage2D(..., new Uint8Array(memory.buffer, weavePtr, 1048576))'
+      },
+      runtime: {
+        title: 'Structs @repr(C) ABI + Runtime WASM · ~3.94 MB',
+        desc: 'Incluye EngineState (~548 B, Copy sin punteros de heap), InitManifest (80 B), FrameInput (64 B), FramePlan (3,808 B = 736 B header + 24×128 B DrawBatch), Strip 6×2 (564 B) y buffers temporales de init. Crecimiento tras 10,000 frames: 0 bytes.',
+        upload: 'Lectura directa por vista Float32Array(memory.buffer, planPtr, 952) en cada frame'
+      }
+    };
+
+    function renderMem(key) {
+      const m = MEM_DATA[key];
+      document.getElementById('memDetail').innerHTML = `
+        <div style="flex:1; min-width:260px;">
+          <h3>${m.title}</h3>
+          <p style="font-size:13px; color:var(--text-dim); margin-top:4px;">${m.desc}</p>
+        </div>
+        <div style="background:var(--bg-elev); border:1px solid var(--border); border-radius:9px; padding:10px 14px; font-family:var(--mono); font-size:11.5px; color:var(--gold); max-width:440px;">
+          ${m.upload}
+        </div>
+      `;
+    }
+    document.getElementById('memBar').addEventListener('click', (e) => {
+      const seg = e.target.closest('.mem-seg');
+      if (!seg) return;
+      document.querySelectorAll('.mem-seg').forEach(s => s.classList.toggle('active', s === seg));
+      renderMem(seg.dataset.mem);
+    });
+    renderMem('atlas');
+
+    // =========================================================================
+    // 5. REAL BENCHMARK CHARTS
+    // =========================================================================
+    const BENCH_TABS = {
+      boot: {
+        note: 'Menor es mejor. Mediana de 3 arranques en frío con caché desactivada (1920×1080×1). En Blood, ~267 ms corresponden a ignition_init síncrono (se eliminará con Web Worker).',
+        rows: [
+          { label: 'Core Bundle (raw)', bw: 289.7, orig: 1497.7, unit: 'KB', win: '5.2× menor' },
+          { label: 'Core Bundle (gzip)', bw: 103.1, orig: 431.0, unit: 'KB', win: '4.2× menor' },
+          { label: 'DOMContentLoaded', bw: 32.5, orig: 107.6, unit: 'ms', win: '3.3× más rápido' },
+          { label: 'Time to First Painted Frame', bw: 351.3, orig: 1033.9, unit: 'ms', win: '2.9× más rápido' },
+          { label: 'Bloqueo Main Thread (Long Tasks boot)', bw: 322, orig: 811, unit: 'ms', win: '2.5× menos bloqueo' },
+          { label: 'Transferencia Inicial Total (con .bin)', bw: 0.29, orig: 32.16, unit: 'MB', win: '111× menor' },
+        ]
+      },
+      cpu: {
+        note: 'Menor es mejor (ms de hilo principal por frame). Bajo 4× CPU throttling (portátil/móvil económico), Blood sigue en ~0.35 ms frente a 1.9–2.6 ms + 6 frames jank >20ms en el original.',
+        rows: [
+          { label: 'S1 Corridor Idle (1:1, CPU 1×)', bw: 0.161, orig: 0.460, unit: 'ms', win: '2.9× más rápido' },
+          { label: 'S2 Threshold Crossing (CPU 1× avg)', bw: 0.163, orig: 1.743, unit: 'ms', win: '10.7× más rápido' },
+          { label: 'S2 Threshold Crossing (Pico máximo)', bw: 0.50, orig: 57.20, unit: 'ms', win: '114× menor pico' },
+          { label: 'S3 Post-Portal Idle (CPU 1×)', bw: 0.348, orig: 0.864, unit: 'ms', win: '2.5× más rápido' },
+          { label: 'S4 Paint Style Cycling (CPU 1×)', bw: 0.322, orig: 3.710, unit: 'ms', win: '11.5× más rápido' },
+          { label: 'Estrés 4× CPU — Corridor Idle', bw: 0.393, orig: 1.898, unit: 'ms', win: '4.8× más rápido' },
+          { label: 'Estrés 4× CPU — Style Cycling', bw: 0.346, orig: 2.617, unit: 'ms', win: '7.5× más rápido' },
+        ]
+      },
+      gpu: {
+        note: 'Medido en RTX 5070 Laptop (1920×1080×1, 120 Hz) con EXT_disjoint_timer_query_webgl2. Nota: en S1 (1:1) Blood es 28% más rápido en mediana GPU (1.10 vs 1.54 ms), pero tiene cola p95 más alta (8.33 vs 2.11 ms), objetivo directo de la spec.',
+        rows: [
+          { label: 'S1 Corridor GPU p50 (1:1)', bw: 1.10, orig: 1.54, unit: 'ms', win: '28% más rápido' },
+          { label: 'S1 Corridor GPU p95 (cola)', bw: 8.33, orig: 2.11, unit: 'ms', win: 'Punto a optimizar en rw' },
+          { label: 'S3 Post-Portal GPU p50', bw: 2.54, orig: 7.18, unit: 'ms', win: '2.8× menor (18.5K vs 276K strokes)' },
+          { label: 'S1 Draw Calls / frame (1:1)', bw: 17, orig: 22, unit: 'calls', win: '−23%' },
+          { label: 'S1 FBO Binds / frame (1:1)', bw: 11, orig: 19, unit: 'binds', win: '−42%' },
+          { label: 'S1 VAO Binds / frame (1:1)', bw: 2, orig: 19, unit: 'binds', win: '−89%' },
+          { label: 'Shaders compilados al arrancar', bw: 10, orig: 30, unit: 'shaders', win: '3× menos' },
+        ]
+      },
+      mem: {
+        note: 'Medido en contextos aislados de navegador. Blood reserva 17.19 MB fijos de memoria lineal WASM que nunca crecen (+0.00 MB tras 10,000 llamadas a ignition_frame).',
+        rows: [
+          { label: 'JS Heap usado (steady state)', bw: 1.86, orig: 60.82, unit: 'MB', win: '33× menor' },
+          { label: 'JS Heap pico en arranque', bw: 2.28, orig: 116.63, unit: 'MB', win: '51× menor' },
+          { label: 'RAM total CPU (JS + WASM lineal)', bw: 19.05, orig: 60.82, unit: 'MB', win: '3.2× menor' },
+          { label: 'Buffers GPU totales tras abrir portal', bw: 2.63, orig: 33.25, unit: 'MB', win: '12.6× menor' },
+        ]
+      }
+    };
+
+    function renderBench(tabKey) {
+      const t = BENCH_TABS[tabKey];
+      const rowsHtml = t.rows.map(r => {
+        const max = Math.max(r.bw, r.orig) * 1.04;
+        const wBw = Math.max(2, (r.bw / max) * 100);
+        const wOrig = Math.max(2, (r.orig / max) * 100);
+        return `
+          <div class="bar-row">
+            <div class="bar-label">
+              <strong>${r.label}</strong>
+              <span>Rewrite: <b style="color:var(--blood)">${r.bw} ${r.unit}</b> · Original: <b style="color:var(--orig)">${r.orig} ${r.unit}</b> · <em>${r.win}</em></span>
+            </div>
+            <div class="bar-track"><div class="bar-fill blood" style="width:${wBw}%"></div></div>
+            <div class="bar-track"><div class="bar-fill orig" style="width:${wOrig}%"></div></div>
+          </div>
+        `;
+      }).join('');
+      document.getElementById('benchChart').innerHTML = `
+        <p style="font-size:13px; color:var(--text-dim);">${t.note}</p>
+        ${rowsHtml}
+      `;
+    }
+
+    document.getElementById('benchTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (!btn) return;
+      document.querySelectorAll('#benchTabs .btn').forEach(b => b.classList.toggle('active', b === btn));
+      renderBench(btn.dataset.tab);
+    });
+    renderBench('boot');
+
+    // =========================================================================
+    // 6. LOW-END PC & MOBILE THEORETICAL FPS ESTIMATOR
+    // =========================================================================
+    const TIER_ESTIMATES = {
+      now: {
+        title: 'Estado actual (sin optimizaciones GPU)',
+        notes: 'El cielo denso (18.5K strokes) ejecuta 5 lecturas uBrush con aniso 8× por fragmento, 4× MSAA RGBA16F (80 B/px) y 64 lecturas full-res en Light Shafts. En PC gama baja y móvil gama media-baja la GPU satura ancho de banda y TMUs, cayendo a 14–30 FPS tras cruzar el portal.',
+        devices: [
+          { name: 'PC Gama Baja (UHD 620 / Vega 3)', sub: '1080p · 4× MSAA RGBA16F', corridor: '55–60 FPS', post: '25–30 FPS', worst: '16–20 FPS', ms: '~36 ms GPU', cls: 'danger', pct: 45 },
+          { name: 'Móvil Media-Baja (SD 680 / G99)', sub: 'DPR 2.0 (780×1688) · 4× MSAA', corridor: '45–58 FPS', post: '22–28 FPS', worst: '14–18 FPS', ms: '~38 ms GPU', cls: 'danger', pct: 40 },
+          { name: 'Móvil Media-Alta (SD 7+ Gen 2 / iPhone 14)', sub: 'DPR 2.0 · 4× MSAA', corridor: '60–120 FPS', post: '55–75 FPS', worst: '40–55 FPS', ms: '~13 ms GPU', cls: 'warn', pct: 72 }
+        ]
+      },
+      a: {
+        title: 'Nivel A: Optimizaciones sin pérdida visual (~1.9× GPU)',
+        notes: 'Sin tocar resolución ni MSAA: elimina los 4 taps de relieve en isDome, reutiliza las 4 muestras de tAux en composite, baja Light Shafts a 12–16 taps con dither a 1/4 res y crea 1 VAO por batch. Duplica prácticamente los FPS en Post-Portal, aunque el ancho de banda de 4× MSAA RGBA16F sigue pesando en gama baja.',
+        devices: [
+          { name: 'PC Gama Baja (UHD 620 / Vega 3)', sub: '1080p · 4× MSAA (shaders opt.)', corridor: '60 FPS', post: '48–55 FPS', worst: '30–38 FPS', ms: '~19 ms GPU', cls: 'warn', pct: 80 },
+          { name: 'Móvil Media-Baja (SD 680 / G99)', sub: 'DPR 2.0 · 4× MSAA (shaders opt.)', corridor: '55–60 FPS', post: '42–50 FPS', worst: '28–35 FPS', ms: '~21 ms GPU', cls: 'warn', pct: 74 },
+          { name: 'Móvil Media-Alta (SD 7+ Gen 2 / iPhone 14)', sub: 'DPR 2.0 · 4× MSAA', corridor: '120 FPS', post: '90–110 FPS', worst: '70–90 FPS', ms: '~7 ms GPU', cls: 'ok', pct: 95 }
+        ]
+      },
+      b: {
+        title: 'Nivel B: Tier Adaptativo Gama Baja / Móvil (~6×–8.5× GPU)',
+        notes: 'Añade sobre Nivel A: 0× MSAA (bordes suaves desde el atlas), targets RGBA8 / R11G11B10F (2× menos ancho de banda), render scale 720p–768p en iGPU o DPR 1.0–1.25 + atlas 1024×512 en móvil. Deja ~9–10 ms de margen GPU libre en presupuesto de 60 FPS para portar los Sanctuaries.',
+        devices: [
+          { name: 'PC Gama Baja (UHD 620 / Vega 3)', sub: '720p–768p · 0× MSAA · RGBA8', corridor: '60 FPS (sobrado)', post: '60 FPS sólidos', worst: '60 FPS sólidos', ms: '~6.5 ms GPU', cls: 'ok', pct: 100 },
+          { name: 'Móvil Media-Baja (SD 680 / G99)', sub: 'DPR 1.0–1.25 · 0× MSAA · RGBA8', corridor: '60 FPS bloqueados', post: '60 FPS bloqueados', worst: '55–60 FPS', ms: '~6.0 ms GPU', cls: 'ok', pct: 98 },
+          { name: 'Móvil Media-Alta (SD 7+ Gen 2 / iPhone 14)', sub: 'DPR 1.5 · 0×/2× MSAA', corridor: '120 FPS', post: '110–120 FPS', worst: '95–120 FPS', ms: '~3.0 ms GPU', cls: 'ok', pct: 100 }
+        ]
+      }
+    };
+
+    function renderTier(key) {
+      const data = TIER_ESTIMATES[key];
+      document.getElementById('tierTitle').textContent = data.title;
+      document.getElementById('tierNotes').textContent = data.notes;
+      document.getElementById('fpsGrid').innerHTML = data.devices.map(d => `
+        <div class="fps-box">
+          <div style="font-size:13.5px; font-weight:700;">${d.name}</div>
+          <div style="font-size:11.5px; font-family:var(--mono); color:var(--text-muted); margin-top:2px;">${d.sub}</div>
+          <div class="fps-num ${d.cls}">${d.post}</div>
+          <div style="font-size:11.5px; font-family:var(--mono); color:var(--text-dim); margin-bottom:10px;">Post-Portal (${d.ms})</div>
+          <div class="bar-track"><div class="bar-fill ${d.cls}" style="width:${d.pct}%"></div></div>
+          <div style="display:flex; justify-content:space-between; font-size:11.5px; font-family:var(--mono); color:var(--text-dim); margin-top:8px;">
+            <span>Corridor: <b style="color:var(--text)">${d.corridor}</b></span>
+            <span>Peor estilo: <b style="color:var(--text)">${d.worst}</b></span>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    document.getElementById('tierBtns').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tier]');
+      if (!btn) return;
+      document.querySelectorAll('#tierBtns .btn').forEach(b => b.classList.toggle('active', b === btn));
+      renderTier(btn.dataset.tier);
+    });
+    renderTier('now');
+  </script>
+</body>
+</html>

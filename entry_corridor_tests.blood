@@ -1,0 +1,274 @@
+namespace painted_ignition
+
+// Tests for the Entry Corridor procedural Stroke Cloud module:
+// 16 flanking sculpted stone markers, rXY >= 13.5 clear flight corridor clearance invariant,
+// warm inward Entry Portal bounce pigment, drifting gilded/ember wayfinding strokes,
+// determinism, valid BoundingSpheres, and reversible corridor opacity.
+
+priv fn corridor_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "entry corridor generates 16 deterministic flanking marker stones across +Z" {
+    let cloud = build_entry_corridor_cloud()
+    assert cloud.markers.len() == ENTRY_CORRIDOR_MARKER_COUNT.to_u64()
+    assert ENTRY_CORRIDOR_MARKER_COUNT == 16u32
+
+    let left_count: u32 = 0u32
+    let right_count: u32 = 0u32
+    let min_z: f32 = std.f32.INFINITY
+    let max_z: f32 = std.f32.NEG_INFINITY
+
+    for i in 0u64..cloud.markers.len() {
+        let m = cloud.markers[i]
+        assert std.f32.is_finite(m.center.x)
+        assert std.f32.is_finite(m.center.y)
+        assert std.f32.is_finite(m.center.z)
+        assert std.f32.is_finite(m.scale.x) && m.scale.x > 0.0
+        assert std.f32.is_finite(m.scale.y) && m.scale.y > 0.0
+        assert std.f32.is_finite(m.scale.z) && m.scale.z > 0.0
+        assert std.f32.is_finite(m.bounding_radius) && m.bounding_radius > 0.0
+
+        assert m.center.z >= 6.0 && m.center.z <= 44.0
+        if m.center.z < min_z { min_z = m.center.z }
+        if m.center.z > max_z { max_z = m.center.z }
+
+        if m.center.x < 0.0 {
+            left_count += 1u32
+        } else if m.center.x > 0.0 {
+            right_count += 1u32
+        }
+
+        // Distinct deterministic seeds per marker stone
+        for j in (i + 1u64)..cloud.markers.len() {
+            assert m.seed != cloud.markers[j].seed
+        }
+    }
+
+    assert left_count == 8u32
+    assert right_count == 8u32
+    assert min_z < 14.0
+    assert max_z > 34.0
+}
+
+test "entry corridor enforces clear flight corridor clearance rXY >= 13.5 on markers and strokes" {
+    let cloud = build_entry_corridor_cloud()
+    assert corridor_approx_eq(ENTRY_CORRIDOR_MIN_CLEARANCE_R_XY, 13.5, 1e-6)
+
+    for i in 0u64..cloud.markers.len() {
+        let m = cloud.markers[i]
+        let r_xy = std.f32.hypot(m.center.x, m.center.y)
+        assert r_xy >= ENTRY_CORRIDOR_MIN_CLEARANCE_R_XY
+        assert (r_xy - m.bounding_radius) >= ENTRY_CORRIDOR_MIN_CLEARANCE_R_XY
+    }
+
+    let stride = STROKE_FLOATS.to_u64()
+    for i in 0u64..cloud.solid_strokes.count.to_u64() {
+        let base = i * stride
+        let px = cloud.solid_strokes.data[base]
+        let py = cloud.solid_strokes.data[base + 1u64]
+        let pz = cloud.solid_strokes.data[base + 2u64]
+        let r_xy = std.f32.hypot(px, py)
+        assert r_xy >= ENTRY_CORRIDOR_MIN_CLEARANCE_R_XY
+        assert pz > 0.0
+    }
+
+    for i in 0u64..cloud.glow_strokes.count.to_u64() {
+        let base = i * stride
+        let px = cloud.glow_strokes.data[base]
+        let py = cloud.glow_strokes.data[base + 1u64]
+        let pz = cloud.glow_strokes.data[base + 2u64]
+        let r_xy = std.f32.hypot(px, py)
+        assert r_xy >= ENTRY_CORRIDOR_MIN_CLEARANCE_R_XY
+        assert pz > 0.0
+    }
+}
+
+test "entry corridor marker stones combine warm inward portal-bounce pigment with cool outer stone" {
+    let cloud = build_entry_corridor_cloud()
+    let stride = STROKE_FLOATS.to_u64()
+
+    let warm_inward_count: u32 = 0u32
+    let cool_outer_count: u32 = 0u32
+    let under_pass_count: u32 = 0u32
+    let main_pass_count: u32 = 0u32
+
+    for i in 0u64..cloud.solid_strokes.count.to_u64() {
+        let base = i * stride
+        let px = cloud.solid_strokes.data[base]
+        let py = cloud.solid_strokes.data[base + 1u64]
+        let pz = cloud.solid_strokes.data[base + 2u64]
+        let nx = cloud.solid_strokes.data[base + 8u64]
+        let ny = cloud.solid_strokes.data[base + 9u64]
+        let nz = cloud.solid_strokes.data[base + 10u64]
+        let r = cloud.solid_strokes.data[base + 12u64]
+        let b = cloud.solid_strokes.data[base + 14u64]
+        let brush = cloud.solid_strokes.data[base + 17u64].to_u32()
+        let flags = unpack_stroke_flags(cloud.solid_strokes.data[base + 19u64].to_u32())
+        let layer_pass = cloud.solid_strokes.data[base + 23u64]
+
+        assert flags.facing == STROKE_FACING_SURFACE
+        assert !flags.portal_clip
+        assert brush == BRUSH_KNIFE || brush == BRUSH_FLAT || brush == BRUSH_DRY_FLAT
+
+        if layer_pass < 0.5 {
+            assert flags.solid
+            under_pass_count += 1u32
+        } else {
+            main_pass_count += 1u32
+        }
+
+        let p_len = std.f32.sqrt(px * px + py * py + pz * pz)
+        let safe_len = if p_len > 1e-4 { p_len } else { 1.0 }
+        let portal_face = (-px * nx - py * ny - pz * nz) / safe_len
+
+        if portal_face > 0.35 && r > b * 1.5 {
+            warm_inward_count += 1u32
+        }
+        if portal_face <= 0.35 && b >= r {
+            cool_outer_count += 1u32
+        }
+    }
+
+    assert under_pass_count > 150u32
+    assert main_pass_count == ENTRY_CORRIDOR_MARKER_COUNT * 34u32
+    assert warm_inward_count >= 40u32
+    assert cool_outer_count >= 250u32
+}
+
+test "entry corridor wayfinding glow strokes mix gilded ribbons and warm ember billboards" {
+    let cloud = build_entry_corridor_cloud()
+    assert cloud.glow_strokes.count >= 32u32
+
+    let stride = STROKE_FLOATS.to_u64()
+    let ribbon_wind_liner: u32 = 0u32
+    let ribbon_swirl_liner: u32 = 0u32
+    let billboard_embers: u32 = 0u32
+    let gold_leaf_count: u32 = 0u32
+
+    for i in 0u64..cloud.glow_strokes.count.to_u64() {
+        let base = i * stride
+        let emit = cloud.glow_strokes.data[base + 15u64]
+        let brush = cloud.glow_strokes.data[base + 17u64].to_u32()
+        let flags = unpack_stroke_flags(cloud.glow_strokes.data[base + 19u64].to_u32())
+
+        assert flags.unlit
+        assert !flags.portal_clip
+        assert emit > 0.0
+
+        if flags.body == STROKE_BODY_GOLD_LEAF {
+            gold_leaf_count += 1u32
+        }
+        if flags.facing == STROKE_FACING_RIBBON && brush == BRUSH_LINER {
+            if flags.motion == STROKE_MOTION_WIND {
+                ribbon_wind_liner += 1u32
+            } else if flags.motion == STROKE_MOTION_SWIRL {
+                ribbon_swirl_liner += 1u32
+            }
+        }
+        if flags.facing == STROKE_FACING_BILLBOARD {
+            assert flags.motion == STROKE_MOTION_PULSE || flags.motion == STROKE_MOTION_SWIRL
+            assert brush == BRUSH_DAB || brush == BRUSH_DOT || brush == BRUSH_WASH
+            billboard_embers += 1u32
+        }
+    }
+
+    assert ribbon_wind_liner >= ENTRY_CORRIDOR_MARKER_COUNT
+    assert ribbon_swirl_liner >= 50u32
+    assert billboard_embers >= 20u32
+    assert gold_leaf_count >= 5u32
+}
+
+test "entry corridor cloud is deterministic, finite, and yields valid bounding spheres" {
+    let c1 = build_entry_corridor_cloud()
+    let c2 = build_entry_corridor_cloud()
+
+    assert c1.solid_strokes.count > 500u32
+    assert c1.glow_strokes.count >= 32u32
+    assert c1.solid_strokes.count + c1.glow_strokes.count <= MAX_STROKES
+
+    assert c1.solid_strokes.count == c2.solid_strokes.count
+    assert c1.glow_strokes.count == c2.glow_strokes.count
+    assert c1.markers.len() == c2.markers.len()
+    assert c1.solid_strokes.data.len() == c1.solid_strokes.count.to_u64() * STROKE_FLOATS.to_u64()
+    assert c1.glow_strokes.data.len() == c1.glow_strokes.count.to_u64() * STROKE_FLOATS.to_u64()
+
+    for i in 0u64..c1.solid_strokes.data.len() {
+        assert std.f32.is_finite(c1.solid_strokes.data[i])
+        assert c1.solid_strokes.data[i] == c2.solid_strokes.data[i]
+    }
+    for i in 0u64..c1.glow_strokes.data.len() {
+        assert std.f32.is_finite(c1.glow_strokes.data[i])
+        assert c1.glow_strokes.data[i] == c2.glow_strokes.data[i]
+    }
+
+    let solid_bs = bounding_sphere(c1.solid_strokes)
+    let glow_bs = bounding_sphere(c1.glow_strokes)
+    assert std.f32.is_finite(solid_bs.center.x) && std.f32.is_finite(solid_bs.center.y) && std.f32.is_finite(solid_bs.center.z)
+    assert std.f32.is_finite(solid_bs.radius) && solid_bs.radius > 15.0
+    assert std.f32.is_finite(glow_bs.center.x) && std.f32.is_finite(glow_bs.center.y) && std.f32.is_finite(glow_bs.center.z)
+    assert std.f32.is_finite(glow_bs.radius) && glow_bs.radius > 15.0
+
+    let stride = STROKE_FLOATS.to_u64()
+    for i in 0u64..c1.solid_strokes.count.to_u64() {
+        let base = i * stride
+        let p = math.Vec3.new(
+            c1.solid_strokes.data[base],
+            c1.solid_strokes.data[base + 1u64],
+            c1.solid_strokes.data[base + 2u64],
+        )
+        assert p.distance(solid_bs.center) <= solid_bs.radius
+    }
+    for i in 0u64..c1.glow_strokes.count.to_u64() {
+        let base = i * stride
+        let p = math.Vec3.new(
+            c1.glow_strokes.data[base],
+            c1.glow_strokes.data[base + 1u64],
+            c1.glow_strokes.data[base + 2u64],
+        )
+        assert p.distance(glow_bs.center) <= glow_bs.radius
+    }
+}
+
+test "compute_entry_corridor_opacity is smooth, monotonic, and reversible" {
+    let (s_start, g_start) = compute_entry_corridor_opacity(46.0)
+    assert corridor_approx_eq(s_start, 1.0, 1e-5)
+    assert corridor_approx_eq(g_start, 0.85, 1e-5)
+
+    let (s_near, g_near) = compute_entry_corridor_opacity(10.0)
+    assert corridor_approx_eq(s_near, 1.0, 1e-5)
+    assert corridor_approx_eq(g_near, 0.85, 1e-5)
+
+    let (s_portal, g_portal) = compute_entry_corridor_opacity(0.0)
+    assert s_portal > 0.6 && s_portal < 0.9
+    assert corridor_approx_eq(g_portal, s_portal * 0.85, 1e-5)
+
+    let (s_emerge, g_emerge) = compute_entry_corridor_opacity(-20.5)
+    assert s_emerge > 0.0 && s_emerge < 0.05
+    assert corridor_approx_eq(g_emerge, s_emerge * 0.85, 1e-5)
+
+    let (s_deep, g_deep) = compute_entry_corridor_opacity(-22.0)
+    assert corridor_approx_eq(s_deep, 0.0, 1e-6)
+    assert corridor_approx_eq(g_deep, 0.0, 1e-6)
+
+    let (s_far_neg, g_far_neg) = compute_entry_corridor_opacity(-40.0)
+    assert corridor_approx_eq(s_far_neg, 0.0, 1e-6)
+    assert corridor_approx_eq(g_far_neg, 0.0, 1e-6)
+
+    let (s_nan, g_nan) = compute_entry_corridor_opacity(std.f32.NAN)
+    assert corridor_approx_eq(s_nan, 1.0, 1e-5)
+    assert corridor_approx_eq(g_nan, 0.85, 1e-5)
+
+    // Monotonic increase as camera_z moves from -24.0 back to +46.0, and exact reversibility
+    let prev_s: f32 = -1.0
+    for step in 0u32..71u32 {
+        let z = -24.0 + step.to_f32()
+        let (s_fwd, g_fwd) = compute_entry_corridor_opacity(z)
+        let (s_rev, g_rev) = compute_entry_corridor_opacity(z)
+        assert s_fwd >= prev_s - 1e-6
+        assert s_fwd >= 0.0 && s_fwd <= 1.0
+        assert corridor_approx_eq(g_fwd, s_fwd * 0.85, 1e-5)
+        assert s_fwd == s_rev && g_fwd == g_rev
+        prev_s = s_fwd
+    }
+}

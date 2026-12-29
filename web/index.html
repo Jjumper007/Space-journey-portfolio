@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" href="data:," />
+    <title>Painted Ignition</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        min-height: 100%;
+        overflow-x: hidden;
+        overflow-y: auto;
+        background: #0d0c10;
+      }
+
+      #painted-canvas {
+        position: fixed;
+        inset: 0;
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        touch-action: none;
+        background: #0d0c10;
+      }
+
+      #scroll-track {
+        height: 500vh;
+        width: 1px;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="painted-canvas"></canvas>
+    <div id="scroll-track" aria-hidden="true"></div>
+    <script type="module" src="./host.js"></script>
+  </body>
+</html>

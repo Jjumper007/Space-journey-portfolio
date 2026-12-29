@@ -1,0 +1,404 @@
+namespace painted_ignition
+
+// WebAssembly @export linear-memory ABI entrypoints and Copy-only EngineState
+// for the Painted Ignition painterly renderer (Tickets 01–05: Brush Atlas, Stroke Cloud,
+// Reversible Threshold Flight, Entry Corridor, Entry Portal, Dual-Threshold Painted Sky Dome,
+// Distant Celestial Bodies, Five Paint Styles, Dual-Radius Bloom, and Crepuscular Light Shafts).
+
+priv const CORRIDOR_OPACITY_CULL_EPS: f32 = 0.005
+priv const REGISTERED_BATCH_COUNT: u32 = 14u32
+
+@repr(C) @derive(Copy)
+pub struct EngineState {
+    pub sky_slots: SkyDomeBatchSlots = SkyDomeBatchSlots {}
+    pub portal_slots: EntryPortalBatchSlots = EntryPortalBatchSlots {}
+    pub corridor_solid_slot: BatchSlice = BatchSlice {}
+    pub corridor_glow_slot: BatchSlice = BatchSlice {}
+    pub registered_batch_count: u32 = 0u32
+    pub total_stroke_count: u32 = 0u32
+    pub frame_index: u32 = 0u32
+    pub initialized: u32 = 0u32
+    pub last_time_sec: f32 = 0.0
+    pub camera: CameraFlightState = CameraFlightState {}
+    pub paint_style: PaintStyleRuntime = PaintStyleRuntime {}
+}
+
+priv fn safe_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn identity_mat4_cols() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn reset_engine_state(mut engine: EngineState) {
+    engine.sky_slots = SkyDomeBatchSlots {}
+    engine.portal_slots = EntryPortalBatchSlots {}
+    engine.corridor_solid_slot = BatchSlice {}
+    engine.corridor_glow_slot = BatchSlice {}
+    engine.registered_batch_count = 0u32
+    engine.total_stroke_count = 0u32
+    engine.frame_index = 0u32
+    engine.initialized = 0u32
+    engine.last_time_sec = 0.0
+    engine.camera = CameraFlightState.new()
+    engine.paint_style = PaintStyleRuntime.new()
+}
+
+priv fn zero_manifest_error(mut manifest: InitManifest) {
+    manifest.magic = 0u32
+    manifest.version = ABI_VERSION
+    manifest.atlas_ptr = 0u32
+    manifest.atlas_width = 0u32
+    manifest.atlas_height = 0u32
+    manifest.atlas_byte_len = 0u32
+    manifest.weave_ptr = 0u32
+    manifest.weave_width = 0u32
+    manifest.weave_height = 0u32
+    manifest.weave_byte_len = 0u32
+    manifest.strip_verts_ptr = 0u32
+    manifest.strip_vertex_count = 0u32
+    manifest.strip_vertex_stride_bytes = STRIP_VERTEX_STRIDE_BYTES
+    manifest.strip_indices_ptr = 0u32
+    manifest.strip_index_count = 0u32
+    manifest.strokes_ptr = 0u32
+    manifest.total_stroke_count = 0u32
+    manifest.stroke_stride_bytes = STROKE_STRIDE_BYTES
+    manifest.registered_batch_count = 0u32
+    manifest.reserved0 = 0u32
+}
+
+priv fn pack_corridor_slice(buf: StrokeBuffer, mut dst_strokes: [f32], cursor: u32) -> (BatchSlice, u32) {
+    let copied = copy_into_slab(buf, mut dst_strokes, cursor)
+    let bs = bounding_sphere(buf)
+    let slice = BatchSlice {
+        first_stroke: cursor,
+        stroke_count: copied,
+        bounding_sphere: [bs.center.x, bs.center.y, bs.center.z, bs.radius],
+    }
+    (slice, cursor + copied)
+}
+
+priv fn emit_corridor_batch(
+    mut plan: FramePlan,
+    slice: BatchSlice,
+    blend_mode: u32,
+    flags: u32,
+    opacity: f32,
+) {
+    if slice.stroke_count == 0u32 || opacity <= CORRIDOR_OPACITY_CULL_EPS {
+        return
+    }
+    if plan.batch_count >= MAX_DRAW_BATCHES {
+        return
+    }
+    let idx = plan.batch_count.to_u64()
+    plan.batches[idx] = DrawBatch {
+        first_stroke: slice.first_stroke,
+        stroke_count: slice.stroke_count,
+        blend_mode: blend_mode,
+        flags: flags,
+        model_matrix: identity_mat4_cols(),
+        opacity: opacity,
+        awaken: 1.0,
+        awaken_age: 10.0,
+        iris_radius: 0.0,
+        retract_radius: 0.0,
+        reveal_head: 2.0,
+        sky_portal_mode: 0.0,
+        sky_palette_tint: 0.0,
+        bounding_sphere: slice.bounding_sphere,
+    }
+    plan.batch_count += 1u32
+}
+
+@export("ignition_engine_bytes")
+pub fn ignition_engine_bytes() -> u32 {
+    std.mem.size_of<EngineState>().to_u32()
+}
+
+@export("ignition_manifest_bytes")
+pub fn ignition_manifest_bytes() -> u32 {
+    std.mem.size_of<InitManifest>().to_u32()
+}
+
+@export("ignition_input_bytes")
+pub fn ignition_input_bytes() -> u32 {
+    std.mem.size_of<FrameInput>().to_u32()
+}
+
+@export("ignition_plan_bytes")
+pub fn ignition_plan_bytes() -> u32 {
+    std.mem.size_of<FramePlan>().to_u32()
+}
+
+@export("ignition_max_strokes")
+pub fn ignition_max_strokes() -> u32 {
+    MAX_STROKES
+}
+
+@export("ignition_init")
+pub fn ignition_init(
+    mut engine: EngineState,
+    mut manifest: InitManifest,
+    mut atlas_rgba: [u8],
+    mut weave_rgba: [u8],
+    mut strip_verts: [f32],
+    mut strip_indices: [u16],
+    mut strokes: [f32],
+    ptrs: BufferPointers,
+) -> u32 {
+    reset_engine_state(mut engine)
+
+    if atlas_rgba.len() < ATLAS_BYTE_LEN.to_u64()
+        || weave_rgba.len() < WEAVE_BYTE_LEN.to_u64()
+        || strip_verts.len() < STRIP_VERTICES_FLOAT_LEN.to_u64()
+        || strip_indices.len() < STRIP_INDEX_COUNT.to_u64()
+        || strokes.len() < STROKE_FLOATS.to_u64()
+    {
+        zero_manifest_error(mut manifest)
+        return 0u32
+    }
+
+    generate_brush_atlas_into(mut atlas_rgba)
+    generate_canvas_weave_default_into(mut weave_rgba)
+    generate_stroke_strip_mesh_into(mut strip_verts, mut strip_indices)
+
+    // Build all 14 Entry Portal Universe Stroke Cloud buffers:
+    //   1. Dual-Threshold Painted Sky Dome + Celestial Bodies (7 batches)
+    //   2. Entry Corridor 16 marker stones + drifting wayfinding wisps (2 batches)
+    //   3. Entry Portal Anchor Monoliths, Event Horizon, Plasma, Alignment Beams (5 batches)
+    let sky_bufs = build_sky_and_celestial_buffers()
+    let corridor = build_entry_corridor_cloud()
+    let portal = build_entry_portal_cloud()
+
+    let sky_count: u64 = sky_bufs.exterior_solid.count.to_u64()
+        + sky_bufs.exterior_additive.count.to_u64()
+        + sky_bufs.corridor_wisps_additive.count.to_u64()
+        + sky_bufs.inner_solid.count.to_u64()
+        + sky_bufs.inner_additive.count.to_u64()
+        + sky_bufs.celestial_solid.count.to_u64()
+        + sky_bufs.celestial_additive.count.to_u64()
+    let corridor_count: u64 = corridor.solid_strokes.count.to_u64()
+        + corridor.glow_strokes.count.to_u64()
+    let portal_count: u64 = portal.monolith_solid.count.to_u64()
+        + portal.vortex_solid.count.to_u64()
+        + portal.vortex_additive.count.to_u64()
+        + portal.rim_plasma_additive.count.to_u64()
+        + portal.alignment_beams_additive.count.to_u64()
+    let total_needed: u64 = sky_count + corridor_count + portal_count
+
+    if total_needed == 0u64
+        || total_needed > MAX_STROKES.to_u64()
+        || strokes.len() < total_needed * STROKE_FLOATS.to_u64()
+    {
+        zero_manifest_error(mut manifest)
+        return 0u32
+    }
+
+    let (sky_slots, c1) = pack_sky_and_celestial_into_slab(sky_bufs, mut strokes, 0u32)
+    let (corridor_solid_slot, c2) = pack_corridor_slice(corridor.solid_strokes, mut strokes, c1)
+    let (corridor_glow_slot, c3) = pack_corridor_slice(corridor.glow_strokes, mut strokes, c2)
+    let (portal_slots, c4) = register_entry_portal_into_slab(portal, mut strokes, c3)
+
+    if c4.to_u64() != total_needed {
+        zero_manifest_error(mut manifest)
+        return 0u32
+    }
+
+    engine.sky_slots = sky_slots
+    engine.corridor_solid_slot = corridor_solid_slot
+    engine.corridor_glow_slot = corridor_glow_slot
+    engine.portal_slots = portal_slots
+    engine.registered_batch_count = REGISTERED_BATCH_COUNT
+    engine.total_stroke_count = c4
+    engine.initialized = 1u32
+
+    manifest.magic = ABI_MAGIC
+    manifest.version = ABI_VERSION
+    manifest.atlas_ptr = ptrs.atlas_ptr
+    manifest.atlas_width = ATLAS_WIDTH
+    manifest.atlas_height = ATLAS_HEIGHT
+    manifest.atlas_byte_len = ATLAS_BYTE_LEN
+    manifest.weave_ptr = ptrs.weave_ptr
+    manifest.weave_width = WEAVE_WIDTH
+    manifest.weave_height = WEAVE_HEIGHT
+    manifest.weave_byte_len = WEAVE_BYTE_LEN
+    manifest.strip_verts_ptr = ptrs.strip_verts_ptr
+    manifest.strip_vertex_count = STRIP_VERTEX_COUNT
+    manifest.strip_vertex_stride_bytes = STRIP_VERTEX_STRIDE_BYTES
+    manifest.strip_indices_ptr = ptrs.strip_indices_ptr
+    manifest.strip_index_count = STRIP_INDEX_COUNT
+    manifest.strokes_ptr = ptrs.strokes_ptr
+    manifest.total_stroke_count = engine.total_stroke_count
+    manifest.stroke_stride_bytes = STROKE_STRIDE_BYTES
+    manifest.registered_batch_count = engine.registered_batch_count
+    manifest.reserved0 = 0u32
+
+    1u32
+}
+
+priv fn apply_threshold_atmosphere(camera_z: f32, mut plan: FramePlan) -> (math.Vec3, math.Vec3, math.Vec3) {
+    // Smooth Sanctuary Palette transition across the Entry Portal threshold:
+    //   z >= +4.0 -> entry-portal palette (warm front-lit corridor & monoliths)
+    //   z <= -8.0 -> origins palette (nocturnal cobalt inner sky & -Z celestial sun)
+    let t = std.f32.smoothstep(4.0, -8.0, camera_z)
+
+    let ep_sun_dir = math.Vec3.new(-0.42, 0.56, 0.71).normalize_or_zero()
+    let orig_sun_dir = math.Vec3.new(-0.48, 0.62, -0.62).normalize_or_zero()
+    let sun_dir = ep_sun_dir.lerp(orig_sun_dir, t).normalize_or_zero()
+
+    let sun_col = hex_to_linear_rgb(0xFF_9658u32, 0.0).lerp(hex_to_linear_rgb(0xFF_BF76u32, 0.0), t)
+    let sky_col = hex_to_linear_rgb(0x26_141Au32, 0.0).lerp(hex_to_linear_rgb(0x20_2B44u32, 0.0), t)
+    let ground_col = hex_to_linear_rgb(0x12_0A0Du32, 0.0).lerp(hex_to_linear_rgb(0x1B_1714u32, 0.0), t)
+    let fog_col = hex_to_linear_rgb(0x19_0C10u32, 0.0).lerp(hex_to_linear_rgb(0x19_1D2Bu32, 0.0), t)
+    let canvas_ground = hex_to_linear_rgb(0x14_0C0Fu32, 0.0).lerp(hex_to_linear_rgb(0x16_1822u32, 0.0), t)
+    let under_dark = hex_to_linear_rgb(0x1B_1416u32, 0.0).lerp(hex_to_linear_rgb(0x20_1E1Cu32, 0.0), t)
+    let under_light = hex_to_linear_rgb(0x4D_3A36u32, 0.0).lerp(hex_to_linear_rgb(0x66_5B4Eu32, 0.0), t)
+    let origins_ray_col = hex_to_linear_rgb(0xFF_AE62u32, 0.0)
+
+    let fog_density = std.f32.lerp(0.0024, 0.0019, t)
+    let fog_height = std.f32.lerp(42.0, 48.0, t)
+
+    plan.sun_dir_pad = [sun_dir.x, sun_dir.y, sun_dir.z, 0.0]
+    plan.sun_color_pad = [sun_col.x, sun_col.y, sun_col.z, 0.0]
+    plan.sky_color_pad = [sky_col.x, sky_col.y, sky_col.z, 1.0]
+    plan.ground_color_pad = [ground_col.x, ground_col.y, ground_col.z, 0.0]
+    plan.fog_color_density = [fog_col.x, fog_col.y, fog_col.z, fog_density]
+    plan.under_dark_fog_h = [under_dark.x, under_dark.y, under_dark.z, fog_height]
+    plan.under_light_pad = [under_light.x, under_light.y, under_light.z, 0.0]
+    plan.post_fx_extra[1u64] = 0.0
+    plan.post_fx_extra[2u64] = 0.0
+    plan.post_fx_extra[3u64] = 0.0
+
+    (orig_sun_dir, origins_ray_col, canvas_ground)
+}
+
+priv fn step_frame(
+    mut engine: EngineState,
+    input: FrameInput,
+    mut plan: FramePlan,
+) -> u32 {
+    let time_sec = std.f32.max(0.0, safe_f32(input.time_sec, engine.last_time_sec))
+    let dt_sec = std.f32.clamp(safe_f32(input.dt_sec, 0.0166667), 0.0, 0.1)
+    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+
+    // 1. Step live Paint Style preset runtime (P / 1-5) and reversible first-person camera flight
+    step_paint_style(mut engine.paint_style, input.key_action, dt_sec, reduced_motion)
+    let pose = step_camera_flight(mut engine.camera, input)
+
+    engine.last_time_sec = time_sec
+    engine.frame_index += 1u32
+
+    // 2. Populate threshold-blended Sanctuary Palette atmosphere & Entry Portal fiery core point light
+    let (inner_sun_dir, inner_ray_col, canvas_ground) = apply_threshold_atmosphere(pose.position.z, mut plan)
+
+    for i in 0u64..32u64 {
+        plan.point_light_pos[i] = 0.0
+        plan.point_light_col[i] = 0.0
+    }
+    let (portal_light_pos, portal_light_col) = compute_entry_portal_point_light(
+        pose.position,
+        time_sec,
+        pose.threshold.iris_progress,
+    )
+    plan.point_light_pos[0u64] = portal_light_pos.x
+    plan.point_light_pos[1u64] = portal_light_pos.y
+    plan.point_light_pos[2u64] = portal_light_pos.z
+    plan.point_light_pos[3u64] = portal_light_pos.w
+    plan.point_light_col[0u64] = portal_light_col.x
+    plan.point_light_col[1u64] = portal_light_col.y
+    plan.point_light_col[2u64] = portal_light_col.z
+    plan.point_light_col[3u64] = portal_light_col.w
+
+    // 3. Project crepuscular light shafts (Entry Portal core [0,0,0] on z > 2.0 -> inner -Z Origins sun on z <= 2.0)
+    //    and write active Paint Style + Bloom + Light Shafts BEFORE write_camera_to_frame_plan
+    //    so composite_style[4] (weave_scale) scales camera-tracking weave_offset cleanly.
+    let view_proj = pose.proj_matrix.mul(pose.view_matrix)
+    let shafts = compute_light_shaft_projection(
+        pose.position,
+        pose.forward,
+        view_proj,
+        inner_sun_dir,
+        inner_ray_col,
+        pose.threshold.iris_progress,
+    )
+    write_paint_style_and_post_fx_to_plan(engine.paint_style, shafts, true, true, mut plan)
+
+    // Gently blend uncovered uCanvas ground with threshold atmosphere (preserving warm cold-press paper in Watercolour)
+    let warm_paper = plan.composite_style[13u64]
+    let canvas_mix = 0.55 * (1.0 - warm_paper * 0.72)
+    plan.composite_style[0u64] = plan.composite_style[0u64] * (1.0 - canvas_mix) + canvas_ground.x * canvas_mix
+    plan.composite_style[1u64] = plan.composite_style[1u64] * (1.0 - canvas_mix) + canvas_ground.y * canvas_mix
+    plan.composite_style[2u64] = plan.composite_style[2u64] * (1.0 - canvas_mix) + canvas_ground.z * canvas_mix
+
+    // 4. Write camera matrices, px_scale, pointer uniforms, threshold metrics, navigation_phase, and weave offset
+    write_camera_to_frame_plan(engine.camera, pose, time_sec, mut plan)
+
+    // 5. Emit ordered DrawBatch commands:
+    //    (a) Dual-Threshold Painted Sky Dome + Celestial Bodies
+    //    (b) Entry Corridor solid marker stones (depth-occluding portal additives on +Z approach)
+    //    (c) Entry Portal Anchor Monoliths, Event Horizon vortex, perimeter plasma, Alignment Beams
+    //    (d) Entry Corridor additive glow wisps
+    plan.batch_count = 0u32
+
+    if engine.initialized != 0u32 {
+        write_sky_and_celestial_batches(
+            engine.sky_slots,
+            pose.position,
+            pose.threshold.aperture_world_radius,
+            mut plan,
+        )
+
+        let (corridor_solid_op, corridor_glow_op) = compute_entry_corridor_opacity(pose.position.z)
+        if corridor_solid_op > CORRIDOR_OPACITY_CULL_EPS {
+            // Keep Entry Corridor marker stones in BLEND_OPAQUE with depth_write enabled;
+            // 4x MSAA SAMPLE_ALPHA_TO_COVERAGE fades uOpacity cleanly without X-raying or portal overdraw.
+            emit_corridor_batch(
+                mut plan,
+                engine.corridor_solid_slot,
+                BLEND_OPAQUE,
+                BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE,
+                corridor_solid_op,
+            )
+        }
+
+        write_entry_portal_batches(
+            engine.portal_slots,
+            time_sec,
+            pose.position.z,
+            pose.threshold.iris_progress,
+            pose.threshold.aperture_world_radius,
+            pose.threshold.beam_openness,
+            mut plan,
+        )
+
+        if corridor_glow_op > CORRIDOR_OPACITY_CULL_EPS {
+            emit_corridor_batch(
+                mut plan,
+                engine.corridor_glow_slot,
+                BLEND_ADDITIVE,
+                BATCH_FLAG_DEPTH_TEST,
+                corridor_glow_op,
+            )
+        }
+    }
+
+    plan.reserved_hdr = 0u32
+
+    if engine.initialized != 0u32 { 1u32 } else { 0u32 }
+}
+
+@export("ignition_frame")
+pub fn ignition_frame(
+    mut engine: EngineState,
+    input: FrameInput,
+    mut plan: FramePlan,
+) -> u32 {
+    step_frame(mut engine, input, mut plan)
+}
