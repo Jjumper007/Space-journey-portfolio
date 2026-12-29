@@ -1,0 +1,201 @@
+namespace painted_ignition
+
+// 100% Blood-driven editorial surface & interaction state (Copy-only, zero heap allocations):
+// - Intro Cover lifecycle (initial hover at Entry Corridor, ?shot= bypass, smooth 0.48s / 0.12s ramp)
+// - Clean Canvas mode toggle (H)
+// - Audio enabled flag (M / corner audio toggle, exposed in plan.reserved_hdr[1] for Ticket 10)
+// - Interactive Act 2 project selectors (AYA 0..3, DataHelper 0..3, ValenHack 0..3)
+// - Interactive Act 3 Companion Robot Q&A selector (0..5) + reaction trigger counter for Ticket 06
+// - Choreographed negative-space text zone side (left=0 / right=1) per (sanctuary_id, act)
+
+pub const ACTION_DISMISS_INTRO: u32 = 5u32 // action_arg = 0 (enter muted) | 1 (enter with sound)
+pub const ACTION_TOGGLE_CLEAN_CANVAS: u32 = 6u32 // H key
+pub const ACTION_TOGGLE_AUDIO: u32 = 7u32 // M key or corner audio button
+pub const ACTION_SELECT_CASE_OR_MODE: u32 = 8u32 // action_arg = (sanctuary_id << 8) | (option_idx & 0xFF)
+pub const ACTION_SELECT_ROBOT_QA: u32 = 9u32 // action_arg = 0..5
+
+pub const INTRO_EXIT_DURATION_SEC: f32 = 0.48
+pub const INTRO_EXIT_REDUCED_DURATION_SEC: f32 = 0.12
+pub const INTRO_DISMISS_NUDGE: f32 = 0.022
+
+pub const AYA_CASE_COUNT: u32 = 4u32
+pub const DATAHELPER_MODE_COUNT: u32 = 4u32
+pub const VALENHACK_ROUTE_COUNT: u32 = 4u32
+pub const ROBOT_QA_COUNT: u32 = 6u32
+
+@repr(C) @derive(Copy)
+pub struct EditorialState {
+    pub intro_dismissed: u32 = 0u32
+    pub intro_dismiss_progress: f32 = 0.0
+    pub clean_canvas_active: u32 = 0u32
+    pub audio_enabled: u32 = 0u32
+    pub selected_option: [u32; 7] = [0u32; 7]
+    pub robot_qa_idx: u32 = 0u32
+    pub robot_reaction_count: u32 = 0u32
+    pub last_robot_reaction_time: f32 = -10.0
+}
+
+pub fn EditorialState.new() -> EditorialState {
+    EditorialState {}
+}
+
+/// Returns the choreographed negative-space text zone side (`0 = left`, `1 = right`)
+/// for canonical `sanctuary_id (0..6)` and `act_index (0..2)`, matching
+/// `compute_sanctuary_act_camera_pose` in `sanctuary_fan.blood`.
+@budget(max_heap_allocs: 0)
+pub fn sanctuary_act_text_zone_right(sanctuary_id: u32, act_index: u32) -> u32 {
+    if sanctuary_id >= MAX_SANCTUARIES {
+        return 0u32
+    }
+    let act: u32 = if act_index > 2u32 { 2u32 } else { act_index }
+    match sanctuary_id {
+        SANCTUARY_ID_ORIGINS => if act == 1u32 { 1u32 } else { 0u32 },
+        SANCTUARY_ID_TECH => if act == 1u32 { 1u32 } else { 0u32 },
+        SANCTUARY_ID_PYTHON_AI => if act == 1u32 { 1u32 } else { 0u32 },
+        SANCTUARY_ID_AYA => if act == 2u32 { 1u32 } else { 0u32 },
+        SANCTUARY_ID_DATAHELPER => 0u32,
+        SANCTUARY_ID_VALENHACK => 0u32,
+        SANCTUARY_ID_DATA_SCIENCE => if act == 1u32 { 1u32 } else { 0u32 },
+        _ => 0u32,
+    }
+}
+
+/// Packs selected Act 2 project options and Act 3 Companion Robot Q&A index into a single `u32`:
+/// - bits `[0..1]`  = `aya_case` (`0..3`)
+/// - bits `[2..3]`  = `datahelper_mode` (`0..3`)
+/// - bits `[4..5]`  = `valenhack_route` (`0..3`)
+/// - bits `[8..10]` = `robot_qa_idx` (`0..5`)
+@budget(max_heap_allocs: 0)
+pub fn pack_active_case_or_mode(state: EditorialState) -> u32 {
+    let aya = state.selected_option[SANCTUARY_ID_AYA.to_u64()] & 0x3u32
+    let dh = state.selected_option[SANCTUARY_ID_DATAHELPER.to_u64()] & 0x3u32
+    let vh = state.selected_option[SANCTUARY_ID_VALENHACK.to_u64()] & 0x3u32
+    let qa = state.robot_qa_idx & 0x7u32
+    aya | (dh << 2u32) | (vh << 4u32) | (qa << 8u32)
+}
+
+priv fn clamp_sanctuary_option(sanctuary_id: u32, raw_opt: u32) -> u32 {
+    let max_count: u32 = match sanctuary_id {
+        SANCTUARY_ID_AYA => AYA_CASE_COUNT,
+        SANCTUARY_ID_DATAHELPER => DATAHELPER_MODE_COUNT,
+        SANCTUARY_ID_VALENHACK => VALENHACK_ROUTE_COUNT,
+        _ => 4u32,
+    }
+    if raw_opt >= max_count { max_count - 1u32 } else { raw_opt }
+}
+
+/// Steps all editorial & interaction actions before `step_unified_flight`, returning the
+/// sanitized `FrameInput` for flight stepping (locking timeline accumulation while Intro Cover
+/// is active, or nudging smoothly forward on explicit Intro dismissal).
+@budget(max_heap_allocs: 0)
+pub fn step_editorial_pre_flight(
+    mut state: EditorialState,
+    input: FrameInput,
+    current_timeline_target: f32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+) -> FrameInput {
+    let eff = input
+    let raw_scroll = if std.f32.is_finite(input.scroll_delta) { input.scroll_delta } else { 0.0 }
+    let has_scroll = std.f32.abs(raw_scroll) > 0.0
+    let is_nav_action = input.action_code == ACTION_JUMP_STOP
+        || input.action_code == ACTION_JUMP_TIMELINE_MILLI
+        || input.action_code == ACTION_STEP_STOP
+
+    // 1. ?shot= preset bypasses Intro Cover immediately
+    if input.shot_preset_id != 0u32 {
+        state.intro_dismissed = 1u32
+        state.intro_dismiss_progress = 1.0
+    }
+
+    // 2. Explicit Intro Cover dismissal (Enter button / Enter key / wheel / touch)
+    let just_dismissed_via_action = false
+    if input.action_code == ACTION_DISMISS_INTRO {
+        if state.intro_dismissed == 0u32 {
+            state.intro_dismissed = 1u32
+            state.audio_enabled = if input.action_arg == 1u32 { 1u32 } else { 0u32 }
+            just_dismissed_via_action = true
+        }
+        eff.action_code = ACTION_NONE
+        eff.action_arg = 0u32
+    } else if state.intro_dismissed == 0u32 && (has_scroll || is_nav_action) {
+        // Non-zero scroll delta or direct jump/step dismisses Intro Cover seamlessly
+        state.intro_dismissed = 1u32
+    }
+
+    // 3. Other editorial actions (Clean Canvas, Audio toggle, Act 2 project selectors, Robot Q&A)
+    if input.action_code == ACTION_TOGGLE_CLEAN_CANVAS {
+        state.clean_canvas_active = if state.clean_canvas_active == 0u32 { 1u32 } else { 0u32 }
+        eff.action_code = ACTION_NONE
+        eff.action_arg = 0u32
+    } else if input.action_code == ACTION_TOGGLE_AUDIO {
+        state.audio_enabled = if state.audio_enabled == 0u32 { 1u32 } else { 0u32 }
+        eff.action_code = ACTION_NONE
+        eff.action_arg = 0u32
+    } else if input.action_code == ACTION_SELECT_CASE_OR_MODE {
+        let sid = (input.action_arg >> 8u32) & 0xFFu32
+        let opt = input.action_arg & 0xFFu32
+        if sid < MAX_SANCTUARIES {
+            state.selected_option[sid.to_u64()] = clamp_sanctuary_option(sid, opt)
+        }
+        eff.action_code = ACTION_NONE
+        eff.action_arg = 0u32
+    } else if input.action_code == ACTION_SELECT_ROBOT_QA {
+        let clamped_qa: u32 = if input.action_arg >= ROBOT_QA_COUNT {
+            ROBOT_QA_COUNT - 1u32
+        } else {
+            input.action_arg
+        }
+        state.robot_qa_idx = clamped_qa
+        state.last_robot_reaction_time = time_sec
+        state.robot_reaction_count += 1u32
+        eff.action_code = ACTION_NONE
+        eff.action_arg = 0u32
+    }
+
+    // 4. Advance intro_dismiss_progress smoothly (0.48s normal, 0.12s reduced motion)
+    if state.intro_dismissed != 0u32 && state.intro_dismiss_progress < 1.0 {
+        let dur = if reduced_motion {
+            INTRO_EXIT_REDUCED_DURATION_SEC
+        } else {
+            INTRO_EXIT_DURATION_SEC
+        }
+        let step_p = if dt_sec > 0.0 { dt_sec / dur } else { 0.0 }
+        state.intro_dismiss_progress = std.f32.min(1.0, state.intro_dismiss_progress + step_p)
+    }
+
+    // 5. Lock timeline accumulation while Intro Cover is still active; nudge slightly forward
+    //    when dismissed via Enter button / Enter key without an accompanying wheel delta.
+    if state.intro_dismissed == 0u32 {
+        eff.scroll_delta = 0.0
+    } else if just_dismissed_via_action && !has_scroll && current_timeline_target < INTRO_DISMISS_NUDGE {
+        eff.scroll_delta = INTRO_DISMISS_NUDGE - current_timeline_target
+    }
+
+    eff
+}
+
+/// Projects Blood's authoritative editorial state into `FramePlan` header fields:
+/// - `plan.intro_dismiss_progress` (word 193)
+/// - `plan.clean_canvas_active`    (word 187)
+/// - `plan.active_case_or_mode`    (word 189)
+/// - `plan.reserved_hdr[0]`        (word 220): `text_zone_side` (`0 = left`, `1 = right`)
+/// - `plan.reserved_hdr[1]`        (word 221): `audio_enabled` (`0 | 1`)
+/// - `plan.reserved_hdr[2]`        (word 222): `robot_reaction_count`
+/// - `plan.reserved_hdr[3]`        (word 223): `intro_dismissed` (`0 | 1`)
+@budget(max_heap_allocs: 0)
+pub fn write_editorial_to_frame_plan(
+    state: EditorialState,
+    active_sanctuary_id: u32,
+    active_act: u32,
+    mut plan: FramePlan,
+) {
+    plan.intro_dismiss_progress = state.intro_dismiss_progress
+    plan.clean_canvas_active = state.clean_canvas_active
+    plan.active_case_or_mode = pack_active_case_or_mode(state)
+    plan.reserved_hdr[0u64] = sanctuary_act_text_zone_right(active_sanctuary_id, active_act)
+    plan.reserved_hdr[1u64] = state.audio_enabled
+    plan.reserved_hdr[2u64] = state.robot_reaction_count
+    plan.reserved_hdr[3u64] = state.intro_dismissed
+}

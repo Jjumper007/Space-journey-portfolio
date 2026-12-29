@@ -1,6 +1,8 @@
 // Thin Vanilla WebGL2 MRT Host for the Painted Ignition Blood WASM engine (v2 ABI).
 // Zero external dependencies; zero-copy @repr(C) linear-memory ABI matching abi_types.blood.
 
+import { EDITORIAL_ACTIONS, createEditorialProjector } from './editorial.js'
+
 const ABI_MAGIC = 0x5049474e
 const ABI_VERSION = 2
 
@@ -85,8 +87,15 @@ const PLAN_BATCH_COUNT_WORD = 180
 const PLAN_ACTIVE_STYLE_ID_WORD = 181
 const PLAN_NAV_PHASE_WORD = 182
 const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
+const PLAN_ACTIVE_SANCTUARY_WORD = 185
+const PLAN_ACTIVE_ACT_WORD = 186
+const PLAN_CLEAN_CANVAS_WORD = 187
+const PLAN_ACTIVE_CASE_MODE_WORD = 189
+const PLAN_TIMELINE_PROGRESS_WORD = 192
+const PLAN_INTRO_DISMISS_WORD = 193
 const PLAN_RAY_STEP_COUNT_WORD = 195
 const PLAN_THREAD_UNIFORMS_WORD = 204
+const PLAN_RESERVED_HDR_WORD = 220
 const PLAN_BATCHES_START_WORD = 224
 const DRAW_BATCH_WORDS = 32
 
@@ -1218,16 +1227,26 @@ function parseStyleParam(raw) {
   }
 }
 
+function parseShotParam(raw) {
+  if (!raw) return 0
+  const norm = raw.trim().toUpperCase()
+  if (/^S0?[1-5]$/.test(norm)) return Number(norm.replace(/^S0?/, ''))
+  const num = Number(norm)
+  return Number.isInteger(num) && num >= 1 && num <= 5 ? num : 0
+}
+
 function parseBootQueryParams() {
   const params = new URLSearchParams(window.location.search || '')
   const tierOverride = parseTierParam(params.get('tier'))
   const initialStyleId = parseStyleParam(params.get('style'))
+  const shotPresetId = parseShotParam(params.get('shot'))
   const workerRaw = (params.get('worker') || '').trim().toLowerCase()
   const disableWorker = workerRaw === '0' || workerRaw === 'false' || workerRaw === 'off'
   return {
     tierOverride,
     tierLockedByUrl: tierOverride !== null,
     initialStyleId,
+    shotPresetId,
     disableWorker,
   }
 }
@@ -2822,14 +2841,16 @@ async function boot() {
 
   let lastScrollNorm = readScrollNorm()
   let expectedScrollY = null
+  let syncScrollFromBlood = false
+  let prevBloodTimelineNorm = -1
+  let settledSyncFrames = 0
 
   // 6. Input state (native scrollbar + wheel/keys + mouse drag-look + multi-touch scroll/look)
-  let pendingScrollDelta = lastScrollNorm
+  let pendingScrollDelta = query.shotPresetId === 0 ? 0 : lastScrollNorm
   let pendingDragX = 0
   let pendingDragY = 0
   let pendingKeyAction = KEY_ACTION_NONE
-  let pendingActionCode = ACTION_NONE
-  let pendingActionArg = 0
+  const actionQueue = []
   let pointerNdcX = 0
   let pointerNdcY = 0
   let pointerActive = 0
@@ -2842,8 +2863,44 @@ async function boot() {
   let twoFingerPrevY = null
   let lastNavPhase = NAV_PHASE_ENTRY_CORRIDOR
 
+  function enqueueAction(code, arg = 0) {
+    actionQueue.push({ code, arg })
+    if (
+      code === EDITORIAL_ACTIONS.DISMISS_INTRO ||
+      code === EDITORIAL_ACTIONS.JUMP_STOP ||
+      code === EDITORIAL_ACTIONS.STEP_STOP ||
+      code === EDITORIAL_ACTIONS.JUMP_TIMELINE_MILLI
+    ) {
+      syncScrollFromBlood = true
+      settledSyncFrames = 0
+    }
+  }
+
+  const editorialRoot = document.getElementById('editorial-root')
+  const editorial = editorialRoot
+    ? createEditorialProjector({
+        root: editorialRoot,
+        initialBypassIntro: query.shotPresetId !== 0,
+        onAction: enqueueAction,
+        onKeyAction: (keyAct) => {
+          pendingKeyAction = keyAct
+        },
+        onWheelDismiss: (deltaNorm) => {
+          pendingScrollDelta += deltaNorm
+          syncScrollFromBlood = true
+          settledSyncFrames = 0
+        },
+        onPrioritizeSanctuary: (sanctuaryId) => {
+          if (typeof window.__prioritizeSanctuary === 'function') {
+            window.__prioritizeSanctuary(sanctuaryId)
+          }
+        },
+      })
+    : null
+
   function applyVirtualScrollDelta(deltaNorm) {
     if (!Number.isFinite(deltaNorm) || deltaNorm === 0) return
+    syncScrollFromBlood = false
     const nextNorm = Math.min(1, Math.max(0, lastScrollNorm + deltaNorm))
     const applied = nextNorm - lastScrollNorm
     if (applied === 0) return
@@ -2897,18 +2954,32 @@ async function boot() {
   window.addEventListener(
     'scroll',
     () => {
+      if (editorial && !editorial.getIntroDismissed()) return
       const y = window.scrollY || 0
-      if (expectedScrollY !== null && Math.abs(y - expectedScrollY) <= 1.5) {
+      if (expectedScrollY !== null && Math.abs(y - expectedScrollY) <= 4.0) {
         expectedScrollY = null
         return
       }
       expectedScrollY = null
+      syncScrollFromBlood = false
       const nextNorm = readScrollNorm()
       const delta = nextNorm - lastScrollNorm
       if (delta !== 0) {
         pendingScrollDelta += delta
         lastScrollNorm = nextNorm
       }
+    },
+    { passive: true }
+  )
+
+  // Passive window pointer tracking feeds parallax even while hovering Intro Cover / Sanctuary Pages
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (e.pointerType === 'touch') return
+      pointerNdcX = (e.clientX / viewportW) * 2 - 1
+      pointerNdcY = -(e.clientY / viewportH) * 2 + 1
+      pointerActive = 1
     },
     { passive: true }
   )
@@ -3070,39 +3141,9 @@ async function boot() {
   })
 
   window.addEventListener('keydown', (e) => {
+    if (editorial && editorial.handleKeyDown(e)) return
     if (e.metaKey || e.ctrlKey || e.altKey) return
     switch (e.code) {
-      case 'KeyP':
-        pendingKeyAction = KEY_ACTION_NEXT_STYLE
-        break
-      case 'Digit1':
-        pendingKeyAction = KEY_ACTION_STYLE_1
-        break
-      case 'Digit2':
-        pendingKeyAction = KEY_ACTION_STYLE_2
-        break
-      case 'Digit3':
-        pendingKeyAction = KEY_ACTION_STYLE_3
-        break
-      case 'Digit4':
-        pendingKeyAction = KEY_ACTION_STYLE_4
-        break
-      case 'Digit5':
-        pendingKeyAction = KEY_ACTION_STYLE_5
-        break
-      case 'Space':
-        e.preventDefault()
-        pendingActionCode = ACTION_TRIGGER_PULSE
-        pendingActionArg = 0
-        break
-      case 'BracketLeft':
-        pendingActionCode = ACTION_STEP_STOP
-        pendingActionArg = 0
-        break
-      case 'BracketRight':
-        pendingActionCode = ACTION_STEP_STOP
-        pendingActionArg = 1
-        break
       case 'ArrowDown':
         if (!e.isTrusted) applyVirtualScrollDelta(0.12)
         break
@@ -3178,9 +3219,10 @@ async function boot() {
     inU32[12] = guardFlags
     inU32[13] = pendingKeyAction
     inU32[14] = activeTier
-    inU32[15] = pendingActionCode
-    inU32[16] = pendingActionArg
-    inU32[17] = 0
+    const nextAction = actionQueue.length > 0 ? actionQueue.shift() : null
+    inU32[15] = nextAction ? nextAction.code : ACTION_NONE
+    inU32[16] = nextAction ? nextAction.arg : 0
+    inU32[17] = query.shotPresetId
     inU32[18] = 0
     inU32[19] = 0
 
@@ -3189,8 +3231,6 @@ async function boot() {
     pendingDragX = 0
     pendingDragY = 0
     pendingKeyAction = KEY_ACTION_NONE
-    pendingActionCode = ACTION_NONE
-    pendingActionArg = 0
 
     // Single WASM crossing per frame
     exports.ignition_frame(
@@ -3209,6 +3249,46 @@ async function boot() {
       canvas.dataset.style = STYLE_NAMES[activeStyleId] || 'impasto'
     }
     lastNavPhase = pU32[PLAN_NAV_PHASE_WORD] >>> 0
+
+    // Project stateless vanilla editorial surfaces strictly from Blood's FramePlan
+    const bloodTimelineNorm = pF32[PLAN_TIMELINE_PROGRESS_WORD]
+    const introDismissed = pU32[PLAN_RESERVED_HDR_WORD + 3] >>> 0
+    if (editorial) {
+      editorial.update({
+        introDismissed,
+        introDismissProgress: pF32[PLAN_INTRO_DISMISS_WORD],
+        cleanCanvasActive: pU32[PLAN_CLEAN_CANVAS_WORD] >>> 0,
+        audioEnabled: pU32[PLAN_RESERVED_HDR_WORD + 1] >>> 0,
+        timelineProgress: bloodTimelineNorm,
+        activeSanctuaryIndex: pU32[PLAN_ACTIVE_SANCTUARY_WORD] >>> 0,
+        activeAct: pU32[PLAN_ACTIVE_ACT_WORD] >>> 0,
+        textZoneRight: pU32[PLAN_RESERVED_HDR_WORD] >>> 0,
+        activeCaseOrMode: pU32[PLAN_ACTIVE_CASE_MODE_WORD] >>> 0,
+        activeStyleId,
+        pointerNdcX: pF32[40],
+        pointerNdcY: pF32[41],
+        pointerInfluence: pF32[44],
+        guardFlags,
+      })
+    }
+
+    // Keep native #scroll-track synchronized during Blood-driven jumps without scroll-fight loops
+    if (syncScrollFromBlood && introDismissed !== 0) {
+      const clampedNorm = Math.min(1, Math.max(0, Number.isFinite(bloodTimelineNorm) ? bloodTimelineNorm : 0))
+      lastScrollNorm = clampedNorm
+      const targetY = Math.round(clampedNorm * getMaxScrollY())
+      if (Math.abs((window.scrollY || 0) - targetY) > 1.5) {
+        expectedScrollY = targetY
+        window.scrollTo(0, targetY)
+      }
+      if (Math.abs(clampedNorm - prevBloodTimelineNorm) < 0.00002) {
+        settledSyncFrames++
+        if (settledSyncFrames >= 4) syncScrollFromBlood = false
+      } else {
+        settledSyncFrames = 0
+      }
+      prevBloodTimelineNorm = clampedNorm
+    }
     const dynamicStrokeCount = Math.min(
       manifest.maxDynamicStrokes,
       pU32[PLAN_DYNAMIC_STROKE_COUNT_WORD] >>> 0

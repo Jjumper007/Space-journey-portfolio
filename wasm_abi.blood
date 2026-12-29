@@ -41,6 +41,7 @@ pub struct EngineState {
     pub flight: UnifiedFlightState = UnifiedFlightState {}
     pub glider: GliderRuntime = GliderRuntime {}
     pub atmosphere: AtmosphereState = AtmosphereState {}
+    pub editorial: EditorialState = EditorialState {}
     pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
     pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
 }
@@ -89,6 +90,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.paint_style = PaintStyleRuntime.new()
     engine.flight = UnifiedFlightState {}
     engine.atmosphere = AtmosphereState {}
+    engine.editorial = EditorialState.new()
     engine.sanctuaries = [SanctuaryDesc {}; 7]
     engine.sanctuary_world = SanctuaryWorldState {}
     init_one_thread_curve(mut engine.one_thread)
@@ -491,14 +493,23 @@ priv fn step_frame(
     let active_tier = clamp_quality_tier(input.quality_tier)
     engine.quality_tier = active_tier
 
-    // 1. Step single global Paint Style (P / 1-5; never auto-switched per Sanctuary)
+    // 1. Step editorial surface state (Intro Cover, Clean Canvas, Audio flag, Act 2/3 selectors),
+    //    single global Paint Style (P / 1-5; never auto-switched per Sanctuary),
     //    and unified One Thread scroll timeline + chase/3-act camera choreography + drag-look
-    step_paint_style(mut engine.paint_style, input.key_action, dt_sec, reduced_motion)
+    let flight_input = step_editorial_pre_flight(
+        mut engine.editorial,
+        input,
+        engine.flight.timeline_target,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+    )
+    step_paint_style(mut engine.paint_style, flight_input.key_action, dt_sec, reduced_motion)
     let flight_frame = step_unified_flight(
         mut engine.flight,
         engine.one_thread,
         engine.story,
-        input,
+        flight_input,
     )
     let pose = flight_frame.camera_pose
 
@@ -562,19 +573,22 @@ priv fn step_frame(
         mut plan,
     )
 
-    // 5. Populate remaining v2 header control fields
+    // 5. Populate remaining v2 header control fields & authoritative editorial state
     plan.batch_count = 0u32
     plan.dynamic_stroke_count = 0u32
     plan.pass_through_quad_count = 0u32
-    plan.clean_canvas_active = 0u32
     plan.hovered_target_id = 0u32
-    plan.active_case_or_mode = 0u32
     plan.shot_ready = 0u32
     plan.audio_flags = 0u32
-    plan.intro_dismiss_progress = 1.0
     plan.quality_tier = active_tier
     plan.ray_step_count = if active_tier == QUALITY_TIER_HIGH { 16u32 } else { 12u32 }
     plan.reserved_hdr = [0u32; 4]
+    write_editorial_to_frame_plan(
+        engine.editorial,
+        flight_frame.active_sanctuary_id,
+        flight_frame.active_act,
+        mut plan,
+    )
 
     // 6. Emit ordered DrawBatch commands (Sky -> Cushions -> Corridor -> Portal -> One Thread Sheath -> Glider)
     //    and apply exact 6-plane frustum + Entry Portal iris-cone culling

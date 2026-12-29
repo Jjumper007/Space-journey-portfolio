@@ -1,0 +1,388 @@
+namespace painted_ignition
+
+// Native TDD suite for Ticket 09: Blood-driven Editorial Surfaces & Interaction State
+// - Initial Intro Cover state (timeline locked at Entry Corridor) and ?shot= immediate bypass
+// - Explicit dismissal via ACTION_DISMISS_INTRO (muted vs sound), smooth 0.48s / 0.12s ramp, and Entry Corridor nudge
+// - Implicit dismissal via wheel scroll_delta and Chapter Rail jump / step actions
+// - ACTION_JUMP_STOP & ACTION_STEP_STOP across all 8 stops with exact text_zone_side per (sanctuary, act)
+// - ACTION_TOGGLE_CLEAN_CANVAS, ACTION_TOGGLE_AUDIO, ACTION_SELECT_CASE_OR_MODE (AYA/DataHelper/ValenHack),
+//   and ACTION_SELECT_ROBOT_QA (0..5 + reaction timestamp & counter)
+// - Strictly zero heap allocations (@budget(max_heap_allocs: 0))
+
+priv fn ed_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ed_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+test "Initial boot starts in Intro Cover over Entry Corridor and ?shot= bypasses immediately" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // Boot with shot_preset_id == 0 -> Intro Cover active, timeline locked at 0.0, camera at Entry Corridor z=46
+    for i in 0u32..5u32 {
+        assert ignition_frame(
+            mut engine,
+            FrameInput { time_sec: i.to_f32() * dt, dt_sec: dt, shot_preset_id: 0u32 },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert engine.editorial.intro_dismissed == 0u32
+        assert ed_approx(plan.intro_dismiss_progress, 0.0, 1e-6)
+        assert ed_approx(plan.timeline_progress, 0.0, 1e-6)
+        assert plan.reserved_hdr[3u64] == 0u32
+        assert plan.reserved_hdr[1u64] == 0u32
+        assert plan.clean_canvas_active == 0u32
+        assert ed_approx(plan.camera_pos_fov[2u64], CORRIDOR_START_Z, 0.05)
+    }
+
+    // Boot with shot_preset_id != 0 -> immediate bypass (intro_dismissed=1, intro_dismiss_progress=1.0)
+    let shot_engine = EngineState {}
+    reset_engine_state(mut shot_engine)
+    shot_engine.initialized = 1u32
+    assert ignition_frame(
+        mut shot_engine,
+        FrameInput { time_sec: 0.0, dt_sec: dt, shot_preset_id: 1u32 },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert shot_engine.editorial.intro_dismissed == 1u32
+    assert ed_approx(plan.intro_dismiss_progress, 1.0, 1e-6)
+    assert plan.reserved_hdr[3u64] == 1u32
+    assert ed_approx(plan.timeline_progress, 0.0, 1e-6)
+}
+
+test "Intro Cover dismissal ramps smoothly (0.48s normal, 0.12s reduced motion), sets audio flag, and nudges flight" {
+    let dt: f32 = 1.0 / 60.0
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+
+    // 1. Dismiss with sound (action_arg = 1) under normal motion (~0.48s ramp)
+    let eng_sound = EngineState {}
+    reset_engine_state(mut eng_sound)
+    eng_sound.initialized = 1u32
+
+    assert ignition_frame(
+        mut eng_sound,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            action_code: ACTION_DISMISS_INTRO,
+            action_arg: 1u32,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert eng_sound.editorial.intro_dismissed == 1u32
+    assert plan.reserved_hdr[1u64] == 1u32 // audio_enabled == 1
+    assert plan.reserved_hdr[3u64] == 1u32 // intro_dismissed == 1
+    assert plan.intro_dismiss_progress > 0.0 && plan.intro_dismiss_progress < 0.2
+    assert ed_approx(eng_sound.flight.timeline_target, INTRO_DISMISS_NUDGE, 1e-5)
+
+    // Advance 14 frames (~0.233s) -> roughly halfway through 0.48s ramp
+    for i in 1u32..=14u32 {
+        assert ignition_frame(
+            mut eng_sound,
+            FrameInput { time_sec: i.to_f32() * dt, dt_sec: dt },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+    }
+    assert plan.intro_dismiss_progress > 0.40 && plan.intro_dismiss_progress < 0.70
+
+    // Advance another 18 frames (total > 0.50s) -> completes to 1.0 and advances timeline
+    for i in 15u32..=32u32 {
+        assert ignition_frame(
+            mut eng_sound,
+            FrameInput { time_sec: i.to_f32() * dt, dt_sec: dt },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+    }
+    assert ed_approx(plan.intro_dismiss_progress, 1.0, 1e-6)
+    assert plan.timeline_progress > 0.015
+
+    // 2. Dismiss muted (action_arg = 0) under GUARD_REDUCED_MOTION (~0.12s fast ramp)
+    let eng_rm = EngineState {}
+    reset_engine_state(mut eng_rm)
+    eng_rm.initialized = 1u32
+
+    assert ignition_frame(
+        mut eng_rm,
+        FrameInput {
+            time_sec: 0.0,
+            dt_sec: dt,
+            action_code: ACTION_DISMISS_INTRO,
+            action_arg: 0u32,
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.reserved_hdr[1u64] == 0u32 // audio_enabled == 0 (muted)
+    assert plan.intro_dismiss_progress > 0.1 && plan.intro_dismiss_progress < 0.3
+
+    for i in 1u32..=8u32 {
+        assert ignition_frame(
+            mut eng_rm,
+            FrameInput {
+                time_sec: i.to_f32() * dt,
+                dt_sec: dt,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+    }
+    assert ed_approx(plan.intro_dismiss_progress, 1.0, 1e-6)
+
+    // 3. Wheel scroll delta auto-dismisses Intro Cover and applies delta
+    let eng_wheel = EngineState {}
+    reset_engine_state(mut eng_wheel)
+    eng_wheel.initialized = 1u32
+    assert ignition_frame(
+        mut eng_wheel,
+        FrameInput { time_sec: 0.0, dt_sec: dt, scroll_delta: 0.03 },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert eng_wheel.editorial.intro_dismissed == 1u32
+    assert plan.reserved_hdr[1u64] == 0u32
+    assert ed_approx(eng_wheel.flight.timeline_target, 0.03, 1e-5)
+}
+
+test "Chapter Rail jump and step actions visit all 8 stops and expose exact text_zone_side per (sanctuary, act)" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // Verify exact text_zone_side lookup matches sanctuary_fan.blood for every (sanctuary, act)
+    for sid in 0u32..MAX_SANCTUARIES {
+        for act in 0u32..3u32 {
+            let pose = compute_sanctuary_act_camera_pose(sid, act, 0.0)
+            assert sanctuary_act_text_zone_right(sid, act) == pose.text_zone_right
+        }
+    }
+    assert sanctuary_act_text_zone_right(SANCTUARY_NONE, 0u32) == 0u32
+
+    // Step forward through all 7 Sanctuaries using ACTION_STEP_STOP (action_arg = 1)
+    let expected_sids: [u32; 7] = [
+        SANCTUARY_ID_ORIGINS,
+        SANCTUARY_ID_TECH,
+        SANCTUARY_ID_PYTHON_AI,
+        SANCTUARY_ID_AYA,
+        SANCTUARY_ID_DATA_SCIENCE,
+        SANCTUARY_ID_VALENHACK,
+        SANCTUARY_ID_DATAHELPER,
+    ]
+    for step in 0u64..7u64 {
+        assert ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: step.to_f32(),
+                dt_sec: dt,
+                action_code: ACTION_STEP_STOP,
+                action_arg: 1u32,
+                guard_flags: GUARD_REDUCED_MOTION,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert plan.active_sanctuary_index == expected_sids[step]
+        assert plan.active_act == 0u32
+        assert plan.reserved_hdr[0u64] == 0u32 // Act 0 is left across all 7 Sanctuaries
+    }
+
+    // Direct jump to AYA Act 2 (right zone) and Origins Act 1 (right zone) and ValenHack Act 1 (left zone)
+    let aya_act2_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_AYA, 2u32)
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 10.0,
+            dt_sec: dt,
+            action_code: ACTION_JUMP_TIMELINE_MILLI,
+            action_arg: (aya_act2_t * 1000.0 + 0.5).to_u32(),
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.active_sanctuary_index == SANCTUARY_ID_AYA
+    assert plan.active_act == 2u32
+    assert plan.reserved_hdr[0u64] == 1u32 // right
+
+    let orig_act1_t = get_sanctuary_act_timeline_center(SANCTUARY_ID_ORIGINS, 1u32)
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 11.0,
+            dt_sec: dt,
+            action_code: ACTION_JUMP_TIMELINE_MILLI,
+            action_arg: (orig_act1_t * 1000.0 + 0.5).to_u32(),
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.active_sanctuary_index == SANCTUARY_ID_ORIGINS
+    assert plan.active_act == 1u32
+    assert plan.reserved_hdr[0u64] == 1u32 // right
+
+    // Direct jump back to Threshold (stop 0) via ACTION_JUMP_STOP
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: 12.0,
+            dt_sec: dt,
+            action_code: ACTION_JUMP_STOP,
+            action_arg: TOUR_STOP_ENTRY_PORTAL,
+            guard_flags: GUARD_REDUCED_MOTION,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert ed_approx(plan.timeline_progress, 0.0, 1e-5)
+    assert plan.active_sanctuary_index == SANCTUARY_NONE
+    assert plan.reserved_hdr[0u64] == 0u32
+}
+
+test "Clean Canvas, Audio toggle, Act 2 project case/mode packing, and Robot Q&A run with zero heap allocations" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dyn_slice = dyn_strokes.slice_mut(0u64, dyn_strokes.len())
+    let dt: f32 = 1.0 / 60.0
+
+    let allocs_before = std.perf.heap_allocs()
+    let ok_count = ed_run_zero_alloc() {
+        let count: u32 = 0u32
+
+        // Dismiss intro muted
+        count += ignition_frame(
+            mut engine,
+            FrameInput { time_sec: 0.1, dt_sec: dt, action_code: ACTION_DISMISS_INTRO, action_arg: 0u32 },
+            mut plan,
+            mut dyn_slice,
+        )
+
+        // Toggle Clean Canvas ON -> OFF -> ON
+        count += ignition_frame(
+            mut engine,
+            FrameInput { time_sec: 0.2, dt_sec: dt, action_code: ACTION_TOGGLE_CLEAN_CANVAS },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert plan.clean_canvas_active == 1u32
+        count += ignition_frame(
+            mut engine,
+            FrameInput { time_sec: 0.3, dt_sec: dt, action_code: ACTION_TOGGLE_CLEAN_CANVAS },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert plan.clean_canvas_active == 0u32
+
+        // Toggle Audio ON -> OFF -> ON
+        count += ignition_frame(
+            mut engine,
+            FrameInput { time_sec: 0.4, dt_sec: dt, action_code: ACTION_TOGGLE_AUDIO },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert plan.reserved_hdr[1u64] == 1u32
+        count += ignition_frame(
+            mut engine,
+            FrameInput { time_sec: 0.5, dt_sec: dt, action_code: ACTION_TOGGLE_AUDIO },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert plan.reserved_hdr[1u64] == 0u32
+
+        // Select AYA case 3, DataHelper mode 2, ValenHack route 1
+        count += ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 0.6,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_CASE_OR_MODE,
+                action_arg: (SANCTUARY_ID_AYA << 8u32) | 3u32,
+            },
+            mut plan,
+            mut dyn_slice,
+        )
+        count += ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 0.7,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_CASE_OR_MODE,
+                action_arg: (SANCTUARY_ID_DATAHELPER << 8u32) | 2u32,
+            },
+            mut plan,
+            mut dyn_slice,
+        )
+        count += ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 0.8,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_CASE_OR_MODE,
+                action_arg: (SANCTUARY_ID_VALENHACK << 8u32) | 1u32,
+            },
+            mut plan,
+            mut dyn_slice,
+        )
+
+        // Select Companion Robot Q&A prompts 0..5 (and out-of-range clamp)
+        count += ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 1.25,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_ROBOT_QA,
+                action_arg: 4u32,
+            },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert (plan.active_case_or_mode & 0x3u32) == 3u32 // aya_case
+        assert ((plan.active_case_or_mode >> 2u32) & 0x3u32) == 2u32 // datahelper_mode
+        assert ((plan.active_case_or_mode >> 4u32) & 0x3u32) == 1u32 // valenhack_route
+        assert ((plan.active_case_or_mode >> 8u32) & 0x7u32) == 4u32 // robot_qa_idx
+        assert plan.reserved_hdr[2u64] == 1u32
+        assert ed_approx(engine.editorial.last_robot_reaction_time, 1.25, 1e-5)
+
+        // Out-of-range option and robot QA indices clamp cleanly
+        count += ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 2.5,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_ROBOT_QA,
+                action_arg: 99u32,
+            },
+            mut plan,
+            mut dyn_slice,
+        )
+        assert ((plan.active_case_or_mode >> 8u32) & 0x7u32) == 5u32
+        assert plan.reserved_hdr[2u64] == 2u32
+        assert ed_approx(engine.editorial.last_robot_reaction_time, 2.5, 1e-5)
+
+        count
+    }
+
+    assert std.perf.heap_allocs() == allocs_before
+    assert ok_count == 10u32
+}

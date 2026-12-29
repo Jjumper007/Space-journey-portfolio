@@ -1479,7 +1479,12 @@ pub fn step_unified_flight(
     }
 
     if std.f32.abs(scroll_delta) > 0.0 {
-        state.timeline_target = std.f32.clamp(state.timeline_target + scroll_delta, 0.0, 1.0)
+        let base_t = if state.jump_active != 0u32 {
+            state.timeline_progress
+        } else {
+            state.timeline_target
+        }
+        state.timeline_target = std.f32.clamp(base_t + scroll_delta, 0.0, 1.0)
         state.jump_active = 0u32
     }
 
