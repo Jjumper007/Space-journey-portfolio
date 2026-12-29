@@ -1,0 +1,368 @@
+namespace painted_ignition
+
+// Native TDD suite for Ticket 10 Part A: Procedural WebAudio Soundscape Envelopes & One-Shot Flags
+// - Continuous audio envelopes [0..7] (master, pad gain/cutoff LFO + focus warmth, wind-silk glide,
+//   and Entry Portal threshold resonance) both muted and unmuted
+// - Rising-edge one-shot bitflags (pulse, first-time awaken + sanctuary ID encoding, dock,
+//   forward/reverse portal crossing, act/case/mode/route stageStep, and Companion Robot chime)
+//   with zero duplicate re-triggers
+// - Full EngineState + ignition_frame integration
+// - Strictly zero heap allocations (@budget(max_heap_allocs: 0) & std.perf.heap_allocs() delta == 0)
+
+priv fn aud_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aud_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+test "Continuous audio envelopes track mute, pad LFO/focus, Glider wind velocity, and Entry Portal resonance" {
+    let state = AudioRuntimeState.new()
+    let plan = FramePlan {}
+    let awakened = [0u32; 7]
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. Muted idle in Entry Corridor
+    step_audio_engine(
+        mut state,
+        0u32,
+        0.0,
+        SANCTUARY_NONE,
+        0u32,
+        0u32,
+        0u32,
+        awakened,
+        0u32,
+        0.0,
+        0.0,
+        36.0,
+        0.0,
+        0.0,
+        0.0,
+        dt,
+        false,
+        0u32,
+        mut plan,
+    )
+    assert aud_approx(plan.audio_envelopes[0u64], 0.0, 1e-6)
+    assert plan.audio_envelopes[1u64] > 0.04 && plan.audio_envelopes[1u64] <= 0.18
+    assert aud_approx(plan.audio_envelopes[2u64], 265.0, 1.0)
+    assert aud_approx(plan.audio_envelopes[3u64], 0.015, 1e-4)
+    assert aud_approx(plan.audio_envelopes[4u64], 310.0, 0.5)
+    assert aud_approx(plan.audio_envelopes[5u64], 1.0, 1e-4)
+    assert aud_approx(plan.audio_envelopes[6u64], 0.002, 1e-4)
+    assert aud_approx(plan.audio_envelopes[7u64], 165.0, 0.5)
+
+    // 2. Unmuted after intro dismissal, gliding fast through Entry Portal threshold
+    for i in 1u32..=90u32 {
+        let t = i.to_f32() * dt
+        step_audio_engine(
+            mut state,
+            1u32,
+            1.0,
+            SANCTUARY_NONE,
+            0u32,
+            0u32,
+            0u32,
+            awakened,
+            0u32,
+            30.0, // speed_ratio = 1.0
+            0.04,
+            0.0,
+            0.95, // iris_s near peak at portal crossing
+            0.60, // wake_w on emergence
+            t,
+            dt,
+            false,
+            0u32,
+            mut plan,
+        )
+    }
+    assert aud_approx(plan.audio_envelopes[0u64], AUDIO_MASTER_GAIN_ACTIVE, 1e-6)
+    assert plan.audio_envelopes[1u64] > 0.15 && plan.audio_envelopes[1u64] < 0.20
+    // Wind envelopes lift strongly with Glider velocity + portal boost
+    assert plan.audio_envelopes[3u64] > 0.12
+    assert plan.audio_envelopes[4u64] > 800.0
+    assert plan.audio_envelopes[5u64] > 1.04
+    // Portal resonance peaks cleanly at threshold crossing
+    assert plan.audio_envelopes[6u64] > 0.09
+    assert plan.audio_envelopes[7u64] > 580.0
+
+    // 3. Pad cutoff breathes via 0.055 Hz LFO and warms when focused on a Sanctuary
+    let t_peak = 0.25 / AUDIO_PAD_LFO_RATE_HZ // sin = +1.0
+    let t_trough = 0.75 / AUDIO_PAD_LFO_RATE_HZ // sin = -1.0
+    let s_lfo = AudioRuntimeState.new()
+    step_audio_engine(
+        mut s_lfo, 1u32, 1.0, SANCTUARY_ID_ORIGINS, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -56.0, 0.0, 0.0, t_peak, dt, false, 0u32, mut plan,
+    )
+    let cutoff_peak = plan.audio_envelopes[2u64]
+    step_audio_engine(
+        mut s_lfo, 1u32, 1.0, SANCTUARY_ID_ORIGINS, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -56.0, 0.0, 0.0, t_trough, dt, false, 0u32, mut plan,
+    )
+    let cutoff_trough = plan.audio_envelopes[2u64]
+    assert cutoff_peak > cutoff_trough + 130.0
+}
+
+test "Rising-edge one-shot bitflags fire once per event with zero duplicate re-triggers" {
+    let state = AudioRuntimeState.new()
+    let plan = FramePlan {}
+    let awakened = [0u32; 7]
+    let dt: f32 = 1.0 / 60.0
+
+    // Frame 0: establish baseline (+Z side, no sanctuary docked, nothing awakened)
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, dt, false, 0u32, mut plan,
+    )
+    assert plan.audio_flags == 0u32
+
+    // 1. Harmonic Pulse trigger -> AUDIO_FLAG_PULSE fires on trigger frame ONLY
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 1u32, 0.0, 0.0, 15.0, 0.2, 0.0, 0.1, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_PULSE) != 0u32
+    assert state.pulse_counter == 1u32
+
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, 14.0, 0.2, 0.0, 0.12, dt, false, 0u32, mut plan,
+    )
+    assert plan.audio_flags == 0u32
+
+    // 2. Entry Portal forward crossing (+Z -> -Z) fires once, never repeats while staying in -Z
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 0u32, 12.0, 0.03, -0.5, 0.9, 0.4, 0.2, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_FWD) != 0u32
+    assert (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_REV) == 0u32
+
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 0u32, 12.0, 0.03, -5.0, 0.5, 0.6, 0.25, dt, false, 0u32, mut plan,
+    )
+    assert plan.audio_flags == 0u32
+
+    // 3. Entry Portal reverse crossing (-Z -> +Z) fires once
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_NONE, 0u32, 0u32, 0u32,
+        awakened, 0u32, 10.0, -0.03, 0.5, 0.9, 0.0, 0.3, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_REV) != 0u32
+    assert (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_FWD) == 0u32
+
+    // Cross back to -Z and dock into AYA (sid=3) with first-time awakening
+    awakened[SANCTUARY_ID_AYA.to_u64()] = 1u32
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 0u32,
+        awakened, 0u32, 5.0, 0.02, -330.0, 0.0, 0.0, 0.4, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_FWD) != 0u32
+    assert (plan.audio_flags & AUDIO_FLAG_AWAKEN) != 0u32
+    assert ((plan.audio_flags & AUDIO_AWAKEN_SANCTUARY_MASK) >> AUDIO_AWAKEN_SANCTUARY_SHIFT) == SANCTUARY_ID_AYA
+    assert (plan.audio_flags & AUDIO_FLAG_DOCK) != 0u32
+
+    // Steady frame in AYA Act 0: ZERO duplicate awaken/dock/crossing re-triggers
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.45, dt, false, 0u32, mut plan,
+    )
+    assert plan.audio_flags == 0u32
+
+    // 4. Act step forward (0 -> 1) and reverse (1 -> 0)
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 1u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.5, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_FWD) != 0u32
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_REV) == 0u32
+
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.55, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_REV) != 0u32
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_FWD) == 0u32
+
+    // 5. Act 2 case/mode selector change (AYA case 0 -> 1 -> 0)
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 1u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.6, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_FWD) != 0u32
+
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 0u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.65, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_STAGE_STEP_REV) != 0u32
+
+    // 6. Companion Robot reaction chime (fires once per increment, never repeats)
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 1u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.7, dt, false, 0u32, mut plan,
+    )
+    assert (plan.audio_flags & AUDIO_FLAG_ROBOT_CHIME) != 0u32
+
+    step_audio_engine(
+        mut state, 1u32, 1.0, SANCTUARY_ID_AYA, 0u32, 0u32, 1u32,
+        awakened, 0u32, 0.0, 0.0, -330.0, 0.0, 0.0, 0.75, dt, false, 0u32, mut plan,
+    )
+    assert plan.audio_flags == 0u32
+}
+
+test "ignition_frame drives audio envelopes and one-shots end-to-end with zero heap allocations" {
+    let engine = EngineState {}
+    reset_engine_state(mut engine)
+    engine.initialized = 1u32
+
+    // Register Origins sanctuary descriptor so awakening triggers cleanly on approach
+    let orig_desc = SanctuaryDesc {
+        sanctuary_id: SANCTUARY_ID_ORIGINS,
+        layer_count: 1u32,
+        total_strokes: 64u32,
+    }
+    orig_desc.layers[0u64] = SanctuaryLayerDesc {
+        first_stroke: 0u32,
+        stroke_count: 64u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32,
+        layer_role: 0u32,
+        bounding_sphere: [0.0, 0.0, 0.0, 12.0],
+    }
+    assert ignition_register_sanctuary(mut engine, orig_desc) == 1u32
+
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // Boot muted: master_target_gain == 0.0
+    assert ignition_frame(
+        mut engine,
+        FrameInput { time_sec: 0.0, dt_sec: dt },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert aud_approx(plan.audio_envelopes[0u64], 0.0, 1e-6)
+    assert plan.reserved_hdr[1u64] == 0u32
+
+    // Dismiss intro with sound -> audio_enabled == 1, master_target_gain == 0.5
+    assert ignition_frame(
+        mut engine,
+        FrameInput {
+            time_sec: dt,
+            dt_sec: dt,
+            action_code: ACTION_DISMISS_INTRO,
+            action_arg: 1u32,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.reserved_hdr[1u64] == 1u32
+    assert aud_approx(plan.audio_envelopes[0u64], AUDIO_MASTER_GAIN_ACTIVE, 1e-6)
+
+    // Steady-state zero-alloc check across pulse, robot Q&A, mute toggle, and portal crossing
+    let before_allocs = std.perf.heap_allocs()
+    let seen_pulse: u32 = 0u32
+    let seen_robot: u32 = 0u32
+    let seen_portal_fwd: u32 = 0u32
+    let seen_dock: u32 = 0u32
+    let seen_awaken: u32 = 0u32
+
+    let ok = aud_run_zero_alloc(|| {
+        // Trigger Harmonic Pulse
+        let _ = ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 2.0 * dt,
+                dt_sec: dt,
+                action_code: ACTION_TRIGGER_PULSE,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        )
+        if (plan.audio_flags & AUDIO_FLAG_PULSE) != 0u32 { seen_pulse += 1u32 }
+
+        // Trigger Companion Robot Q&A reaction
+        let _ = ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 3.0 * dt,
+                dt_sec: dt,
+                action_code: ACTION_SELECT_ROBOT_QA,
+                action_arg: 2u32,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        )
+        if (plan.audio_flags & AUDIO_FLAG_ROBOT_CHIME) != 0u32 { seen_robot += 1u32 }
+
+        // Jump through Entry Portal to Origins and step until docked & awakened
+        let _ = ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 4.0 * dt,
+                dt_sec: dt,
+                action_code: ACTION_JUMP_STOP,
+                action_arg: TOUR_STOP_ORIGINS,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        )
+        for i in 5u32..=120u32 {
+            let _ = ignition_frame(
+                mut engine,
+                FrameInput {
+                    time_sec: i.to_f32() * dt,
+                    dt_sec: dt,
+                },
+                mut plan,
+                mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+            )
+            if (plan.audio_flags & AUDIO_FLAG_PORTAL_CROSS_FWD) != 0u32 { seen_portal_fwd += 1u32 }
+            if (plan.audio_flags & AUDIO_FLAG_DOCK) != 0u32 { seen_dock += 1u32 }
+            if (plan.audio_flags & AUDIO_FLAG_AWAKEN) != 0u32 { seen_awaken += 1u32 }
+        }
+
+        // Toggle audio off (M) while in Clean Canvas (H) -> master_target_gain drops to 0.0
+        let _ = ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 121.0 * dt,
+                dt_sec: dt,
+                action_code: ACTION_TOGGLE_CLEAN_CANVAS,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        )
+        let _ = ignition_frame(
+            mut engine,
+            FrameInput {
+                time_sec: 122.0 * dt,
+                dt_sec: dt,
+                action_code: ACTION_TOGGLE_AUDIO,
+            },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        )
+        1u32
+    })
+    let after_allocs = std.perf.heap_allocs()
+
+    assert ok == 1u32
+    assert after_allocs == before_allocs
+    assert seen_pulse == 1u32
+    assert seen_robot == 1u32
+    assert seen_portal_fwd == 1u32
+    assert seen_dock == 1u32
+    assert seen_awaken == 1u32
+    assert plan.clean_canvas_active == 1u32
+    assert plan.reserved_hdr[1u64] == 0u32
+    assert aud_approx(plan.audio_envelopes[0u64], 0.0, 1e-6)
+}

@@ -1,0 +1,292 @@
+namespace painted_ignition
+
+// Native TDD suite for Ticket 10 Part A: Deterministic `?shot=<PRESET_ID>` Overrides & Readiness
+// - All 13 canonical presets (S01..S05 + all 7 named Sanctuaries + AYA Equilibrium)
+// - Exact Section 7.2 camera/glider coordinates, FOV, focused Sanctuary/Act, and portal aperture
+// - Strict `plan.shot_ready` gating against `ignition_register_sanctuary` loaded masks
+// - Deterministic scroll/drag/pointer lock, Intro Cover bypass, and Clean Canvas chrome hiding
+// - AYA Arbiter deterministic `-14 deg` alarm vs `0 deg` equilibrium preset snapping
+// - Strictly zero heap allocations (@budget(max_heap_allocs: 0) & std.perf.heap_allocs() delta == 0)
+
+priv fn sh_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sh_run_zero_alloc(body: () -> u32) -> u32 {
+    body()
+}
+
+priv fn make_dummy_sanctuary_desc(sid: u32) -> SanctuaryDesc {
+    let desc = SanctuaryDesc {
+        sanctuary_id: sid,
+        layer_count: 1u32,
+        total_strokes: 32u32,
+    }
+    desc.layers[0u64] = SanctuaryLayerDesc {
+        first_stroke: sid * 32u32,
+        stroke_count: 32u32,
+        blend_mode: BLEND_OPAQUE,
+        flags: 7u32,
+        layer_role: 0u32,
+        bounding_sphere: [0.0, 0.0, 0.0, 12.0],
+    }
+    desc
+}
+
+test "All 13 canonical shot presets resolve exact coordinates, masks, focus, and portal apertures" {
+    assert normalize_shot_preset_id(0u32) == SHOT_PRESET_NONE
+    assert normalize_shot_preset_id(99u32) == SHOT_PRESET_NONE
+    assert is_shot_preset_ready(SHOT_PRESET_NONE, SHOT_ALL_SANCTUARIES_MASK) == 0u32
+
+    // S01 (tech hero vista)
+    let s01 = resolve_shot_preset(SHOT_PRESET_S01)
+    assert s01.required_mask == (1u32 << SANCTUARY_ID_TECH)
+    assert s01.portal_open == 1u32
+    assert sh_approx(s01.cam_pos.x, 224.28, 1e-3)
+    assert sh_approx(s01.cam_pos.y, -9.60, 1e-3)
+    assert sh_approx(s01.cam_pos.z, -226.44, 1e-3)
+    assert sh_approx(s01.ship_pos.x, 233.03, 1e-3)
+    assert sh_approx(s01.fov_deg, 42.0, 1e-3)
+
+    // S02 (Entry Portal sealed vista: requires 0 sanctuaries, portal_open == 0)
+    let s02 = resolve_shot_preset(SHOT_PRESET_S02)
+    assert s02.required_mask == 0u32
+    assert s02.portal_open == 0u32
+    assert sh_approx(s02.cam_pos.x, 0.0, 1e-3)
+    assert sh_approx(s02.cam_pos.y, 0.35, 1e-3)
+    assert sh_approx(s02.cam_pos.z, 34.8, 1e-3)
+    assert sh_approx(s02.fov_deg, 43.0, 1e-3)
+
+    // S03 (data-science alpine massif vista)
+    let s03 = resolve_shot_preset(SHOT_PRESET_S03)
+    assert s03.required_mask == (1u32 << SANCTUARY_ID_DATA_SCIENCE)
+    assert sh_approx(s03.cam_pos.x, -50.33, 1e-3)
+    assert sh_approx(s03.cam_pos.y, 23.60, 1e-3)
+    assert sh_approx(s03.cam_pos.z, -336.98, 1e-3)
+    assert sh_approx(s03.fov_deg, 43.0, 1e-3)
+
+    // S04 (valenhack civic graph Act 2 vista)
+    let s04 = resolve_shot_preset(SHOT_PRESET_S04)
+    assert s04.required_mask == (1u32 << SANCTUARY_ID_VALENHACK)
+    assert s04.focused_sanctuary_id == SANCTUARY_ID_VALENHACK
+    assert s04.focused_act == 1u32
+    assert sh_approx(s04.cam_pos.x, -148.03, 1e-3)
+    assert sh_approx(s04.fov_deg, 44.0, 1e-3)
+
+    // S05 (Panoramic Fan Vista requiring all 7 sanctuaries = 0x7F)
+    let s05 = resolve_shot_preset(SHOT_PRESET_S05)
+    assert s05.required_mask == SHOT_ALL_SANCTUARIES_MASK
+    assert sh_approx(s05.cam_pos.x, 0.0, 1e-3)
+    assert sh_approx(s05.cam_pos.y, 9.5, 1e-3)
+    assert sh_approx(s05.cam_pos.z, -16.0, 1e-3)
+    assert sh_approx(s05.fov_deg, 65.0, 1e-3)
+
+    // Named Sanctuary presets 6..13
+    assert resolve_shot_preset(SHOT_PRESET_ORIGINS).required_mask == (1u32 << SANCTUARY_ID_ORIGINS)
+    assert resolve_shot_preset(SHOT_PRESET_TECH).required_mask == (1u32 << SANCTUARY_ID_TECH)
+    assert resolve_shot_preset(SHOT_PRESET_PYTHON_AI).focused_act == 2u32
+    assert resolve_shot_preset(SHOT_PRESET_AYA).aya_case_override == AYA_CASE_2297
+    assert resolve_shot_preset(SHOT_PRESET_AYA_EQUILIBRIUM).aya_case_override == AYA_CASE_2129
+    assert resolve_shot_preset(SHOT_PRESET_DATAHELPER).focused_sanctuary_id == SANCTUARY_ID_DATAHELPER
+    assert resolve_shot_preset(SHOT_PRESET_VALENHACK).focused_sanctuary_id == SANCTUARY_ID_VALENHACK
+    assert resolve_shot_preset(SHOT_PRESET_DATA_SCIENCE).focused_sanctuary_id == SANCTUARY_ID_DATA_SCIENCE
+}
+
+test "shot_ready stays 0 until required Sanctuary slab(s) register via ignition_register_sanctuary" {
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. S02 (Entry Portal sealed): ready immediately with 0 sanctuaries registered
+    let eng_s02 = EngineState {}
+    reset_engine_state(mut eng_s02)
+    eng_s02.initialized = 1u32
+    assert ignition_frame(
+        mut eng_s02,
+        FrameInput { time_sec: 1.5, dt_sec: dt, shot_preset_id: SHOT_PRESET_S02 },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.shot_ready == 1u32
+    assert plan.clean_canvas_active == 1u32
+    assert plan.reserved_hdr[3u64] == 1u32 // intro_dismissed == 1
+    assert sh_approx(plan.timing_px[2u64], 0.0, 1e-6) // aperture_world_radius == 0.0 (sealed)
+    assert plan.navigation_phase == NAV_PHASE_ENTRY_CORRIDOR
+    assert sh_approx(plan.camera_pos_fov[2u64], 34.8, 1e-3)
+
+    // 2. Every single-sanctuary preset (S01, S03, S04, and 6..13):
+    //    shot_ready == 0 before target registers (even with another sanctuary loaded),
+    //    and shot_ready == 1 immediately once target registers.
+    let single_presets: [u32; 11] = [
+        SHOT_PRESET_S01,
+        SHOT_PRESET_S03,
+        SHOT_PRESET_S04,
+        SHOT_PRESET_ORIGINS,
+        SHOT_PRESET_TECH,
+        SHOT_PRESET_PYTHON_AI,
+        SHOT_PRESET_AYA,
+        SHOT_PRESET_AYA_EQUILIBRIUM,
+        SHOT_PRESET_DATAHELPER,
+        SHOT_PRESET_VALENHACK,
+        SHOT_PRESET_DATA_SCIENCE,
+    ]
+    for i in 0u64..11u64 {
+        let pid = single_presets[i]
+        let spec = resolve_shot_preset(pid)
+        let target_sid = spec.priority_sanctuary_id
+        let other_sid: u32 = (target_sid + 1u32) % MAX_SANCTUARIES
+
+        let eng = EngineState {}
+        reset_engine_state(mut eng)
+        eng.initialized = 1u32
+
+        // Before any sanctuary registered -> shot_ready == 0
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: 0.0, dt_sec: dt, shot_preset_id: pid },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert plan.shot_ready == 0u32
+        assert plan.clean_canvas_active == 1u32
+
+        // Register an unrelated sanctuary -> still shot_ready == 0
+        assert ignition_register_sanctuary(mut eng, make_dummy_sanctuary_desc(other_sid)) == 1u32
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: dt, dt_sec: dt, shot_preset_id: pid },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert plan.shot_ready == 0u32
+
+        // Register the exact target sanctuary -> shot_ready flips immediately to 1
+        assert ignition_register_sanctuary(mut eng, make_dummy_sanctuary_desc(target_sid)) == 1u32
+        assert ignition_frame(
+            mut eng,
+            FrameInput { time_sec: 2.0 * dt, dt_sec: dt, shot_preset_id: pid },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert plan.shot_ready == 1u32
+        assert sh_approx(plan.camera_pos_fov[0u64], spec.cam_pos.x, 1e-3)
+        assert sh_approx(plan.camera_pos_fov[1u64], spec.cam_pos.y, 1e-3)
+        assert sh_approx(plan.camera_pos_fov[2u64], spec.cam_pos.z, 1e-3)
+        assert sh_approx(plan.timing_px[2u64], 900.0, 1e-3) // portal open
+    }
+
+    // 3. S05 (Panoramic Fan Vista): shot_ready == 0 until ALL 7 Sanctuaries register
+    let eng_s05 = EngineState {}
+    reset_engine_state(mut eng_s05)
+    eng_s05.initialized = 1u32
+    for sid in 0u32..6u32 {
+        assert ignition_register_sanctuary(mut eng_s05, make_dummy_sanctuary_desc(sid)) == 1u32
+        assert ignition_frame(
+            mut eng_s05,
+            FrameInput { time_sec: sid.to_f32() * dt, dt_sec: dt, shot_preset_id: SHOT_PRESET_S05 },
+            mut plan,
+            mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+        ) == 1u32
+        assert plan.shot_ready == 0u32
+    }
+    assert ignition_register_sanctuary(mut eng_s05, make_dummy_sanctuary_desc(6u32)) == 1u32
+    assert ignition_frame(
+        mut eng_s05,
+        FrameInput { time_sec: 7.0 * dt, dt_sec: dt, shot_preset_id: SHOT_PRESET_S05 },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.shot_ready == 1u32
+    assert sh_approx(plan.camera_pos_fov[3u64], 65.0 * DEG_TO_RAD, 1e-4)
+}
+
+test "Shot presets lock scroll/drag/pointer, snap AYA alarm vs equilibrium, place Glider accurately, and run zero-alloc" {
+    let plan = FramePlan {}
+    let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. S01 locks scroll/drag/pointer and places Glider at exact Section 7.2 coordinates
+    let eng_s01 = EngineState {}
+    reset_engine_state(mut eng_s01)
+    eng_s01.initialized = 1u32
+    assert ignition_register_sanctuary(mut eng_s01, make_dummy_sanctuary_desc(SANCTUARY_ID_TECH)) == 1u32
+    assert ignition_frame(
+        mut eng_s01,
+        FrameInput {
+            time_sec: 5.0,
+            dt_sec: dt,
+            scroll_delta: 0.45,
+            pointer_active: 1u32,
+            pointer_ndc_x: 0.8,
+            pointer_ndc_y: -0.6,
+            is_dragging: 1u32,
+            drag_delta_x: 0.5,
+            drag_delta_y: 0.3,
+            shot_preset_id: SHOT_PRESET_S01,
+        },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.shot_ready == 1u32
+    assert sh_approx(plan.timeline_progress, 0.0, 1e-6)
+    assert sh_approx(plan.camera_pos_fov[0u64], 224.28, 1e-3)
+    assert sh_approx(eng_s01.glider.position.x, 233.03, 1e-3)
+    assert sh_approx(eng_s01.glider.position.y, -12.35, 1e-3)
+    assert sh_approx(eng_s01.glider.position.z, -237.54, 1e-3)
+    assert sh_approx(plan.timing_px[0u64], 0.0, 1e-6) // deterministic uTime == 0.0 in shot mode
+
+    // 2. AYA alarm (-14 deg) vs AYA_EQUILIBRIUM (0 deg) deterministic snapping
+    let eng_aya = EngineState {}
+    reset_engine_state(mut eng_aya)
+    eng_aya.initialized = 1u32
+    assert ignition_register_sanctuary(mut eng_aya, make_dummy_sanctuary_desc(SANCTUARY_ID_AYA)) == 1u32
+
+    assert ignition_frame(
+        mut eng_aya,
+        FrameInput { time_sec: 2.0, dt_sec: dt, shot_preset_id: SHOT_PRESET_AYA },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.shot_ready == 1u32
+    assert plan.active_sanctuary_index == SANCTUARY_ID_AYA
+    assert plan.active_act == 1u32
+    assert eng_aya.aya_arbiter.active_case == AYA_CASE_2297
+    assert sh_approx(eng_aya.aya_arbiter.effective_tilt_rad, AYA_TILT_2297_RAD, 1e-5)
+    assert sh_approx(eng_aya.aya_arbiter.alarm_blend, 1.0, 1e-5)
+
+    assert ignition_frame(
+        mut eng_aya,
+        FrameInput { time_sec: 2.1, dt_sec: dt, shot_preset_id: SHOT_PRESET_AYA_EQUILIBRIUM },
+        mut plan,
+        mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+    ) == 1u32
+    assert plan.shot_ready == 1u32
+    assert eng_aya.aya_arbiter.active_case == AYA_CASE_2129
+    assert sh_approx(eng_aya.aya_arbiter.effective_tilt_rad, 0.0, 1e-5)
+    assert sh_approx(eng_aya.aya_arbiter.equilibrium_blend, 1.0, 1e-5)
+
+    // 3. Zero-alloc budget verification across all 13 shot presets
+    for sid in 0u32..MAX_SANCTUARIES {
+        assert ignition_register_sanctuary(mut eng_aya, make_dummy_sanctuary_desc(sid)) == 1u32
+    }
+    let before_allocs = std.perf.heap_allocs()
+    let ok = sh_run_zero_alloc(|| {
+        for pid in 1u32..=SHOT_PRESET_COUNT {
+            let _ = ignition_frame(
+                mut eng_aya,
+                FrameInput { time_sec: 3.0, dt_sec: dt, shot_preset_id: pid },
+                mut plan,
+                mut dyn_strokes.slice_mut(0u64, dyn_strokes.len()),
+            )
+            if plan.shot_ready != 1u32 {
+                return 0u32
+            }
+        }
+        1u32
+    })
+    let after_allocs = std.perf.heap_allocs()
+    assert ok == 1u32
+    assert after_allocs == before_allocs
+}

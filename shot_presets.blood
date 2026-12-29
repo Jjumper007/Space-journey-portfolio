@@ -1,0 +1,405 @@
+namespace painted_ignition
+
+// Deterministic `?shot=<PRESET_ID>` Camera, Glider, Act, AYA Case, Portal Aperture,
+// and `shot_ready` Readiness Resolution (Presets 1..13: S01..S05 + all 7 named Sanctuaries).
+// Strictly @repr(C) @derive(Copy) and @budget(max_heap_allocs: 0).
+
+pub const SHOT_PRESET_NONE: u32 = 0u32
+pub const SHOT_PRESET_S01: u32 = 1u32 // Tech hero vista (requires tech.bin)
+pub const SHOT_PRESET_S02: u32 = 2u32 // Entry Portal sealed vista (requires 0 sanctuaries)
+pub const SHOT_PRESET_S03: u32 = 3u32 // Data Science alpine massif vista (requires data-science.bin)
+pub const SHOT_PRESET_S04: u32 = 4u32 // ValenHack civic graph Act 2 vista (requires valenhack.bin)
+pub const SHOT_PRESET_S05: u32 = 5u32 // Panoramic Fan Vista from Origins across all 6 downstream (requires all 7 = 0x7F)
+pub const SHOT_PRESET_ORIGINS: u32 = 6u32 // Origins Act 1 choreographed view
+pub const SHOT_PRESET_TECH: u32 = 7u32 // Tech Act 1 choreographed view (sculptures & 105 glyphs)
+pub const SHOT_PRESET_PYTHON_AI: u32 = 8u32 // Python & AI Act 3 close-up on Companion Robot
+pub const SHOT_PRESET_AYA: u32 = 9u32 // AYA Act 2 close-up on Old-Code Arbiter Case 0 (-14 deg alarm)
+pub const SHOT_PRESET_AYA_EQUILIBRIUM: u32 = 10u32 // AYA Act 2 close-up on Case 3 (0 deg equilibrium emerald)
+pub const SHOT_PRESET_DATAHELPER: u32 = 11u32 // DataHelper Act 2 dual-layer KG+SQL graph & plates
+pub const SHOT_PRESET_VALENHACK: u32 = 12u32 // ValenHack Act 2 municipal graph & plates
+pub const SHOT_PRESET_DATA_SCIENCE: u32 = 13u32 // Data Science Act 1 alpine twin-peak massif
+pub const SHOT_PRESET_COUNT: u32 = 13u32
+
+pub const SHOT_ALL_SANCTUARIES_MASK: u32 = 0x7Fu32
+pub const SHOT_OVERRIDE_NONE: u32 = 0xFFFF_FFFFu32
+
+pub const SHOT_GLIDER_EXPLICIT: u32 = 0u32
+pub const SHOT_GLIDER_BERTH: u32 = 1u32
+
+@repr(C) @derive(Copy)
+pub struct ShotPresetSpec {
+    pub preset_id: u32 = SHOT_PRESET_NONE
+    pub required_mask: u32 = 0u32
+    pub priority_sanctuary_id: u32 = SANCTUARY_NONE
+    pub focused_sanctuary_id: u32 = SANCTUARY_NONE
+    pub focused_act: u32 = 0u32
+    pub portal_open: u32 = 1u32
+    pub glider_mode: u32 = SHOT_GLIDER_EXPLICIT
+    pub aya_case_override: u32 = SHOT_OVERRIDE_NONE
+    pub cam_pos: math.Vec3 = math.Vec3.ZERO
+    pub cam_target: math.Vec3 = math.Vec3.NEG_Z
+    pub ship_pos: math.Vec3 = math.Vec3.ZERO
+    pub ship_look_at: math.Vec3 = math.Vec3.NEG_Z
+    pub fov_deg: f32 = 44.0
+}
+
+/// Normalizes an incoming `FrameInput.shot_preset_id` to `0..=SHOT_PRESET_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn normalize_shot_preset_id(raw_id: u32) -> u32 {
+    if raw_id <= SHOT_PRESET_COUNT { raw_id } else { SHOT_PRESET_NONE }
+}
+
+/// Returns the required `sanctuary_loaded_mask` bitmask for a canonical shot preset `1..13`.
+@budget(max_heap_allocs: 0)
+pub fn shot_preset_required_mask(preset_id: u32) -> u32 {
+    match normalize_shot_preset_id(preset_id) {
+        SHOT_PRESET_S01 => 1u32 << SANCTUARY_ID_TECH,
+        SHOT_PRESET_S02 => 0u32,
+        SHOT_PRESET_S03 => 1u32 << SANCTUARY_ID_DATA_SCIENCE,
+        SHOT_PRESET_S04 => 1u32 << SANCTUARY_ID_VALENHACK,
+        SHOT_PRESET_S05 => SHOT_ALL_SANCTUARIES_MASK,
+        SHOT_PRESET_ORIGINS => 1u32 << SANCTUARY_ID_ORIGINS,
+        SHOT_PRESET_TECH => 1u32 << SANCTUARY_ID_TECH,
+        SHOT_PRESET_PYTHON_AI => 1u32 << SANCTUARY_ID_PYTHON_AI,
+        SHOT_PRESET_AYA => 1u32 << SANCTUARY_ID_AYA,
+        SHOT_PRESET_AYA_EQUILIBRIUM => 1u32 << SANCTUARY_ID_AYA,
+        SHOT_PRESET_DATAHELPER => 1u32 << SANCTUARY_ID_DATAHELPER,
+        SHOT_PRESET_VALENHACK => 1u32 << SANCTUARY_ID_VALENHACK,
+        SHOT_PRESET_DATA_SCIENCE => 1u32 << SANCTUARY_ID_DATA_SCIENCE,
+        _ => 0u32,
+    }
+}
+
+/// Returns `1u32` if `preset_id` is a valid shot preset (`1..13`) AND every required Sanctuary
+/// bit in `shot_preset_required_mask(preset_id)` is present in `sanctuary_loaded_mask`, else `0u32`.
+@budget(max_heap_allocs: 0)
+pub fn is_shot_preset_ready(preset_id: u32, sanctuary_loaded_mask: u32) -> u32 {
+    let norm = normalize_shot_preset_id(preset_id)
+    if norm == SHOT_PRESET_NONE {
+        return 0u32
+    }
+    let req = shot_preset_required_mask(norm)
+    if (sanctuary_loaded_mask & req) == req {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+priv fn make_sanctuary_act_shot(
+    preset_id: u32,
+    sanctuary_id: u32,
+    act_index: u32,
+    aya_case_override: u32,
+) -> ShotPresetSpec {
+    let pose = compute_sanctuary_act_camera_pose(sanctuary_id, act_index, 0.0)
+    let (berth_pos, _) = compute_glider_berth_pose(
+        pose.position,
+        pose.target,
+        pose.text_zone_right,
+        0.0,
+    )
+    ShotPresetSpec {
+        preset_id: preset_id,
+        required_mask: 1u32 << sanctuary_id,
+        priority_sanctuary_id: sanctuary_id,
+        focused_sanctuary_id: sanctuary_id,
+        focused_act: act_index,
+        portal_open: 1u32,
+        glider_mode: SHOT_GLIDER_BERTH,
+        aya_case_override: aya_case_override,
+        cam_pos: pose.position,
+        cam_target: pose.target,
+        ship_pos: berth_pos,
+        ship_look_at: pose.target,
+        fov_deg: pose.fov_deg,
+    }
+}
+
+/// Resolves exact deterministic camera, Glider, focused Sanctuary/Act, AYA case, and
+/// Entry Portal aperture overrides for all 13 canonical `?shot=` presets (`1..13`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_shot_preset(preset_id: u32) -> ShotPresetSpec {
+    let norm = normalize_shot_preset_id(preset_id)
+    match norm {
+        SHOT_PRESET_S01 => ShotPresetSpec {
+            preset_id: SHOT_PRESET_S01,
+            required_mask: 1u32 << SANCTUARY_ID_TECH,
+            priority_sanctuary_id: SANCTUARY_ID_TECH,
+            focused_sanctuary_id: SANCTUARY_NONE,
+            focused_act: 0u32,
+            portal_open: 1u32,
+            glider_mode: SHOT_GLIDER_EXPLICIT,
+            aya_case_override: SHOT_OVERRIDE_NONE,
+            cam_pos: math.Vec3.new(224.28, -9.60, -226.44),
+            cam_target: math.Vec3.new(245.12, -11.80, -242.84),
+            ship_pos: math.Vec3.new(233.03, -12.35, -237.54),
+            ship_look_at: math.Vec3.new(245.24, -11.50, -242.68),
+            fov_deg: 42.0,
+        },
+        SHOT_PRESET_S02 => ShotPresetSpec {
+            preset_id: SHOT_PRESET_S02,
+            required_mask: 0u32,
+            priority_sanctuary_id: SANCTUARY_NONE,
+            focused_sanctuary_id: SANCTUARY_NONE,
+            focused_act: 0u32,
+            portal_open: 0u32,
+            glider_mode: SHOT_GLIDER_EXPLICIT,
+            aya_case_override: SHOT_OVERRIDE_NONE,
+            cam_pos: math.Vec3.new(0.0, 0.35, 34.8),
+            cam_target: math.Vec3.new(0.0, 0.0, 0.0),
+            ship_pos: math.Vec3.new(8.0, -14.0, 26.0),
+            ship_look_at: math.Vec3.new(0.0, 0.0, 0.0),
+            fov_deg: 43.0,
+        },
+        SHOT_PRESET_S03 => ShotPresetSpec {
+            preset_id: SHOT_PRESET_S03,
+            required_mask: 1u32 << SANCTUARY_ID_DATA_SCIENCE,
+            priority_sanctuary_id: SANCTUARY_ID_DATA_SCIENCE,
+            focused_sanctuary_id: SANCTUARY_NONE,
+            focused_act: 0u32,
+            portal_open: 1u32,
+            glider_mode: SHOT_GLIDER_EXPLICIT,
+            aya_case_override: SHOT_OVERRIDE_NONE,
+            cam_pos: math.Vec3.new(-50.33, 23.60, -336.98),
+            cam_target: math.Vec3.new(-57.20, 17.90, -362.96),
+            ship_pos: math.Vec3.new(-51.37, 19.35, -350.22),
+            ship_look_at: math.Vec3.new(-57.64, 18.10, -363.70),
+            fov_deg: 43.0,
+        },
+        SHOT_PRESET_S04 => ShotPresetSpec {
+            preset_id: SHOT_PRESET_S04,
+            required_mask: 1u32 << SANCTUARY_ID_VALENHACK,
+            priority_sanctuary_id: SANCTUARY_ID_VALENHACK,
+            focused_sanctuary_id: SANCTUARY_ID_VALENHACK,
+            focused_act: 1u32,
+            portal_open: 1u32,
+            glider_mode: SHOT_GLIDER_EXPLICIT,
+            aya_case_override: SHOT_OVERRIDE_NONE,
+            cam_pos: math.Vec3.new(-148.03, -12.60, -292.95),
+            cam_target: math.Vec3.new(-160.62, -15.20, -321.47),
+            ship_pos: math.Vec3.new(-148.59, -17.00, -279.64),
+            ship_look_at: math.Vec3.new(-163.0, -15.0, -320.0),
+            fov_deg: 44.0,
+        },
+        SHOT_PRESET_S05 => ShotPresetSpec {
+            preset_id: SHOT_PRESET_S05,
+            required_mask: SHOT_ALL_SANCTUARIES_MASK,
+            priority_sanctuary_id: SANCTUARY_ID_ORIGINS,
+            focused_sanctuary_id: SANCTUARY_NONE,
+            focused_act: 0u32,
+            portal_open: 1u32,
+            glider_mode: SHOT_GLIDER_EXPLICIT,
+            aya_case_override: SHOT_OVERRIDE_NONE,
+            cam_pos: math.Vec3.new(0.0, 9.5, -16.0),
+            cam_target: math.Vec3.new(0.0, 6.0, -305.0),
+            ship_pos: math.Vec3.new(0.0, 1.2, -30.0),
+            ship_look_at: math.Vec3.new(0.0, 2.0, -280.0),
+            fov_deg: 65.0,
+        },
+        SHOT_PRESET_ORIGINS => make_sanctuary_act_shot(
+            SHOT_PRESET_ORIGINS,
+            SANCTUARY_ID_ORIGINS,
+            0u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        SHOT_PRESET_TECH => make_sanctuary_act_shot(
+            SHOT_PRESET_TECH,
+            SANCTUARY_ID_TECH,
+            0u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        SHOT_PRESET_PYTHON_AI => make_sanctuary_act_shot(
+            SHOT_PRESET_PYTHON_AI,
+            SANCTUARY_ID_PYTHON_AI,
+            2u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        SHOT_PRESET_AYA => make_sanctuary_act_shot(
+            SHOT_PRESET_AYA,
+            SANCTUARY_ID_AYA,
+            1u32,
+            AYA_CASE_2297,
+        ),
+        SHOT_PRESET_AYA_EQUILIBRIUM => make_sanctuary_act_shot(
+            SHOT_PRESET_AYA_EQUILIBRIUM,
+            SANCTUARY_ID_AYA,
+            1u32,
+            AYA_CASE_2129,
+        ),
+        SHOT_PRESET_DATAHELPER => make_sanctuary_act_shot(
+            SHOT_PRESET_DATAHELPER,
+            SANCTUARY_ID_DATAHELPER,
+            1u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        SHOT_PRESET_VALENHACK => make_sanctuary_act_shot(
+            SHOT_PRESET_VALENHACK,
+            SANCTUARY_ID_VALENHACK,
+            1u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        SHOT_PRESET_DATA_SCIENCE => make_sanctuary_act_shot(
+            SHOT_PRESET_DATA_SCIENCE,
+            SANCTUARY_ID_DATA_SCIENCE,
+            0u32,
+            SHOT_OVERRIDE_NONE,
+        ),
+        _ => ShotPresetSpec {},
+    }
+}
+
+/// Applies deterministic `?shot=` pre-flight overrides: locks scroll, pointer, and drag inputs,
+/// forces AYA's audit case when inspecting `SHOT_PRESET_AYA` (`-14 deg` alarm) or
+/// `SHOT_PRESET_AYA_EQUILIBRIUM` (`0 deg` equilibrium), and returns the sanitized `FrameInput`.
+@budget(max_heap_allocs: 0)
+pub fn sanitize_input_for_shot(
+    spec: ShotPresetSpec,
+    input: FrameInput,
+    mut editorial: EditorialState,
+) -> FrameInput {
+    let eff = input
+    if spec.preset_id == SHOT_PRESET_NONE {
+        return eff
+    }
+
+    eff.scroll_delta = 0.0
+    eff.pointer_active = 0u32
+    eff.is_dragging = 0u32
+    eff.drag_delta_x = 0.0
+    eff.drag_delta_y = 0.0
+    eff.action_code = ACTION_NONE
+    eff.action_arg = 0u32
+
+    if spec.aya_case_override != SHOT_OVERRIDE_NONE {
+        editorial.selected_option[SANCTUARY_ID_AYA.to_u64()] = spec.aya_case_override
+    }
+    eff
+}
+
+/// Overrides `UnifiedFlightFrame` and `UnifiedFlightState` deterministically for a valid
+/// `?shot=` preset (exact camera view/projection matrices, Entry Portal aperture, focused
+/// Sanctuary/Act, Glider pose target, and suppressed cursor pluck) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn apply_shot_preset_to_flight(
+    spec: ShotPresetSpec,
+    viewport_width: f32,
+    viewport_height: f32,
+    mut flight: UnifiedFlightState,
+    mut frame: UnifiedFlightFrame,
+) {
+    if spec.preset_id == SHOT_PRESET_NONE {
+        return
+    }
+
+    let vw = if std.f32.is_finite(viewport_width) && viewport_width > 1.0 {
+        viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(viewport_height) && viewport_height > 1.0 {
+        viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+
+    let raw_fwd = spec.cam_target.sub(spec.cam_pos)
+    let fwd = if raw_fwd.length_sq() > 1e-8 {
+        raw_fwd.normalize_or_zero()
+    } else {
+        math.Vec3.NEG_Z
+    }
+    let raw_right = fwd.cross(math.Vec3.Y)
+    let right = if raw_right.length_sq() > 1e-8 {
+        raw_right.normalize_or_zero()
+    } else {
+        math.Vec3.X
+    }
+    let up = right.cross(fwd).normalize_or_zero()
+
+    let fov_y_rad = std.f32.clamp(spec.fov_deg, 28.0, 80.0) * DEG_TO_RAD
+    let view_matrix = math.Mat4.look_to_rh(spec.cam_pos, fwd, up)
+    let proj_matrix = math.Mat4.perspective_rh_no(fov_y_rad, aspect, CAMERA_Z_NEAR, CAMERA_Z_FAR)
+    let p5 = if std.f32.is_finite(proj_matrix.y_axis.y) && proj_matrix.y_axis.y > 0.0 {
+        proj_matrix.y_axis.y
+    } else {
+        1.732
+    }
+    let px_scale = 0.5 * vh * p5
+
+    let threshold = if spec.portal_open == 0u32 {
+        ThresholdMetrics {
+            crossing_progress: 0.0,
+            iris_progress: 0.0,
+            aperture: 0.0,
+            aperture_world_radius: 0.0,
+            beam_openness: 0.0,
+            exit_wake: 0.0,
+            navigation_phase: NAV_PHASE_ENTRY_CORRIDOR,
+        }
+    } else {
+        ThresholdMetrics {
+            crossing_progress: 1.0,
+            iris_progress: 1.0,
+            aperture: 1.0,
+            aperture_world_radius: 900.0,
+            beam_openness: 0.0,
+            exit_wake: 0.0,
+            navigation_phase: NAV_PHASE_OPEN_EXPLORATION,
+        }
+    }
+
+    flight.threshold = threshold
+    flight.portal_wing_stream_intensity = 0.0
+    flight.active_sanctuary_id = spec.focused_sanctuary_id
+    flight.active_act = spec.focused_act
+    flight.focus_dim = if spec.focused_sanctuary_id < MAX_SANCTUARIES { 0.38 } else { 1.0 }
+    flight.cursor_active = 0.0
+    flight.cursor_energy = 0.0
+    flight.pointer.ndc_x = 0.0
+    flight.pointer.ndc_y = 0.0
+    flight.pointer.vel_x = 0.0
+    flight.pointer.vel_y = 0.0
+    flight.pointer.influence = 0.0
+    flight.pointer.suppressed = 1u32
+
+    let raw_ship_fwd = spec.ship_look_at.sub(spec.ship_pos)
+    let ship_fwd = if raw_ship_fwd.length_sq() > 1e-8 {
+        raw_ship_fwd.normalize_or_zero()
+    } else {
+        math.Vec3.NEG_Z
+    }
+
+    frame.camera_pose = CameraPose {
+        position: spec.cam_pos,
+        forward: fwd,
+        up: up,
+        view_matrix: view_matrix,
+        proj_matrix: proj_matrix,
+        fov_y_rad: fov_y_rad,
+        px_scale: px_scale,
+        weave_offset_x: 0.0,
+        weave_offset_y: 0.0,
+        threshold: threshold,
+    }
+    frame.camera_right = right
+    frame.story_cam_pos = spec.cam_pos
+    frame.story_cam_look = spec.cam_target
+    frame.rider_pos = spec.ship_pos
+    frame.rider_fwd = ship_fwd
+    frame.rider_up = math.Vec3.Y
+    frame.fly_blend = if spec.glider_mode == SHOT_GLIDER_EXPLICIT { 1.0 } else { 0.0 }
+    frame.curvature_lateral = 0.0
+    frame.curvature_vertical = 0.0
+    frame.lat_vel = 0.0
+    frame.vert_vel = 0.0
+    frame.text_zone_right = sanctuary_act_text_zone_right(
+        spec.focused_sanctuary_id,
+        spec.focused_act,
+    )
+    frame.active_sanctuary_id = spec.focused_sanctuary_id
+    frame.active_act = spec.focused_act
+    frame.ray_origin = spec.cam_pos
+    frame.ray_dir = fwd
+}

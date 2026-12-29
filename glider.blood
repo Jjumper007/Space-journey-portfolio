@@ -1099,17 +1099,22 @@ pub fn step_glider_and_emit(
     mut plan: FramePlan,
 ) {
     let dt = std.f32.clamp(dt_sec, 0.0, 0.05)
-    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+    let is_shot = input.shot_preset_id != 0u32
+    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32 || is_shot
     let fly_blend = frame.fly_blend
     let focus_blend = 1.0 - fly_blend
     let berth_atten = std.f32.clamp(1.0 - focus_blend * 0.85, 0.0, 1.0)
 
     // 1. Harmonic Pulse trigger & expansion
-    if input.action_code == ACTION_TRIGGER_PULSE {
+    if !is_shot && input.action_code == ACTION_TRIGGER_PULSE {
         rt.pulse_active = 1u32
         rt.pulse_origin = rt.position
         rt.pulse_radius = 0.5
         rt.pulse_strength = 1.0
+    }
+    if is_shot {
+        rt.pulse_active = 0u32
+        rt.pulse_strength = 0.0
     }
     if rt.pulse_active != 0u32 {
         rt.pulse_radius += dt * GLIDER_PULSE_SPEED
@@ -1135,8 +1140,16 @@ pub fn step_glider_and_emit(
     let ctrl = berth_pos.lerp(frame.rider_pos, 0.42).sub(math.Vec3.new(0.0, 2.6, 0.0))
 
     // At t == 0 (Entry Corridor start, fly_blend == 0 and no active sanctuary), keep Glider resting at ENTRY_START
-    let is_intro_rest = flight.timeline_progress < 0.0005 && frame.active_sanctuary_id == SANCTUARY_NONE
-    if is_intro_rest {
+    let is_intro_rest = !is_shot && flight.timeline_progress < 0.0005 && frame.active_sanctuary_id == SANCTUARY_NONE
+    if is_shot {
+        if fly_blend >= 0.5 {
+            rt.position = frame.rider_pos
+            rt.quaternion = rider_quat
+        } else {
+            rt.position = berth_pos
+            rt.quaternion = berth_quat
+        }
+    } else if is_intro_rest {
         rt.position = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
         rt.quaternion = math.Quat.IDENTITY
     } else {
@@ -1146,7 +1159,7 @@ pub fn step_glider_and_emit(
         rt.quaternion = glider_quat_slerp(berth_quat, rider_quat, fly_blend)
     }
 
-    if rt.pose_initialized != 0u32 && dt > 1e-5 {
+    if !is_shot && rt.pose_initialized != 0u32 && dt > 1e-5 {
         rt.velocity = rt.position.sub(prev_pos).scale(1.0 / dt)
         rt.speed = std.f32.min(120.0, rt.velocity.length())
     } else {

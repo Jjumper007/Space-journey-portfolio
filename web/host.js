@@ -3,6 +3,7 @@
 
 import { EDITORIAL_ACTIONS, createEditorialProjector } from './editorial.js'
 import { createPassThroughAtlas } from './pass_through_atlas.js'
+import { createSoundEngine } from './sound_engine.js'
 
 const ABI_MAGIC = 0x5049474e
 const ABI_VERSION = 2
@@ -96,9 +97,12 @@ const PLAN_ACTIVE_ACT_WORD = 186
 const PLAN_CLEAN_CANVAS_WORD = 187
 const PLAN_HOVERED_TARGET_WORD = 188
 const PLAN_ACTIVE_CASE_MODE_WORD = 189
+const PLAN_SHOT_READY_WORD = 190
+const PLAN_AUDIO_FLAGS_WORD = 191
 const PLAN_TIMELINE_PROGRESS_WORD = 192
 const PLAN_INTRO_DISMISS_WORD = 193
 const PLAN_RAY_STEP_COUNT_WORD = 195
+const PLAN_AUDIO_ENVELOPES_WORD = 196
 const PLAN_THREAD_UNIFORMS_WORD = 204
 const PLAN_RESERVED_HDR_WORD = 220
 const PLAN_BATCHES_START_WORD = 224
@@ -1323,10 +1327,101 @@ function parseStyleParam(raw) {
 
 function parseShotParam(raw) {
   if (!raw) return 0
-  const norm = raw.trim().toUpperCase()
-  if (/^S0?[1-5]$/.test(norm)) return Number(norm.replace(/^S0?/, ''))
-  const num = Number(norm)
-  return Number.isInteger(num) && num >= 1 && num <= 5 ? num : 0
+  const norm = raw.trim().toUpperCase().replace(/\s+/g, '-')
+  switch (norm) {
+    case 'S01':
+    case 'S1':
+    case '1':
+      return 1
+    case 'S02':
+    case 'S2':
+    case '2':
+    case 'ENTRY-PORTAL':
+    case 'ENTRY_PORTAL':
+    case 'PORTAL':
+      return 2
+    case 'S03':
+    case 'S3':
+    case '3':
+      return 3
+    case 'S04':
+    case 'S4':
+    case '4':
+      return 4
+    case 'S05':
+    case 'S5':
+    case '5':
+    case 'FAN':
+    case 'FAN-VISTA':
+    case 'FAN_VISTA':
+      return 5
+    case 'ORIGINS':
+    case '6':
+      return 6
+    case 'TECH':
+    case '7':
+      return 7
+    case 'PYTHON-AI':
+    case 'PYTHON_AI':
+    case 'PYTHONAI':
+    case 'ROBOT':
+    case '8':
+      return 8
+    case 'AYA':
+    case '9':
+      return 9
+    case 'AYA-EQUILIBRIUM':
+    case 'AYA_EQUILIBRIUM':
+    case 'AYA-EQ':
+    case 'AYA_EQ':
+    case '10':
+      return 10
+    case 'DATAHELPER':
+    case 'DATA-HELPER':
+    case 'DATA_HELPER':
+    case '11':
+      return 11
+    case 'VALENHACK':
+    case 'VALEN-HACK':
+    case 'VALEN_HACK':
+    case '12':
+      return 12
+    case 'DATA-SCIENCE':
+    case 'DATA_SCIENCE':
+    case 'DATASCIENCE':
+    case '13':
+      return 13
+    default:
+      return 0
+  }
+}
+
+function getShotPrioritySanctuaryId(shotPresetId) {
+  switch (shotPresetId) {
+    case 1: // S01 -> tech
+    case 7: // TECH -> tech
+      return 1
+    case 2: // S02 -> entry portal (0 streamed sanctuaries required)
+      return -1
+    case 3: // S03 -> data-science
+    case 13: // DATA_SCIENCE -> data-science
+      return 6
+    case 4: // S04 -> valenhack
+    case 12: // VALENHACK -> valenhack
+      return 5
+    case 5: // S05 -> all 7 (start with origins)
+    case 6: // ORIGINS -> origins
+      return 0
+    case 8: // PYTHON_AI -> python-ai
+      return 2
+    case 9: // AYA -> aya
+    case 10: // AYA_EQUILIBRIUM -> aya
+      return 3
+    case 11: // DATAHELPER -> datahelper
+      return 4
+    default:
+      return -1
+  }
 }
 
 function parseBootQueryParams() {
@@ -1334,6 +1429,7 @@ function parseBootQueryParams() {
   const tierOverride = parseTierParam(params.get('tier'))
   const initialStyleId = parseStyleParam(params.get('style'))
   const shotPresetId = parseShotParam(params.get('shot'))
+  const shotPrioritySanctuaryId = getShotPrioritySanctuaryId(shotPresetId)
   const workerRaw = (params.get('worker') || '').trim().toLowerCase()
   const disableWorker = workerRaw === '0' || workerRaw === 'false' || workerRaw === 'off'
   return {
@@ -1341,6 +1437,7 @@ function parseBootQueryParams() {
     tierLockedByUrl: tierOverride !== null,
     initialStyleId,
     shotPresetId,
+    shotPrioritySanctuaryId,
     disableWorker,
   }
 }
@@ -2483,6 +2580,12 @@ async function boot() {
   canvas.dataset.loadedSanctuaries = '0'
   canvas.dataset.sanctuaryOrder = ''
   canvas.dataset.hoveredTarget = '0'
+  canvas.dataset.audioEnabled = '0'
+  canvas.dataset.audioState = 'idle'
+  if (query.shotPresetId !== 0) {
+    canvas.dataset.shotPreset = String(query.shotPresetId)
+    canvas.dataset.shotReady = 'false'
+  }
 
   gl.useProgram(strokeProg.prog)
   gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
@@ -2699,7 +2802,7 @@ async function boot() {
   const uploadedSanctuaryMask = new Uint8Array(SANCTUARY_SLUGS.length)
   const uploadedSanctuaryOrder = []
   let loadedSanctuaryCount = 0
-  let prioritySanctuaryId = -1
+  let prioritySanctuaryId = query.shotPrioritySanctuaryId
 
   function validatePisb1Buffer(buffer, expectedSanctuaryId) {
     if (
@@ -2909,6 +3012,13 @@ async function boot() {
       priorityId: prioritySanctuaryId >= 0 ? prioritySanctuaryId : undefined,
     })
   } else {
+    if (prioritySanctuaryId >= 0) {
+      const idx = syncSanctuaryQueue.indexOf(prioritySanctuaryId)
+      if (idx > 0) {
+        syncSanctuaryQueue.splice(idx, 1)
+        syncSanctuaryQueue.unshift(prioritySanctuaryId)
+      }
+    }
     pumpSyncSanctuaryQueue()
   }
 
@@ -3039,11 +3149,17 @@ async function boot() {
     }
   }
 
+  const soundEngine = createSoundEngine()
+  let lastAudioEnabledAttr = '0'
+  let lastAudioStateAttr = 'idle'
+  let shotReadyMarked = false
+
   const editorialRoot = document.getElementById('editorial-root')
   const editorial = editorialRoot
     ? createEditorialProjector({
         root: editorialRoot,
         initialBypassIntro: query.shotPresetId !== 0,
+        isShotMode: query.shotPresetId !== 0,
         onAction: enqueueAction,
         onKeyAction: (keyAct) => {
           pendingKeyAction = keyAct
@@ -3056,6 +3172,11 @@ async function boot() {
         onPrioritizeSanctuary: (sanctuaryId) => {
           if (typeof window.__prioritizeSanctuary === 'function') {
             window.__prioritizeSanctuary(sanctuaryId)
+          }
+        },
+        onAudioGesture: (willEnable) => {
+          if (willEnable) {
+            soundEngine.unlockFromGesture(true)
           }
         },
       })
@@ -3118,6 +3239,7 @@ async function boot() {
   window.addEventListener(
     'scroll',
     () => {
+      if (query.shotPresetId !== 0) return
       if (editorial && !editorial.getIntroDismissed()) return
       const y = window.scrollY || 0
       if (expectedScrollY !== null && Math.abs(y - expectedScrollY) <= 4.0) {
@@ -3443,12 +3565,29 @@ async function boot() {
     // Project stateless vanilla editorial surfaces strictly from Blood's FramePlan
     const bloodTimelineNorm = pF32[PLAN_TIMELINE_PROGRESS_WORD]
     const introDismissed = pU32[PLAN_RESERVED_HDR_WORD + 3] >>> 0
+    const audioEnabled = pU32[PLAN_RESERVED_HDR_WORD + 1] >>> 0
+    const audioFlags = pU32[PLAN_AUDIO_FLAGS_WORD] >>> 0
+    const shotReady = pU32[PLAN_SHOT_READY_WORD] >>> 0
+
+    // Project continuous envelopes & rising-edge one-shots onto gesture-unlocked WebAudio
+    soundEngine.applyFrame(pF32, PLAN_AUDIO_ENVELOPES_WORD, audioFlags, audioEnabled)
+    const audioEnabledStr = String(audioEnabled)
+    if (audioEnabledStr !== lastAudioEnabledAttr) {
+      lastAudioEnabledAttr = audioEnabledStr
+      canvas.dataset.audioEnabled = audioEnabledStr
+    }
+    const audioStateStr = soundEngine.getState().contextState
+    if (audioStateStr !== lastAudioStateAttr) {
+      lastAudioStateAttr = audioStateStr
+      canvas.dataset.audioState = audioStateStr
+    }
+
     if (editorial) {
       editorial.update({
         introDismissed,
         introDismissProgress: pF32[PLAN_INTRO_DISMISS_WORD],
         cleanCanvasActive: pU32[PLAN_CLEAN_CANVAS_WORD] >>> 0,
-        audioEnabled: pU32[PLAN_RESERVED_HDR_WORD + 1] >>> 0,
+        audioEnabled,
         timelineProgress: bloodTimelineNorm,
         activeSanctuaryIndex: pU32[PLAN_ACTIVE_SANCTUARY_WORD] >>> 0,
         activeAct: pU32[PLAN_ACTIVE_ACT_WORD] >>> 0,
@@ -3876,6 +4015,11 @@ async function boot() {
     gl.uniform1f(cu.uColorHasAlpha, targets.colorHasAlpha ? 1.0 : 0.0)
 
     gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+    if (query.shotPresetId !== 0 && shotReady === 1 && !shotReadyMarked) {
+      shotReadyMarked = true
+      canvas.dataset.shotReady = 'true'
+    }
 
     requestAnimationFrame(renderFrame)
   }

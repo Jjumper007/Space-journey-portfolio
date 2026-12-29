@@ -720,10 +720,12 @@ function renderValenHops(readoutP, route) {
 export function createEditorialProjector({
   root,
   initialBypassIntro = false,
+  isShotMode = false,
   onAction,
   onKeyAction,
   onWheelDismiss,
   onPrioritizeSanctuary,
+  onAudioGesture,
 }) {
   if (!root) {
     throw new Error('Missing #editorial-root container')
@@ -770,7 +772,11 @@ export function createEditorialProjector({
   introOverlay.setAttribute('role', 'dialog')
   introOverlay.setAttribute('aria-modal', 'true')
   introOverlay.setAttribute('aria-labelledby', 'intro-title')
-  if (initialBypassIntro) {
+  if (isShotMode) {
+    introOverlay.hidden = true
+    document.documentElement.classList.add('is-scroll-locked')
+    document.body.classList.add('is-scroll-locked')
+  } else if (initialBypassIntro) {
     introOverlay.hidden = true
   } else {
     document.documentElement.classList.add('is-scroll-locked')
@@ -847,6 +853,9 @@ export function createEditorialProjector({
 
   function dispatchIntroDismiss(withSound, scrollDelta = 0) {
     if (introDismissed) return
+    if (withSound && typeof onAudioGesture === 'function') {
+      onAudioGesture(true)
+    }
     if (scrollDelta > 0 && typeof onWheelDismiss === 'function') {
       onWheelDismiss(scrollDelta)
     }
@@ -996,10 +1005,13 @@ export function createEditorialProjector({
   sanctuarySection.appendChild(scrollCue)
 
   // Surface 4: Corner Audio Toggle Shell (#audio-toggle)
+  // Kept as a sibling of #editorial-ui so it stays accessible in H Clean Canvas mode
+  // while remaining hidden on Intro Cover and during deterministic ?shot= captures.
   const audioBtn = document.createElement('button')
   audioBtn.id = 'audio-toggle'
   audioBtn.type = 'button'
   audioBtn.className = 'audio-toggle'
+  audioBtn.hidden = true
   audioBtn.setAttribute('aria-pressed', 'false')
   audioBtn.setAttribute('aria-label', 'Unmute sound')
   audioBtn.title = 'Unmute sound (M)'
@@ -1009,15 +1021,18 @@ export function createEditorialProjector({
   audioBtn.appendChild(audioIconOn)
   audioBtn.appendChild(audioIconOff)
   audioBtn.addEventListener('click', () => {
+    if (typeof onAudioGesture === 'function') {
+      onAudioGesture(lastAudioEnabled !== 1)
+    }
     onAction(EDITORIAL_ACTIONS.TOGGLE_AUDIO, 0)
   })
 
   editorialUi.appendChild(railNav)
   editorialUi.appendChild(sanctuarySection)
-  editorialUi.appendChild(audioBtn)
 
   root.appendChild(introOverlay)
   root.appendChild(editorialUi)
+  root.appendChild(audioBtn)
 
   // --------------------------------------------------------------------------
   // Sanctuary Page Act View Mounting & In-Place Interactive Tab Updates
@@ -1380,6 +1395,16 @@ export function createEditorialProjector({
     introDismissed = frameState.introDismissed ? 1 : 0
     introDismissProgress = frameState.introDismissProgress
 
+    // Deterministic ?shot= captures lock scroll and hide all 2D editorial chrome
+    if (isShotMode) {
+      if (!introOverlay.hidden) introOverlay.hidden = true
+      if (!editorialUi.hidden) editorialUi.hidden = true
+      if (!audioBtn.hidden) audioBtn.hidden = true
+      document.documentElement.classList.add('is-scroll-locked')
+      document.body.classList.add('is-scroll-locked')
+      return
+    }
+
     const parallaxDisabled =
       reducedMotionMq.matches ||
       coarsePointerMq.matches ||
@@ -1400,6 +1425,7 @@ export function createEditorialProjector({
         document.documentElement.classList.add('is-scroll-locked')
         document.body.classList.add('is-scroll-locked')
         editorialUi.hidden = true
+        audioBtn.hidden = true
       } else if (nextIntroState === 1) {
         introOverlay.hidden = false
         introOverlay.classList.add('is-exiting')
@@ -1410,12 +1436,14 @@ export function createEditorialProjector({
         document.documentElement.classList.remove('is-scroll-locked')
         document.body.classList.remove('is-scroll-locked')
         editorialUi.hidden = false
+        audioBtn.hidden = false
       } else {
         introOverlay.hidden = true
         introOverlay.classList.remove('is-exiting')
         document.documentElement.classList.remove('is-scroll-locked')
         document.body.classList.remove('is-scroll-locked')
         editorialUi.hidden = false
+        audioBtn.hidden = false
       }
     }
 
@@ -1601,9 +1629,12 @@ export function createEditorialProjector({
       return true
     }
 
-    // M: Audio toggle
+    // M: Audio toggle (works both normally and during H Clean Canvas mode)
     if (code === 'KeyM' || (!code && key.toLowerCase() === 'm')) {
       event.preventDefault()
+      if (typeof onAudioGesture === 'function') {
+        onAudioGesture(lastAudioEnabled !== 1)
+      }
       onAction(EDITORIAL_ACTIONS.TOGGLE_AUDIO, 0)
       return true
     }

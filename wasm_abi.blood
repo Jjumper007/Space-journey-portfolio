@@ -47,6 +47,7 @@ pub struct EngineState {
     pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
     pub companion_robot: CompanionRobotState = CompanionRobotState {}
     pub aya_arbiter: AyaArbiterState = AyaArbiterState.new()
+    pub audio: AudioRuntimeState = AudioRuntimeState.new()
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
@@ -99,6 +100,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.sanctuary_world = SanctuaryWorldState {}
     engine.companion_robot = CompanionRobotState.neutral()
     engine.aya_arbiter = AyaArbiterState.new()
+    engine.audio = AudioRuntimeState.new()
     init_one_thread_curve(mut engine.one_thread)
     init_portfolio_story(engine.one_thread, mut engine.story)
     init_glider_runtime(mut engine.glider)
@@ -501,14 +503,23 @@ priv fn step_frame(
     let dt_sec = std.f32.clamp(safe_f32(input.dt_sec, 0.0166667), 0.0, 0.1)
     let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
     let active_tier = clamp_quality_tier(input.quality_tier)
+    let shot_id = normalize_shot_preset_id(input.shot_preset_id)
+    let shot_spec = resolve_shot_preset(shot_id)
+    let is_shot = shot_id != SHOT_PRESET_NONE
+    let pulse_triggered: u32 = if !is_shot && input.action_code == ACTION_TRIGGER_PULSE { 1u32 } else { 0u32 }
     engine.quality_tier = active_tier
 
     // 1. Step editorial surface state (Intro Cover, Clean Canvas, Audio flag, Act 2/3 selectors),
     //    single global Paint Style (P / 1-5; never auto-switched per Sanctuary),
     //    and unified One Thread scroll timeline + chase/3-act camera choreography + drag-look
+    let sanitized_input = if is_shot {
+        sanitize_input_for_shot(shot_spec, input, mut engine.editorial)
+    } else {
+        input
+    }
     let flight_input = step_editorial_pre_flight(
         mut engine.editorial,
-        input,
+        sanitized_input,
         engine.flight.timeline_target,
         time_sec,
         dt_sec,
@@ -521,6 +532,15 @@ priv fn step_frame(
         engine.story,
         flight_input,
     )
+    if is_shot {
+        apply_shot_preset_to_flight(
+            shot_spec,
+            input.viewport_width,
+            input.viewport_height,
+            mut engine.flight,
+            mut flight_frame,
+        )
+    }
     let pose = flight_frame.camera_pose
 
     // 1b. Sync Companion Robot Q&A reactions, evaluate 3D raycast hover & click picking
@@ -533,7 +553,8 @@ priv fn step_frame(
     )
 
     let aya_hovered_target: u32 = 0u32
-    if engine.editorial.intro_dismissed != 0u32
+    if !is_shot
+        && engine.editorial.intro_dismissed != 0u32
         && input.is_dragging == 0u32
         && (engine.sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_AYA)) != 0u32
         && !is_sealed_behind_entry_portal(pose.position.z, pose.threshold.aperture_world_radius)
@@ -554,23 +575,28 @@ priv fn step_frame(
         engine.companion_robot,
         py_desc,
         time_sec,
-        reduced_motion,
+        reduced_motion || is_shot,
     )
-    let pick = pick_scene_target(
-        input,
-        engine.editorial.intro_dismissed,
-        pose.position,
-        pose.forward,
-        flight_frame.camera_right,
-        pose.up,
-        pose.fov_y_rad,
-        pose.threshold.aperture_world_radius,
-        flight_frame.active_sanctuary_id,
-        engine.sanctuary_loaded_mask,
-        robot_hit_center,
-        robot_hit_radius,
-    )
-    if aya_hovered_target == 0u32
+    let pick = if is_shot {
+        PickResult {}
+    } else {
+        pick_scene_target(
+            input,
+            engine.editorial.intro_dismissed,
+            pose.position,
+            pose.forward,
+            flight_frame.camera_right,
+            pose.up,
+            pose.fov_y_rad,
+            pose.threshold.aperture_world_radius,
+            flight_frame.active_sanctuary_id,
+            engine.sanctuary_loaded_mask,
+            robot_hit_center,
+            robot_hit_radius,
+        )
+    }
+    if !is_shot
+        && aya_hovered_target == 0u32
         && input.action_code == ACTION_POINTER_CLICK_3D
         && pick.target_id != HOVER_TARGET_NONE
     {
@@ -583,11 +609,16 @@ priv fn step_frame(
             mut engine.editorial,
         )
     }
-    let resolved_hovered_target: u32 = if aya_hovered_target != 0u32 {
+    let resolved_hovered_target: u32 = if is_shot {
+        0u32
+    } else if aya_hovered_target != 0u32 {
         aya_hovered_target
     } else {
         pick.target_id
     }
+
+    let sim_time_sec: f32 = if is_shot { 0.0 } else { time_sec }
+    let sim_reduced_motion = reduced_motion || is_shot
 
     step_companion_robot(
         mut engine.companion_robot,
@@ -595,9 +626,9 @@ priv fn step_frame(
         pose.position,
         engine.glider.position,
         flight_frame.active_sanctuary_id,
-        time_sec,
+        sim_time_sec,
         dt_sec,
-        reduced_motion,
+        sim_reduced_motion,
     )
     let is_aya_act3 = flight_frame.active_sanctuary_id == SANCTUARY_ID_AYA
         && flight_frame.active_act == 2u32
@@ -605,10 +636,10 @@ priv fn step_frame(
         mut engine.aya_arbiter,
         engine.editorial.selected_option[SANCTUARY_ID_AYA.to_u64()],
         is_aya_act3,
-        time_sec,
+        sim_time_sec,
         dt_sec,
-        reduced_motion,
-        input.shot_preset_id,
+        sim_reduced_motion,
+        shot_id,
     )
     engine.sanctuary_world.aya_arbiter = engine.aya_arbiter
 
@@ -621,7 +652,7 @@ priv fn step_frame(
         pose.position,
         flight_frame.active_sanctuary_id,
         dt_sec,
-        reduced_motion,
+        sim_reduced_motion,
         mut plan,
     )
 
@@ -632,7 +663,7 @@ priv fn step_frame(
     }
     let (portal_light_pos, portal_light_col) = compute_entry_portal_point_light(
         pose.position,
-        time_sec,
+        sim_time_sec,
         pose.threshold.iris_progress,
     )
     plan.point_light_pos[0u64] = portal_light_pos.x
@@ -668,7 +699,7 @@ priv fn step_frame(
         engine.flight,
         engine.one_thread,
         flight_frame,
-        time_sec,
+        sim_time_sec,
         mut plan,
     )
 
@@ -677,7 +708,7 @@ priv fn step_frame(
     plan.dynamic_stroke_count = 0u32
     plan.pass_through_quad_count = 0u32
     plan.hovered_target_id = resolved_hovered_target
-    plan.shot_ready = 0u32
+    plan.shot_ready = is_shot_preset_ready(shot_id, engine.sanctuary_loaded_mask)
     plan.audio_flags = 0u32
     plan.quality_tier = active_tier
     plan.ray_step_count = if active_tier == QUALITY_TIER_HIGH { 16u32 } else { 12u32 }
@@ -688,6 +719,9 @@ priv fn step_frame(
         flight_frame.active_act,
         mut plan,
     )
+    if is_shot {
+        plan.clean_canvas_active = 1u32
+    }
 
     // 6. Emit ordered DrawBatch commands (Sky -> Cushions -> Corridor -> Portal -> One Thread Sheath -> Glider)
     //    and apply exact 6-plane frustum + Entry Portal iris-cone culling
@@ -724,7 +758,7 @@ priv fn step_frame(
 
         write_entry_portal_batches(
             engine.portal_slots,
-            time_sec,
+            sim_time_sec,
             pose.position.z,
             pose.threshold.iris_progress,
             pose.threshold.aperture_world_radius,
@@ -742,10 +776,10 @@ priv fn step_frame(
             pose.threshold.aperture_world_radius,
             flight_frame.active_sanctuary_id,
             active_tier,
-            time_sec,
+            sim_time_sec,
             dt_sec,
-            reduced_motion,
-            input.shot_preset_id,
+            sim_reduced_motion,
+            shot_id,
             mut plan,
         )
 
@@ -756,7 +790,7 @@ priv fn step_frame(
             engine.sanctuary_loaded_mask,
             pose.position,
             pose.threshold.aperture_world_radius,
-            time_sec,
+            sim_time_sec,
             mut plan,
         )
 
@@ -783,8 +817,8 @@ priv fn step_frame(
             engine.glider_slots,
             engine.flight,
             flight_frame,
-            input,
-            time_sec,
+            sanitized_input,
+            sim_time_sec,
             dt_sec,
             mut dynamic_strokes,
             mut plan,
@@ -797,6 +831,31 @@ priv fn step_frame(
             mut plan,
         )
     }
+
+    // 7. Compute continuous procedural WebAudio synthesis envelopes & rising-edge one-shot bitflags
+    //    (runs after Sanctuary worlds & Glider so awakening, speed, & pulse edges are exact on this frame)
+    let portal_z = std.f32.min(engine.glider.position.z, pose.position.z)
+    step_audio_engine(
+        mut engine.audio,
+        engine.editorial.audio_enabled,
+        engine.editorial.intro_dismiss_progress,
+        flight_frame.active_sanctuary_id,
+        flight_frame.active_act,
+        plan.active_case_or_mode,
+        engine.editorial.robot_reaction_count,
+        engine.sanctuary_world.awakened_ever,
+        pulse_triggered,
+        engine.glider.speed,
+        engine.flight.timeline_velocity,
+        portal_z,
+        engine.flight.portal_wing_stream_intensity,
+        pose.threshold.exit_wake,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+        shot_id,
+        mut plan,
+    )
 
     if engine.initialized != 0u32 { 1u32 } else { 0u32 }
 }

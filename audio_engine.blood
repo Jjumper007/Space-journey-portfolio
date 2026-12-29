@@ -1,0 +1,283 @@
+namespace painted_ignition
+
+// Procedural WebAudio Soundscape State, Continuous Synthesis Envelopes, & Rising-Edge One-Shot Flags.
+// All state is flat @repr(C) @derive(Copy) and frame stepping is strictly @budget(max_heap_allocs: 0).
+//
+// FramePlan layout (abi_types.blood, byte-identical):
+//   - plan.audio_flags (word 191): rising-edge one-shot event bitmask
+//       bit 0 (  1): AUDIO_FLAG_PULSE            (harmonic pulse ripple)
+//       bit 1 (  2): AUDIO_FLAG_AWAKEN           (first-time Sanctuary awakening pentatonic chime)
+//       bit 2 (  4): AUDIO_FLAG_DOCK             (Glider Sanctuary berth / dock entry)
+//       bit 3 (  8): AUDIO_FLAG_PORTAL_CROSS_FWD (Entry Portal crossing +Z -> -Z)
+//       bit 4 ( 16): AUDIO_FLAG_PORTAL_CROSS_REV (Entry Portal crossing -Z -> +Z)
+//       bit 5 ( 32): AUDIO_FLAG_STAGE_STEP_FWD   (Act / case / mode / route step forward)
+//       bit 6 ( 64): AUDIO_FLAG_STAGE_STEP_REV   (Act / case / mode / route step reverse)
+//       bit 7 (128): AUDIO_FLAG_ROBOT_CHIME      (Companion Robot cheerful reaction chime)
+//       bits 16..18: newly awakened Sanctuary ID (0..6) when AUDIO_FLAG_AWAKEN is set
+//   - plan.audio_envelopes[0..7] (words 196..203):
+//       [0] master_target_gain (0.5 when editorial.audio_enabled != 0, else 0.0)
+//       [1] pad_gain           (~0.17 ramped in after intro/gesture, gently breathing)
+//       [2] pad_cutoff_hz      (265.0 + 72.0 * sin(time * TAU * 0.055) + focus_warmth)
+//       [3] wind_gain          (0.015 + wind_energy * 0.095 + portal_boost * 0.055)
+//       [4] wind_bp_hz         (310.0 + wind_energy * 420.0 + portal_boost * 260.0)
+//       [5] wind_pitch_mult    (1.0 + wind_energy * 0.035 + portal_boost * 0.025)
+//       [6] portal_res_gain    (0.002 + portal_energy * 0.095)
+//       [7] portal_res_bp_hz   (165.0 + iris_s * 310.0 + wake_w * 220.0)
+
+pub const AUDIO_FLAG_PULSE: u32 = 1u32
+pub const AUDIO_FLAG_AWAKEN: u32 = 2u32
+pub const AUDIO_FLAG_DOCK: u32 = 4u32
+pub const AUDIO_FLAG_PORTAL_CROSS_FWD: u32 = 8u32
+pub const AUDIO_FLAG_PORTAL_CROSS_REV: u32 = 16u32
+pub const AUDIO_FLAG_STAGE_STEP_FWD: u32 = 32u32
+pub const AUDIO_FLAG_STAGE_STEP_REV: u32 = 64u32
+pub const AUDIO_FLAG_ROBOT_CHIME: u32 = 128u32
+
+pub const AUDIO_AWAKEN_SANCTUARY_SHIFT: u32 = 16u32
+pub const AUDIO_AWAKEN_SANCTUARY_MASK: u32 = 0x7u32 << 16u32
+
+pub const AUDIO_MASTER_GAIN_ACTIVE: f32 = 0.5
+pub const AUDIO_PAD_BASE_GAIN: f32 = 0.17
+pub const AUDIO_PAD_BASE_CUTOFF_HZ: f32 = 265.0
+pub const AUDIO_PAD_LFO_DEPTH_HZ: f32 = 72.0
+pub const AUDIO_PAD_LFO_RATE_HZ: f32 = 0.055
+
+priv const AUDIO_TAU: f32 = 6.28318530718
+priv const AUDIO_WIND_DAMP_RATE: f32 = 8.0
+priv const AUDIO_PAD_RAMP_RATE: f32 = 2.6
+
+@repr(C) @derive(Copy)
+pub struct AudioRuntimeState {
+    pub initialized: u32 = 0u32
+    pub prev_awakened_mask: u32 = 0u32
+    pub prev_portal_side_neg_z: u32 = 0u32
+    pub prev_docked_sanctuary_id: u32 = SANCTUARY_NONE
+    pub prev_active_act: u32 = 0u32
+    pub prev_case_or_mode: u32 = 0u32
+    pub prev_robot_reaction_count: u32 = 0u32
+    pub pulse_counter: u32 = 0u32
+    pub smoothed_wind_energy: f32 = 0.0
+    pub pad_ramp: f32 = 0.0
+}
+
+pub fn AudioRuntimeState.new() -> AudioRuntimeState {
+    AudioRuntimeState {}
+}
+
+priv fn audio_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn audio_damp(cur: f32, tgt: f32, rate: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        return tgt
+    }
+    let alpha = 1.0 - std.f32.exp(-rate * dt)
+    std.f32.lerp(cur, tgt, alpha)
+}
+
+/// Builds a 7-bit mask of Sanctuaries whose `awakened_ever[sid]` flag is non-zero.
+@budget(max_heap_allocs: 0)
+pub fn compute_sanctuary_awakened_mask(awakened_ever: [u32; 7]) -> u32 {
+    let mask: u32 = 0u32
+    for sid in 0u32..MAX_SANCTUARIES {
+        if awakened_ever[sid.to_u64()] != 0u32 {
+            mask = mask | (1u32 << sid)
+        }
+    }
+    mask
+}
+
+/// Detects whether an Act 2 case/mode/route selector changed in `packed_case_or_mode` (bits 0..5),
+/// returning `+1` for forward step, `-1` for reverse step, or `0` for unchanged.
+@budget(max_heap_allocs: 0)
+priv fn detect_selector_step_dir(prev_packed: u32, cur_packed: u32) -> i32 {
+    let shifts: [u32; 3] = [0u32, 2u32, 4u32]
+    for i in 0u64..3u64 {
+        let sh = shifts[i]
+        let p = (prev_packed >> sh) & 0x3u32
+        let c = (cur_packed >> sh) & 0x3u32
+        if c != p {
+            if (p == 3u32 && c == 0u32) || (c > p && !(p == 0u32 && c == 3u32)) {
+                return 1i32
+            }
+            return -1i32
+        }
+    }
+    0i32
+}
+
+/// Steps Blood's procedural WebAudio synthesis envelopes (`plan.audio_envelopes[0..7]`) and
+/// rising-edge one-shot event bitflags (`plan.audio_flags`) with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn step_audio_engine(
+    mut state: AudioRuntimeState,
+    audio_enabled: u32,
+    intro_dismiss_progress: f32,
+    active_sanctuary_id: u32,
+    active_act: u32,
+    packed_case_or_mode: u32,
+    robot_reaction_count: u32,
+    awakened_ever: [u32; 7],
+    pulse_triggered: u32,
+    glider_speed: f32,
+    timeline_velocity: f32,
+    portal_z: f32,
+    portal_wing_stream_intensity: f32,
+    portal_exit_wake: f32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+    mut plan: FramePlan,
+) {
+    let t = std.f32.max(0.0, audio_finite(time_sec, 0.0))
+    let dt = std.f32.clamp(audio_finite(dt_sec, 0.0166667), 0.0, 0.1)
+    let is_enabled = audio_enabled != 0u32
+    let is_shot = shot_preset_id != 0u32
+
+    // 1. Continuous envelopes: Atmospheric Pad, Glider Wind-Silk Glide, Entry Portal Resonance
+    let speed_ratio = std.f32.clamp(audio_finite(glider_speed, 0.0) / 30.0, 0.0, 1.4)
+    let scroll_energy = std.f32.clamp(std.f32.abs(audio_finite(timeline_velocity, 0.0)) * 18.0, 0.0, 1.2)
+    let raw_wind = std.f32.max(speed_ratio, scroll_energy)
+
+    if state.initialized == 0u32 || reduced_motion {
+        state.smoothed_wind_energy = raw_wind
+    } else {
+        state.smoothed_wind_energy = audio_damp(
+            state.smoothed_wind_energy,
+            raw_wind,
+            AUDIO_WIND_DAMP_RATE,
+            dt,
+        )
+    }
+    let wind_energy = std.f32.clamp(state.smoothed_wind_energy, 0.0, 1.4)
+
+    let iris_s = std.f32.clamp(audio_finite(portal_wing_stream_intensity, 0.0), 0.0, 1.0)
+    let wake_w = std.f32.clamp(audio_finite(portal_exit_wake, 0.0), 0.0, 1.0)
+    let portal_boost = std.f32.clamp(iris_s * 0.55, 0.0, 0.55)
+    let portal_energy = std.f32.max(iris_s, wake_w * 0.85)
+
+    // Pad gently ramps in after Intro dismissal or when sound is active
+    let intro_p = std.f32.clamp(audio_finite(intro_dismiss_progress, 0.0), 0.0, 1.0)
+    let target_pad_ramp: f32 = if is_enabled || intro_p > 0.01 {
+        0.35 + 0.65 * std.f32.max(intro_p, if is_enabled { 1.0 } else { 0.0 })
+    } else {
+        0.35
+    }
+    if state.initialized == 0u32 || reduced_motion {
+        state.pad_ramp = target_pad_ramp
+    } else {
+        state.pad_ramp = audio_damp(state.pad_ramp, target_pad_ramp, AUDIO_PAD_RAMP_RATE, dt)
+    }
+
+    let focused_sanctuary = active_sanctuary_id < MAX_SANCTUARIES
+    let sanctuary_breath: f32 = if reduced_motion {
+        1.0
+    } else {
+        0.97 + 0.03 * std.f32.sin(t * 0.42) + (if focused_sanctuary { 0.03 } else { 0.0 })
+    }
+    let focus_warmth: f32 = (if focused_sanctuary { 38.0 } else { 0.0 })
+        + wind_energy * 110.0
+        + portal_boost * 70.0
+
+    let master_target_gain: f32 = if is_enabled { AUDIO_MASTER_GAIN_ACTIVE } else { 0.0 }
+    let pad_gain = std.f32.clamp(AUDIO_PAD_BASE_GAIN * state.pad_ramp * sanctuary_breath, 0.0, 0.24)
+    let pad_lfo = if reduced_motion {
+        0.0
+    } else {
+        AUDIO_PAD_LFO_DEPTH_HZ * std.f32.sin(t * AUDIO_TAU * AUDIO_PAD_LFO_RATE_HZ)
+    }
+    let pad_cutoff_hz = std.f32.clamp(AUDIO_PAD_BASE_CUTOFF_HZ + pad_lfo + focus_warmth, 140.0, 960.0)
+    let wind_gain = 0.015 + wind_energy * 0.095 + portal_boost * 0.055
+    let wind_bp_hz = 310.0 + wind_energy * 420.0 + portal_boost * 260.0
+    let wind_pitch_mult = 1.0 + wind_energy * 0.035 + portal_boost * 0.025
+    let portal_res_gain = 0.002 + portal_energy * 0.095
+    let portal_res_bp_hz = 165.0 + iris_s * 310.0 + wake_w * 220.0
+
+    plan.audio_envelopes[0u64] = master_target_gain
+    plan.audio_envelopes[1u64] = pad_gain
+    plan.audio_envelopes[2u64] = pad_cutoff_hz
+    plan.audio_envelopes[3u64] = wind_gain
+    plan.audio_envelopes[4u64] = wind_bp_hz
+    plan.audio_envelopes[5u64] = wind_pitch_mult
+    plan.audio_envelopes[6u64] = portal_res_gain
+    plan.audio_envelopes[7u64] = portal_res_bp_hz
+
+    // 2. Rising-edge one-shot bitflags (strictly zero duplicate re-triggers)
+    let flags: u32 = 0u32
+    let cur_awakened_mask = compute_sanctuary_awakened_mask(awakened_ever)
+    let cur_portal_neg_z: u32 = if audio_finite(portal_z, 36.0) < 0.0 { 1u32 } else { 0u32 }
+
+    if !is_shot {
+        // Bit 0: Harmonic pulse ripple (fires whenever ACTION_TRIGGER_PULSE is invoked)
+        if pulse_triggered != 0u32 {
+            flags = flags | AUDIO_FLAG_PULSE
+            state.pulse_counter += 1u32
+        }
+
+        // Bit 1: First-time Sanctuary awakening (encodes lowest newly awakened sid in bits 16..18)
+        let newly_awakened = cur_awakened_mask & (0x7Fu32 ^ state.prev_awakened_mask)
+        if newly_awakened != 0u32 {
+            let first_sid: u32 = 0u32
+            for sid in 0u32..MAX_SANCTUARIES {
+                if (newly_awakened & (1u32 << sid)) != 0u32 {
+                    first_sid = sid
+                    break
+                }
+            }
+            flags = flags | AUDIO_FLAG_AWAKEN | ((first_sid & 0x7u32) << AUDIO_AWAKEN_SANCTUARY_SHIFT)
+        }
+
+        // Bit 7: Companion Robot cheerful reaction chime (Q&A tab click or 3D robot click)
+        if robot_reaction_count > state.prev_robot_reaction_count {
+            flags = flags | AUDIO_FLAG_ROBOT_CHIME
+        }
+
+        if state.initialized != 0u32 {
+            // Bit 2: Glider Sanctuary berth/dock entry
+            if active_sanctuary_id < MAX_SANCTUARIES
+                && active_sanctuary_id != state.prev_docked_sanctuary_id
+            {
+                flags = flags | AUDIO_FLAG_DOCK
+            }
+
+            // Bits 3 & 4: Entry Portal threshold crossing (+Z -> -Z forward, -Z -> +Z reverse)
+            if state.prev_portal_side_neg_z == 0u32 && cur_portal_neg_z == 1u32 {
+                flags = flags | AUDIO_FLAG_PORTAL_CROSS_FWD
+            } else if state.prev_portal_side_neg_z == 1u32 && cur_portal_neg_z == 0u32 {
+                flags = flags | AUDIO_FLAG_PORTAL_CROSS_REV
+            }
+
+            // Bits 5 & 6: Act step or Act 2 case/mode/route selector step (forward / reverse)
+            if active_sanctuary_id < MAX_SANCTUARIES
+                && active_sanctuary_id == state.prev_docked_sanctuary_id
+                && active_act != state.prev_active_act
+            {
+                if active_act > state.prev_active_act {
+                    flags = flags | AUDIO_FLAG_STAGE_STEP_FWD
+                } else {
+                    flags = flags | AUDIO_FLAG_STAGE_STEP_REV
+                }
+            } else {
+                let sel_dir = detect_selector_step_dir(state.prev_case_or_mode, packed_case_or_mode)
+                if sel_dir > 0i32 {
+                    flags = flags | AUDIO_FLAG_STAGE_STEP_FWD
+                } else if sel_dir < 0i32 {
+                    flags = flags | AUDIO_FLAG_STAGE_STEP_REV
+                }
+            }
+        }
+    }
+
+    // Update edge-detection history unconditionally so unmuting never replays stale past events
+    state.prev_awakened_mask = state.prev_awakened_mask | cur_awakened_mask
+    state.prev_portal_side_neg_z = cur_portal_neg_z
+    state.prev_docked_sanctuary_id = active_sanctuary_id
+    state.prev_active_act = active_act
+    state.prev_case_or_mode = packed_case_or_mode
+    state.prev_robot_reaction_count = robot_reaction_count
+    state.initialized = 1u32
+
+    plan.audio_flags = flags
+}
