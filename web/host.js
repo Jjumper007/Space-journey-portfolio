@@ -83,6 +83,7 @@ const ACTION_STEP_STOP = 4
 const ACTION_POINTER_CLICK_3D = 10
 const POINTER_CLICK_MAX_TRAVEL_PX = 6
 const GLIDER_DYNAMIC_MOTE_OFFSET = 84
+const SPATIAL_GRAPHS_DYNAMIC_OFFSET = 180
 const RIBBON_VERT_STRIDE_BYTES = 36 // 9 floats: pos(3), tan(3), side, arc_l, arc_u
 
 const PLAN_TOTAL_WORDS = 8416
@@ -2693,6 +2694,7 @@ async function boot() {
   }
   registerSliceVaos(true, 0)
   registerSliceVaos(true, GLIDER_DYNAMIC_MOTE_OFFSET)
+  registerSliceVaos(true, SPATIAL_GRAPHS_DYNAMIC_OFFSET)
 
   // Progressive zero-copy Sanctuary slab streaming (Worker or sync fallback) + at-most-1/frame GPU upload
   const readySanctuarySlabs = []

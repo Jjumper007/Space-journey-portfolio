@@ -1,0 +1,3012 @@
+namespace painted_ignition
+
+// Ticket 08: DataHelper and ValenHack 3D Spatial Graphs, Wave-Sea Brushstroke Topographies,
+// Horizon Halo Beacons, Painterly Gouache Study Plate Backings, Zero-Alloc Traveling Pulses,
+// Bat Guide, Expanding Hover/Stage Halo Rings, PassThroughQuad Billboard Labels & Study Plates,
+// and 3D Graph Node Raycast Picking (hover target IDs 100..139).
+//
+// Per-frame routines are strictly @repr(C) @derive(Copy) and @budget(max_heap_allocs: 0).
+
+pub const MAX_TOPOGRAPHY_STROKES: u32 = 4000u32
+
+pub const VALENHACK_NODE_COUNT: u32 = 20u32
+pub const VALENHACK_EDGE_COUNT: u32 = 25u32
+pub const VALENHACK_CARD_COUNT: u32 = 3u32
+pub const VALENHACK_PULSE_COUNT: u32 = 16u32
+
+pub const DATAHELPER_NODE_COUNT: u32 = 20u32
+pub const DATAHELPER_KG_NODE_COUNT: u32 = 12u32
+pub const DATAHELPER_SQL_NODE_COUNT: u32 = 8u32
+pub const DATAHELPER_KG_EDGE_COUNT: u32 = 15u32
+pub const DATAHELPER_SQL_EDGE_COUNT: u32 = 9u32
+pub const DATAHELPER_BRIDGE_COUNT: u32 = 7u32
+pub const DATAHELPER_CARD_COUNT: u32 = 3u32
+pub const DATAHELPER_PACKET_COUNT: u32 = 26u32
+
+// Fixed dynamic stroke buffer slice offset right after Glider's 84 trails + 96 motes = 180
+pub const SPATIAL_GRAPHS_DYNAMIC_OFFSET: u32 = 180u32
+pub const SPATIAL_GRAPHS_DYNAMIC_CAPACITY: u32 = MAX_DYNAMIC_STROKES - SPATIAL_GRAPHS_DYNAMIC_OFFSET // 332
+
+// Hover target ID layout within HOVER_TARGET_GRAPH_NODE_BASE (100..139):
+//   100..119 : DataHelper nodes 0..19
+//   120..139 : ValenHack nodes 0..19
+pub const HOVER_TARGET_DH_NODE_BASE: u32 = HOVER_TARGET_GRAPH_NODE_BASE // 100
+pub const HOVER_TARGET_VH_NODE_BASE: u32 = HOVER_TARGET_GRAPH_NODE_BASE + DATAHELPER_NODE_COUNT // 120
+
+pub const SPATIAL_GRAPH_NONE_NODE: u32 = 0xFFFF_FFFFu32
+pub const SPATIAL_GRAPH_FADE_NEAR: f32 = 78.0
+pub const SPATIAL_GRAPH_FADE_FAR: f32 = 118.0
+pub const SPATIAL_GRAPH_FADE_CULL_EPS: f32 = 0.005
+pub const SPATIAL_GRAPH_PICK_RADIUS_MUL: f32 = 1.55
+
+// DataHelper community IDs
+pub const DH_COMM_CORE: u32 = 0u32
+pub const DH_COMM_LEGAL: u32 = 1u32
+pub const DH_COMM_OPS: u32 = 2u32
+pub const DH_COMM_FINANCE: u32 = 3u32
+
+// DataHelper active layer modes
+pub const DH_LAYER_BOTH: u32 = 0u32
+pub const DH_LAYER_KG: u32 = 1u32
+pub const DH_LAYER_SQL: u32 = 2u32
+
+// Bottom-half PassThroughAtlas UV layout (2048x2048 atlas; bottom half y: 1024..2048, v in [0.5, 1.0))
+//   Region A (40 node pill labels): 5 cols x 8 rows of 352x64 px at x: [0, 1760), y: [1024, 1536)
+//     idx 0..19  -> ValenHack nodes 0..19
+//     idx 20..39 -> DataHelper nodes 0..19
+//   Region B (6 floating study plates): 3 cols x 2 rows of 416x256 px at x: [0, 1248), y: [1536, 2048)
+//     row 0, col 0..2 -> ValenHack plates (panel-crawl, panel-voice, panel-bfs)
+//     row 1, col 0..2 -> DataHelper plates (dh-pdf, dh-xls, dh-wav)
+pub const SG_ATLAS_SIZE: f32 = 2048.0
+pub const SG_LABEL_COLS: u32 = 5u32
+pub const SG_LABEL_CELL_W: f32 = 352.0
+pub const SG_LABEL_CELL_H: f32 = 64.0
+pub const SG_LABEL_ORIGIN_Y: f32 = 1024.0
+pub const SG_LABEL_ASPECT: f32 = 352.0 / 64.0 // 5.5
+
+pub const SG_PLATE_COLS: u32 = 3u32
+pub const SG_PLATE_CELL_W: f32 = 416.0
+pub const SG_PLATE_CELL_H: f32 = 256.0
+pub const SG_PLATE_ORIGIN_Y: f32 = 1536.0
+
+// Number of static BatchSlices packed by SpatialGraphsSlots (9 ValenHack + 13 DataHelper = 22)
+pub const SPATIAL_GRAPHS_STATIC_SLICE_COUNT: u32 = 22u32
+
+@repr(C) @derive(Copy)
+pub struct SpatialGraphsSlots {
+    // ValenHack static procedural slices (9)
+    pub vh_topo_opaque: BatchSlice = BatchSlice {}
+    pub vh_topo_additive: BatchSlice = BatchSlice {}
+    pub vh_beacon_additive: BatchSlice = BatchSlice {}
+    pub vh_card_opaque: BatchSlice = BatchSlice {}
+    pub vh_card_additive: BatchSlice = BatchSlice {}
+    pub vh_nodes_opaque: BatchSlice = BatchSlice {}
+    pub vh_nodes_additive: BatchSlice = BatchSlice {}
+    pub vh_edges_additive: BatchSlice = BatchSlice {}
+    pub vh_bat_opaque: BatchSlice = BatchSlice {}
+    // DataHelper static procedural slices (13)
+    pub dh_topo_opaque: BatchSlice = BatchSlice {}
+    pub dh_topo_additive: BatchSlice = BatchSlice {}
+    pub dh_beacon_additive: BatchSlice = BatchSlice {}
+    pub dh_card_opaque: BatchSlice = BatchSlice {}
+    pub dh_card_additive: BatchSlice = BatchSlice {}
+    pub dh_sql_deck_opaque: BatchSlice = BatchSlice {}
+    pub dh_sql_deck_grid_additive: BatchSlice = BatchSlice {}
+    pub dh_community_halos_additive: BatchSlice = BatchSlice {}
+    pub dh_kg_edges_additive: BatchSlice = BatchSlice {}
+    pub dh_sql_edges_additive: BatchSlice = BatchSlice {}
+    pub dh_bridges_additive: BatchSlice = BatchSlice {}
+    pub dh_nodes_opaque: BatchSlice = BatchSlice {}
+    pub dh_nodes_additive: BatchSlice = BatchSlice {}
+}
+
+@repr(C) @derive(Copy)
+pub struct SpatialGraphsState {
+    pub vh_stage_w: [f32; 3] = [1.0, 0.0, 0.0]
+    pub dh_stage_w: [f32; 3] = [1.0, 0.0, 0.0]
+    pub selected_vh_node: u32 = SPATIAL_GRAPH_NONE_NODE
+    pub selected_dh_node: u32 = SPATIAL_GRAPH_NONE_NODE
+    pub hovered_target_id: u32 = HOVER_TARGET_NONE
+    pub last_dynamic_count: u32 = 0u32
+}
+
+pub fn SpatialGraphsState.new() -> SpatialGraphsState {
+    SpatialGraphsState {}
+}
+
+@derive(Copy)
+pub struct GraphNodeMeta {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.30
+    pub tier_or_comm: u32 = 0u32
+    pub is_sql: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct StudyPlateSpec {
+    pub base_pos: math.Vec3 = math.Vec3.ZERO
+    pub base_rot: math.Vec3 = math.Vec3.ZERO
+    pub width: f32 = 5.2
+    pub height: f32 = 3.2
+    pub stage_x: [f32; 3] = [0.0; 3]
+    pub stage_y: [f32; 3] = [0.0; 3]
+    pub stage_z: [f32; 3] = [0.0; 3]
+    pub stage_op: [f32; 3] = [0.88, 0.92, 0.98]
+    pub phase: f32 = 0.0
+}
+
+// ============================================================================
+// Pure Zero-Alloc Graph Topology Tables (ValenHack 20-Node & DataHelper 20-Node)
+// ============================================================================
+
+/// Distance cull fade `dFade = 1.0 - smoothstep(78.0, 118.0, cam_dist)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_spatial_graph_dist_fade(cam_dist: f32) -> f32 {
+    if !std.f32.is_finite(cam_dist) {
+        return 0.0
+    }
+    if cam_dist <= SPATIAL_GRAPH_FADE_NEAR {
+        return 1.0
+    }
+    if cam_dist >= SPATIAL_GRAPH_FADE_FAR {
+        return 0.0
+    }
+    1.0 - std.f32.smoothstep(SPATIAL_GRAPH_FADE_NEAR, SPATIAL_GRAPH_FADE_FAR, cam_dist)
+}
+
+/// Returns scaled node position, radius, and tier (`0..2`) for ValenHack node `idx (0..19)`.
+@budget(max_heap_allocs: 0)
+pub fn valenhack_node_meta(idx: u32) -> GraphNodeMeta {
+    let raw = match idx {
+        0u32 => math.Vec3.new(-9.2, 1.4, 2.2),   // portal
+        1u32 => math.Vec3.new(-4.8, 2.3, -0.8),  // sede
+        2u32 => math.Vec3.new(-4.2, -0.4, 3.6),  // catalogo
+        3u32 => math.Vec3.new(-0.6, 3.4, -2.6),  // carpeta
+        4u32 => math.Vec3.new(-0.2, 2.1, 1.8),   // hacienda
+        5u32 => math.Vec3.new(0.4, 0.2, -1.4),   // padron
+        6u32 => math.Vec3.new(-0.8, -1.5, 3.2),  // movilidad
+        7u32 => math.Vec3.new(1.8, -1.9, -3.4),  // urbanismo
+        8u32 => math.Vec3.new(-3.4, -2.1, -2.8), // cultura
+        9u32 => math.Vec3.new(3.2, 2.9, -3.8),   // cita
+        10u32 => math.Vec3.new(4.0, 2.4, 2.4),   // oficina-tributaria
+        11u32 => math.Vec3.new(7.6, 2.9, 1.2),   // autoliquidacion
+        12u32 => math.Vec3.new(11.0, 3.4, -0.2), // pasarela-pago
+        13u32 => math.Vec3.new(4.6, 0.5, -0.8),  // cambio-domicilio
+        14u32 => math.Vec3.new(8.4, 0.9, -1.8),  // alta-padron
+        15u32 => math.Vec3.new(5.2, 1.7, -3.4),  // volante-padron
+        16u32 => math.Vec3.new(9.6, 2.1, -3.8),  // descarga-firma
+        17u32 => math.Vec3.new(3.8, -1.3, 3.6),  // tarjeta-residente
+        18u32 => math.Vec3.new(6.4, -1.8, 0.8),  // ayudas-alquiler
+        _ => math.Vec3.new(6.8, -2.2, -3.2),     // declaracion-obra (19)
+    }
+    let tier: u32 = if idx <= 2u32 { 0u32 } else if idx <= 9u32 { 1u32 } else { 2u32 }
+    let radius: f32 = if tier == 0u32 { 0.38 } else if tier == 1u32 { 0.30 } else { 0.26 }
+    GraphNodeMeta {
+        pos: math.Vec3.new(raw.x * 0.94, raw.y * 1.02, raw.z),
+        radius: radius,
+        tier_or_comm: tier,
+        is_sql: 0u32,
+    }
+}
+
+/// Returns `(u, v)` node indices for ValenHack directed edge `e (0..24)`.
+@budget(max_heap_allocs: 0)
+pub fn valenhack_edge_pair(e: u32) -> (u32, u32) {
+    match e {
+        0u32 => (0u32, 1u32),
+        1u32 => (0u32, 2u32),
+        2u32 => (0u32, 8u32),
+        3u32 => (1u32, 3u32),
+        4u32 => (1u32, 4u32),
+        5u32 => (1u32, 5u32),
+        6u32 => (1u32, 9u32),
+        7u32 => (2u32, 4u32),
+        8u32 => (2u32, 5u32),
+        9u32 => (2u32, 6u32),
+        10u32 => (2u32, 7u32),
+        11u32 => (3u32, 15u32),
+        12u32 => (3u32, 10u32),
+        13u32 => (3u32, 9u32),
+        14u32 => (4u32, 10u32),
+        15u32 => (10u32, 11u32),
+        16u32 => (11u32, 12u32),
+        17u32 => (5u32, 13u32),
+        18u32 => (13u32, 14u32),
+        19u32 => (5u32, 15u32),
+        20u32 => (15u32, 16u32),
+        21u32 => (9u32, 14u32),
+        22u32 => (6u32, 17u32),
+        23u32 => (2u32, 18u32),
+        _ => (7u32, 19u32),
+    }
+}
+
+/// Returns `(length, [n0..n5])` node path for ValenHack citizen route `route_id (0..3)`.
+@budget(max_heap_allocs: 0)
+pub fn valenhack_route_nodes(route_id: u32) -> (u32, [u32; 6]) {
+    match route_id & 3u32 {
+        0u32 => (6u32, [0u32, 1u32, 4u32, 10u32, 11u32, 12u32]), // tributos
+        1u32 => (5u32, [0u32, 1u32, 5u32, 13u32, 14u32, 0u32]),  // mudanza
+        2u32 => (5u32, [0u32, 1u32, 3u32, 15u32, 16u32, 0u32]),  // certificado
+        _ => (4u32, [0u32, 2u32, 6u32, 17u32, 0u32, 0u32]),      // ora
+    }
+}
+
+/// Returns 1-based hop number (`1..6`) if ValenHack `node_idx` is on `route_id`, else `0`.
+@budget(max_heap_allocs: 0)
+pub fn valenhack_node_hop_on_route(route_id: u32, node_idx: u32) -> u32 {
+    let (len, path) = valenhack_route_nodes(route_id)
+    for i in 0u32..len {
+        if path[i.to_u64()] == node_idx {
+            return i + 1u32
+        }
+    }
+    0u32
+}
+
+/// Returns scaled node position, radius, community (`0..3`), and `is_sql (0|1)` for DataHelper node `idx (0..19)`.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_node_meta(idx: u32) -> GraphNodeMeta {
+    let raw = match idx {
+        // Upper KG (0..11)
+        0u32 => math.Vec3.new(-7.8, 3.8, 1.4),   // kg-ingest (core)
+        1u32 => math.Vec3.new(-4.4, 4.9, -1.6),  // kg-contracts (legal)
+        2u32 => math.Vec3.new(-1.2, 5.4, -2.8),  // kg-clauses (legal)
+        3u32 => math.Vec3.new(-2.4, 3.6, -0.4),  // kg-renewals (legal)
+        4u32 => math.Vec3.new(0.8, 4.6, 1.6),    // kg-suppliers (ops)
+        5u32 => math.Vec3.new(3.8, 5.2, 2.2),    // kg-shipments (ops)
+        6u32 => math.Vec3.new(2.4, 3.5, -1.2),   // kg-voice (ops)
+        7u32 => math.Vec3.new(5.6, 4.3, -0.4),   // kg-clients (ops)
+        8u32 => math.Vec3.new(4.8, 3.2, 2.8),    // kg-invoices (finance)
+        9u32 => math.Vec3.new(8.2, 4.7, 1.0),    // kg-budgets (finance)
+        10u32 => math.Vec3.new(7.4, 5.5, -2.0),  // kg-risks (finance)
+        11u32 => math.Vec3.new(10.4, 3.9, -0.4), // kg-router (core)
+        // Lower SQL (12..19, y = -2.2)
+        12u32 => math.Vec3.new(-5.8, -2.2, 0.8),  // sql-vendors (ops)
+        13u32 => math.Vec3.new(-2.4, -2.2, -1.6), // sql-contracts (legal)
+        14u32 => math.Vec3.new(1.2, -2.2, 2.2),   // sql-lineitems (finance)
+        15u32 => math.Vec3.new(4.6, -2.2, 2.4),   // sql-ledger (finance)
+        16u32 => math.Vec3.new(3.2, -2.2, -1.4),  // sql-shipments (ops)
+        17u32 => math.Vec3.new(7.8, -2.2, 0.8),   // sql-kpi (finance)
+        18u32 => math.Vec3.new(6.8, -2.2, -2.2),  // sql-audit (legal)
+        _ => math.Vec3.new(10.6, -2.2, -0.4),     // sql-verified (core, 19)
+    }
+    let comm: u32 = match idx {
+        0u32 => DH_COMM_CORE,
+        1u32 => DH_COMM_LEGAL,
+        2u32 => DH_COMM_LEGAL,
+        3u32 => DH_COMM_LEGAL,
+        4u32 => DH_COMM_OPS,
+        5u32 => DH_COMM_OPS,
+        6u32 => DH_COMM_OPS,
+        7u32 => DH_COMM_OPS,
+        8u32 => DH_COMM_FINANCE,
+        9u32 => DH_COMM_FINANCE,
+        10u32 => DH_COMM_FINANCE,
+        11u32 => DH_COMM_CORE,
+        12u32 => DH_COMM_OPS,
+        13u32 => DH_COMM_LEGAL,
+        14u32 => DH_COMM_FINANCE,
+        15u32 => DH_COMM_FINANCE,
+        16u32 => DH_COMM_OPS,
+        17u32 => DH_COMM_FINANCE,
+        18u32 => DH_COMM_LEGAL,
+        _ => DH_COMM_CORE,
+    }
+    let is_sql: u32 = if idx >= DATAHELPER_KG_NODE_COUNT { 1u32 } else { 0u32 }
+    let radius: f32 = if comm == DH_COMM_CORE { 0.40 } else if is_sql == 0u32 { 0.32 } else { 0.30 }
+    GraphNodeMeta {
+        pos: math.Vec3.new(raw.x * 0.92, raw.y, raw.z * 0.96),
+        radius: radius,
+        tier_or_comm: comm,
+        is_sql: is_sql,
+    }
+}
+
+/// Returns sRGB hex pigment for DataHelper community (`core`/`legal`/`ops`/`finance`).
+@budget(max_heap_allocs: 0)
+pub fn datahelper_community_hex(comm: u32) -> u32 {
+    match comm {
+        DH_COMM_CORE => 0xFF_F0DBu32,
+        DH_COMM_LEGAL => 0xFF_B872u32,
+        DH_COMM_OPS => 0x7B_C6E6u32,
+        _ => 0xFF_8248u32,
+    }
+}
+
+/// Returns `(u, v)` node indices for DataHelper upper KG edge `e (0..14)`.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_kg_edge_pair(e: u32) -> (u32, u32) {
+    match e {
+        0u32 => (0u32, 1u32),
+        1u32 => (0u32, 4u32),
+        2u32 => (1u32, 2u32),
+        3u32 => (1u32, 3u32),
+        4u32 => (3u32, 4u32),
+        5u32 => (4u32, 5u32),
+        6u32 => (4u32, 6u32),
+        7u32 => (5u32, 8u32),
+        8u32 => (6u32, 7u32),
+        9u32 => (7u32, 9u32),
+        10u32 => (2u32, 10u32),
+        11u32 => (7u32, 10u32),
+        12u32 => (8u32, 9u32),
+        13u32 => (9u32, 11u32),
+        _ => (10u32, 11u32),
+    }
+}
+
+/// Returns `(u, v)` node indices for DataHelper lower SQL edge `e (0..8)`.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_sql_edge_pair(e: u32) -> (u32, u32) {
+    match e {
+        0u32 => (12u32, 13u32),
+        1u32 => (12u32, 14u32),
+        2u32 => (13u32, 18u32),
+        3u32 => (14u32, 15u32),
+        4u32 => (15u32, 17u32),
+        5u32 => (16u32, 15u32),
+        6u32 => (16u32, 18u32),
+        7u32 => (17u32, 19u32),
+        _ => (18u32, 19u32),
+    }
+}
+
+/// Returns `(kg_idx, sql_idx)` node indices for DataHelper vertical bridge `b (0..6)`.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_bridge_pair(b: u32) -> (u32, u32) {
+    match b {
+        0u32 => (1u32, 13u32),  // kg-contracts -> sql-contracts
+        1u32 => (4u32, 12u32),  // kg-suppliers -> sql-vendors
+        2u32 => (8u32, 14u32),  // kg-invoices  -> sql-lineitems
+        3u32 => (5u32, 16u32),  // kg-shipments -> sql-shipments
+        4u32 => (9u32, 17u32),  // kg-budgets   -> sql-kpi
+        5u32 => (10u32, 18u32), // kg-risks     -> sql-audit
+        _ => (11u32, 19u32),    // kg-router    -> sql-verified
+    }
+}
+
+/// Returns `(active_layer, bitmask)` for DataHelper retrieval mode `mode_id (0..3)`.
+/// Bit `i` in `bitmask` is set when DataHelper node `i (0..19)` is highlighted.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_mode_info(mode_id: u32) -> (u32, u32) {
+    match mode_id & 3u32 {
+        // 0: hybrid (both, 8 nodes: 0, 1, 4, 8, 14, 15, 17, 19)
+        0u32 => (
+            DH_LAYER_BOTH,
+            (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 4u32) | (1u32 << 8u32)
+                | (1u32 << 14u32) | (1u32 << 15u32) | (1u32 << 17u32) | (1u32 << 19u32),
+        ),
+        // 1: graph-community (kg, 5 nodes: 0, 1, 2, 10, 11)
+        1u32 => (
+            DH_LAYER_KG,
+            (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 10u32) | (1u32 << 11u32),
+        ),
+        // 2: exact-sql (sql, 5 nodes: 12, 14, 15, 17, 19)
+        2u32 => (
+            DH_LAYER_SQL,
+            (1u32 << 12u32) | (1u32 << 14u32) | (1u32 << 15u32) | (1u32 << 17u32) | (1u32 << 19u32),
+        ),
+        // 3: multimodal-tether (both, 7 nodes: 0, 5, 6, 10, 16, 18, 19)
+        _ => (
+            DH_LAYER_BOTH,
+            (1u32 << 0u32) | (1u32 << 5u32) | (1u32 << 6u32) | (1u32 << 10u32)
+                | (1u32 << 16u32) | (1u32 << 18u32) | (1u32 << 19u32),
+        ),
+    }
+}
+
+/// Returns true if DataHelper node `node_idx (0..19)` is highlighted in `mode_id (0..3)`.
+@budget(max_heap_allocs: 0)
+pub fn datahelper_node_highlighted(mode_id: u32, node_idx: u32) -> bool {
+    if node_idx >= DATAHELPER_NODE_COUNT {
+        return false
+    }
+    let (_, mask) = datahelper_mode_info(mode_id)
+    (mask & (1u32 << node_idx)) != 0u32
+}
+
+/// Returns study plate layout & act choreography for ValenHack (`is_dh = false`) or DataHelper (`is_dh = true`).
+@budget(max_heap_allocs: 0)
+pub fn spatial_study_plate_spec(is_dh: bool, card_idx: u32) -> StudyPlateSpec {
+    if !is_dh {
+        match card_idx {
+            0u32 => StudyPlateSpec {
+                base_pos: math.Vec3.new(-0.2, 9.65, -13.4),
+                base_rot: math.Vec3.new(0.10, 0.30, -0.035),
+                width: 5.2,
+                height: 3.2,
+                stage_x: [0.0, 0.0, 0.45],
+                stage_y: [0.1, 0.15, -0.2],
+                stage_z: [1.0, -0.4, 2.4],
+                stage_op: [0.88, 0.92, 0.98],
+                phase: 0.5,
+            },
+            1u32 => StudyPlateSpec {
+                base_pos: math.Vec3.new(7.6, 10.85, -16.2),
+                base_rot: math.Vec3.new(0.06, -0.04, 0.012),
+                width: 5.1,
+                height: 3.15,
+                stage_x: [0.0, 0.0, 0.0],
+                stage_y: [0.05, 0.15, -0.15],
+                stage_z: [0.2, -0.4, 2.8],
+                stage_op: [0.86, 0.94, 1.0],
+                phase: 2.4,
+            },
+            _ => StudyPlateSpec {
+                base_pos: math.Vec3.new(15.3, 9.85, -12.8),
+                base_rot: math.Vec3.new(0.11, -0.32, 0.035),
+                width: 5.2,
+                height: 3.2,
+                stage_x: [-0.2, 0.0, -0.4],
+                stage_y: [0.1, 0.25, -0.2],
+                stage_z: [0.4, -0.4, 2.6],
+                stage_op: [0.88, 0.94, 1.0],
+                phase: 4.3,
+            },
+        }
+    } else {
+        match card_idx {
+            0u32 => StudyPlateSpec {
+                base_pos: math.Vec3.new(0.6, 8.9, -11.4),
+                base_rot: math.Vec3.new(0.08, 0.22, -0.02),
+                width: 5.6,
+                height: 3.5,
+                stage_x: [0.6, 0.2, 0.3],
+                stage_y: [0.2, 0.2, -0.15],
+                stage_z: [2.4, -1.2, 1.8],
+                stage_op: [0.95, 0.66, 0.90],
+                phase: 1.1,
+            },
+            1u32 => StudyPlateSpec {
+                base_pos: math.Vec3.new(14.4, 1.2, -10.4),
+                base_rot: math.Vec3.new(-0.04, -0.28, 0.02),
+                width: 5.6,
+                height: 3.5,
+                stage_x: [-0.5, 0.2, -0.3],
+                stage_y: [0.25, -0.15, 0.1],
+                stage_z: [2.2, -1.0, 2.0],
+                stage_op: [0.94, 0.72, 0.92],
+                phase: 3.2,
+            },
+            _ => StudyPlateSpec {
+                base_pos: math.Vec3.new(8.0, 9.8, -12.6),
+                base_rot: math.Vec3.new(0.10, -0.08, 0.0),
+                width: 5.5,
+                height: 3.35,
+                stage_x: [0.0, 0.2, 0.3],
+                stage_y: [-0.2, 0.2, -0.2],
+                stage_z: [2.4, -1.2, 1.8],
+                stage_op: [0.92, 0.64, 0.90],
+                phase: 5.3,
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Wave-Sea Topography Heightfield & Deterministic Static Stroke Cloud Builders
+// ============================================================================
+
+/// Undulating wave heightfield beneath ValenHack & DataHelper (`reference-digest.md` Section 6).
+@budget(max_heap_allocs: 0)
+pub fn sample_wave_topography_height(x: f32, z: f32, slope_z: f32, time_sec: f32) -> f32 {
+    let w1 = std.f32.sin(x * 0.118 + z * 0.072 + time_sec * 0.26)
+        * std.f32.cos(z * 0.132 - x * 0.044 - time_sec * 0.19)
+        * 2.75
+    let w2 = std.f32.sin(x * 0.215 - z * 0.165 + time_sec * 0.34) * 1.18
+    let w3 = std.f32.cos(x * 0.068 + z * 0.112 - time_sec * 0.15) * 1.48
+    let w4 = std.f32.sin(x * 0.34 + z * 0.26 - time_sec * 0.42) * 0.32
+    let left_amp = 0.52 + 0.48 * std.f32.smoothstep(-16.0, 6.0, x)
+    let left_drop = (1.0 - left_amp) * 2.1
+    (w1 + w2 + w3 + w4) * left_amp - left_drop - z * slope_z
+}
+
+priv fn sample_wave_topography_normal(x: f32, z: f32, slope_z: f32) -> (f32, math.Vec3, f32) {
+    let eps: f32 = 0.42
+    let h = sample_wave_topography_height(x, z, slope_z, 0.0)
+    let hx = sample_wave_topography_height(x + eps, z, slope_z, 0.0)
+    let hz = sample_wave_topography_height(x, z + eps, slope_z, 0.0)
+    let n = math.Vec3.new(h - hx, eps, h - hz).normalize_or_zero()
+    let slope = std.f32.min(1.0, std.f32.hypot(hx - h, hz - h) * 1.25)
+    (h, n, slope)
+}
+
+priv fn pack_sg_slice(buf: StrokeBuffer, mut dst_strokes: [f32], cursor: u32) -> (BatchSlice, u32) {
+    let copied = copy_into_slab(buf, mut dst_strokes, cursor)
+    let bs = bounding_sphere(buf)
+    (
+        BatchSlice {
+            first_stroke: cursor,
+            stroke_count: copied,
+            bounding_sphere: [bs.center.x, bs.center.y, bs.center.z, bs.radius],
+        },
+        cursor + copied,
+    )
+}
+
+priv fn build_wave_topography_buffers(
+    is_dh: bool,
+    quality_tier: u32,
+    seed: u32,
+) -> (StrokeBuffer, StrokeBuffer) {
+    let width: f32 = 116.0
+    let depth: f32 = 92.0
+    let half_w: f32 = width * 0.5
+    let half_d: f32 = depth * 0.5
+    let slope_z: f32 = if is_dh { 0.135 } else { 0.125 }
+
+    let is_low = quality_tier == QUALITY_TIER_LOW
+    let under_rows: u32 = if is_low { 13u32 } else { 16u32 }
+    let under_cols: u32 = if is_low { 18u32 } else { 22u32 }
+    let contour_rows: u32 = if is_low { 22u32 } else { 28u32 }
+    let contour_cols: u32 = if is_low { 30u32 } else { 38u32 }
+    let target_fireflies: u32 = if is_dh { 76u32 } else { 88u32 }
+
+    let trough_pal: [u32; 3] = if is_dh {
+        [0x14_1319u32, 0x1C_1821u32, 0x23_1C1Eu32]
+    } else {
+        [0x14_1216u32, 0x1C_1720u32, 0x24_1C24u32]
+    }
+    let mid_pal: [u32; 4] = if is_dh {
+        [0x2C_2824u32, 0x4A_4526u32, 0x5C_3D2Au32, 0x2B_4354u32]
+    } else {
+        [0x2E_2A22u32, 0x47_4C24u32, 0x63_5C2Au32, 0x5A_3428u32]
+    }
+    let ridge_pal: [u32; 4] = if is_dh {
+        [0x8E_9D34u32, 0xC9_9248u32, 0xD9_7842u32, 0x64_9CB8u32]
+    } else {
+        [0x8C_A02Eu32, 0xB6_C63Au32, 0xD8_7A46u32, 0xC9_9B44u32]
+    }
+    let crest_pal: [u32; 3] = if is_dh {
+        [0xFF_F0DBu32, 0xF4_D996u32, 0xFF_9854u32]
+    } else {
+        [0xE8_EC9Au32, 0xFF_D6BAu32, 0xFF_7B4Au32]
+    }
+    let firefly_pal: [u32; 3] = if is_dh {
+        [0xFF_F0DBu32, 0xFF_BD7Cu32, 0x82_C8E8u32]
+    } else {
+        [0xFF_E4CFu32, 0xE8_F09Cu32, 0xFF_8C52u32]
+    }
+    let contour_brushes: [u32; 4] = [BRUSH_FLAT, BRUSH_ROUND2, BRUSH_DRY_FLAT, BRUSH_KNIFE]
+    let crest_brushes: [u32; 3] = [BRUSH_DAB, BRUSH_DAB2, BRUSH_BLADE]
+
+    let opaque = StrokeBuffer.with_capacity(2048u32)
+    let additive = StrokeBuffer.with_capacity(128u32)
+    let rng = SeededRng.new(seed)
+    let front_origin = math.Vec3.new(4.0, -4.0, -6.0)
+    let max_opaque: u32 = MAX_TOPOGRAPHY_STROKES - target_fireflies
+
+    // Pass 0: Broad dark underpainting strokes carpeting the wave troughs
+    for r in 0u32..under_rows {
+        let vz = (r.to_f32() + 0.5) / under_rows.to_f32() - 0.5
+        for c in 0u32..under_cols {
+            if opaque.count >= max_opaque {
+                break
+            }
+            let ux = (c.to_f32() + 0.5) / under_cols.to_f32() - 0.5
+            let jx = (next_f32(mut rng) - 0.5) * (width / under_cols.to_f32()) * 0.85
+            let jz = (next_f32(mut rng) - 0.5) * (depth / under_rows.to_f32()) * 0.85
+            let x = ux * width * 0.92 + jx
+            let z = vz * depth * 0.92 + jz
+
+            if std.f32.hypot(x / half_w, z / half_d) > 0.96 {
+                continue
+            }
+
+            let (h, n, _) = sample_wave_topography_normal(x, z, slope_z)
+            let raw_tx = -n.z * 0.72 + 0.68
+            let raw_tz = n.x * 0.72 + std.f32.sin(x * 0.08 + z * 0.05) * 0.22
+            let t_len = std.f32.max(1e-4, std.f32.hypot(raw_tx, raw_tz))
+            let tx = raw_tx / t_len
+            let tz = raw_tz / t_len
+            let dir = math.Vec3.new(tx, -n.x * tx - n.z * tz, tz).normalize_or_zero()
+
+            let pos = math.Vec3.new(x, h - 0.24, z)
+            let s_seed = next_f32(mut rng)
+            let col = hex_to_linear_rgb(pick_u32(mut rng, trough_pal), 0.0)
+            let brush = if next_f32(mut rng) > 0.45 { BRUSH_FLAT2 } else { BRUSH_WASH }
+            add_stroke(mut opaque, StrokeSpec {
+                pos: pos,
+                dir: dir,
+                len: 5.8 + next_f32(mut rng) * 4.4,
+                normal: n,
+                wid: 2.8 + next_f32(mut rng) * 2.1,
+                color: col,
+                emit: 0.01,
+                seed: s_seed,
+                brush: brush,
+                flags: StrokeFlags {
+                    facing: STROKE_FACING_SURFACE,
+                    motion: STROKE_MOTION_SWIRL,
+                    solid: true,
+                    portal_clip: true,
+                },
+                delay: stroke_front_at(pos, s_seed, front_origin, 62.0),
+                grow: 0.22,
+                ao: 0.72 + next_f32(mut rng) * 0.22,
+                layer_pass: 0.0,
+                bend: (next_f32(mut rng) - 0.5) * 0.26,
+                lift: 0.01,
+                sway: 0.08 + next_f32(mut rng) * 0.08,
+            })
+        }
+    }
+
+    // Pass 1 & 2: Contour-following dune brushstrokes & sunlit crest highlights
+    for r in 0u32..contour_rows {
+        let vz = (r.to_f32() + 0.5) / contour_rows.to_f32() - 0.5
+        for c in 0u32..contour_cols {
+            if opaque.count >= max_opaque {
+                break
+            }
+            let ux = (c.to_f32() + 0.5) / contour_cols.to_f32() - 0.5
+            let x = ux * width * 0.94 + (next_f32(mut rng) - 0.5) * (width / contour_cols.to_f32()) * 0.9
+            let z = vz * depth * 0.94 + (next_f32(mut rng) - 0.5) * (depth / contour_rows.to_f32()) * 0.9
+
+            if std.f32.hypot(x / half_w, z / half_d) > 0.94 {
+                continue
+            }
+
+            let nx = x / half_w
+            let nz = z / half_d
+            let left_calm = 0.18 + 0.82 * std.f32.smoothstep(-0.34, 0.14, nx)
+            let br_mask = std.f32.smoothstep(0.06, 0.44, nx) * std.f32.smoothstep(0.06, 0.44, nz)
+            let calm = left_calm * (1.0 - br_mask * 0.78)
+            if calm < 0.35 && next_f32(mut rng) > 0.52 {
+                continue
+            }
+
+            let (h, n, slope) = sample_wave_topography_normal(x, z, slope_z)
+            let wave_elev = h + z * slope_z
+            let ridge_norm = std.f32.clamp((wave_elev + 4.4) / 8.8, 0.0, 1.0)
+
+            let flow_ang = std.f32.atan2(n.x, -n.z) * 0.55 + std.f32.sin(x * 0.075 - z * 0.06) * 0.35
+            let (sf, cf) = std.f32.sin_cos(flow_ang)
+            let ty = -(n.x * cf + n.z * sf) / std.f32.max(0.25, n.y)
+            let dir = math.Vec3.new(cf, ty, sf).normalize_or_zero()
+
+            let hex_c: u32 = 0u32
+            let emit: f32 = 0.02
+            if ridge_norm * calm > 0.56 {
+                hex_c = pick_u32(mut rng, ridge_pal)
+                emit = 0.08 + ridge_norm * 0.14 * calm
+            } else if ridge_norm * calm > 0.26 {
+                hex_c = pick_u32(mut rng, mid_pal)
+                emit = 0.03 + slope * 0.05 * calm
+            } else {
+                hex_c = pick_u32(mut rng, trough_pal)
+                emit = 0.01
+            }
+
+            let len = 3.2 + next_f32(mut rng) * 3.6 + ridge_norm * 1.4
+            let wid = len * (0.28 + next_f32(mut rng) * 0.16)
+            let pos = math.Vec3.new(x, h + 0.04, z)
+            let s_seed = next_f32(mut rng)
+            let brush = pick_u32(mut rng, contour_brushes)
+            add_stroke(mut opaque, StrokeSpec {
+                pos: pos,
+                dir: dir,
+                len: len,
+                normal: n,
+                wid: wid,
+                color: hex_to_linear_rgb(hex_c, 0.0),
+                emit: emit,
+                seed: s_seed,
+                brush: brush,
+                flags: StrokeFlags {
+                    facing: STROKE_FACING_SURFACE,
+                    motion: STROKE_MOTION_SWIRL,
+                    portal_clip: true,
+                },
+                delay: stroke_front_at(pos, s_seed, front_origin, 62.0),
+                grow: 0.20,
+                ao: 0.78 + ridge_norm * 0.32,
+                layer_pass: 1.0,
+                bend: (next_f32(mut rng) - 0.5) * 0.34,
+                lift: 0.04 + ridge_norm * 0.08,
+                sway: 0.12 + next_f32(mut rng) * 0.16,
+            })
+
+            if opaque.count < max_opaque && ridge_norm > 0.58 && calm > 0.42 && next_f32(mut rng) < 0.44 {
+                let is_gold = ridge_norm > 0.76 && next_f32(mut rng) < 0.24
+                let crest_pos = math.Vec3.new(x, h + 0.18 + next_f32(mut rng) * 0.14, z)
+                let c_seed = next_f32(mut rng)
+                let c_hex = pick_u32(mut rng, crest_pal)
+                let c_brush = pick_u32(mut rng, crest_brushes)
+                add_stroke(mut opaque, StrokeSpec {
+                    pos: crest_pos,
+                    dir: dir,
+                    len: 1.8 + next_f32(mut rng) * 2.4,
+                    normal: n,
+                    wid: 0.52 + next_f32(mut rng) * 0.58,
+                    color: hex_to_linear_rgb(c_hex, 0.0),
+                    emit: if is_gold { 0.36 } else { 0.18 + ridge_norm * 0.16 },
+                    seed: c_seed,
+                    brush: c_brush,
+                    flags: StrokeFlags {
+                        facing: STROKE_FACING_SURFACE,
+                        motion: STROKE_MOTION_SWIRL,
+                        body: if is_gold { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+                        pop: true,
+                        portal_clip: true,
+                    },
+                    delay: std.f32.min(0.96, stroke_front_at(crest_pos, c_seed, front_origin, 62.0) + 0.06),
+                    grow: 0.16,
+                    ao: 1.0,
+                    layer_pass: 2.0,
+                    bend: (next_f32(mut rng) - 0.5) * 0.30,
+                    lift: 0.12 + next_f32(mut rng) * 0.08,
+                    sway: 0.18 + next_f32(mut rng) * 0.18,
+                })
+            }
+        }
+    }
+
+    // Pass 3: Painted airborne firefly dabs drifting off sunlit crests
+    for i in 0u32..target_fireflies {
+        let fx = (-0.16 + next_f32(mut rng) * 0.92) * half_w * 0.86
+        let fz = (-0.64 + next_f32(mut rng) * 1.12) * half_d * 0.82
+        let base_h = sample_wave_topography_height(fx, fz, slope_z, 0.0)
+        let lift_y = 0.6 + std.f32.pow(next_f32(mut rng), 1.35) * 6.2
+        let sz = 0.24 + next_f32(mut rng) * 0.48
+        let pos = math.Vec3.new(fx, base_h + lift_y, fz)
+        let f_seed = next_f32(mut rng)
+        add_stroke(mut additive, StrokeSpec {
+            pos: pos,
+            dir: math.Vec3.X,
+            len: sz,
+            normal: math.Vec3.Z,
+            wid: sz,
+            color: hex_to_linear_rgb(pick_u32(mut rng, firefly_pal), 0.0),
+            emit: 0.92,
+            seed: f_seed,
+            brush: if i % 3u32 == 0u32 { BRUSH_DAB } else { BRUSH_DOT },
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                motion: STROKE_MOTION_WIND,
+                portal_clip: true,
+            },
+            delay: stroke_front_at(pos, f_seed, front_origin, 62.0),
+            sway: 0.35 + next_f32(mut rng) * 0.45,
+        })
+    }
+
+    (opaque, additive)
+}
+
+priv fn build_horizon_beacon_buffer(is_dh: bool, seed: u32) -> StrokeBuffer {
+    let buf = StrokeBuffer.with_capacity(40u32)
+    let rng = SeededRng.new(seed)
+    let center = math.Vec3.new(0.0, if is_dh { 1.8 } else { 2.6 }, -2.5)
+    let accent = hex_to_linear_rgb(if is_dh { 0xFF_884Du32 } else { 0xFF_5E3Au32 }, 0.0)
+    let secondary = hex_to_linear_rgb(if is_dh { 0xFF_EAD0u32 } else { 0xFF_D6BAu32 }, 0.0)
+
+    add_halo_ring(mut buf, HaloRingSpec {
+        center: center,
+        radius: 7.4,
+        count: 16u32,
+        color: accent,
+        emit: 0.92,
+        brush: BRUSH_ROUND,
+        width: 0.58,
+        arc_fill: 0.56,
+        speed: if is_dh { -0.14 } else { 0.16 },
+        seed: next_f32(mut rng),
+        portal_clip: true,
+        body: STROKE_BODY_GOLD_LEAF,
+    })
+    add_halo_ring(mut buf, HaloRingSpec {
+        center: center,
+        radius: 11.2,
+        count: 20u32,
+        color: secondary,
+        emit: 0.54,
+        brush: BRUSH_DRY_ROUND,
+        width: 0.44,
+        arc_fill: 0.44,
+        speed: if is_dh { 0.09 } else { -0.11 },
+        seed: next_f32(mut rng),
+        portal_clip: true,
+    })
+    buf
+}
+
+priv fn build_painted_card_buffers(
+    width: f32,
+    height: f32,
+    is_dh: bool,
+    seed: u32,
+) -> (StrokeBuffer, StrokeBuffer) {
+    let rng = SeededRng.new(seed)
+    let opaque = StrokeBuffer.with_capacity(80u32)
+    let additive = StrokeBuffer.with_capacity(16u32)
+
+    let half_w = width * 0.5
+    let half_h = height * 0.5
+    let backing_pal: [u32; 4] = if is_dh {
+        [0x24_1D1Au32, 0x2C_221Eu32, 0x1E_1C24u32, 0x33_261Fu32]
+    } else {
+        [0x24_1B1Eu32, 0x2C_1F22u32, 0x1F_1B24u32, 0x34_2220u32]
+    }
+    let accent_hex: u32 = if is_dh { 0xFF_884Du32 } else { 0xFF_5E3Au32 }
+    let sec_hex: u32 = if is_dh { 0xFF_EAD0u32 } else { 0xFF_D6BAu32 }
+
+    // 1. Overlapping gouache & wash backing strokes (6x4)
+    let cols: u32 = 6u32
+    let rows: u32 = 4u32
+    for r in 0u32..rows {
+        let y = std.f32.lerp(-half_h * 0.82, half_h * 0.82, r.to_f32() / (rows - 1u32).to_f32())
+        for c in 0u32..cols {
+            let x = std.f32.lerp(-half_w * 0.84, half_w * 0.84, c.to_f32() / (cols - 1u32).to_f32())
+            let pos = math.Vec3.new(
+                x + (next_f32(mut rng) - 0.5) * 0.22,
+                y + (next_f32(mut rng) - 0.5) * 0.16,
+                -0.04 - next_f32(mut rng) * 0.03,
+            )
+            let s_seed = next_f32(mut rng)
+            add_stroke(mut opaque, StrokeSpec {
+                pos: pos,
+                dir: math.Vec3.new(1.0, (next_f32(mut rng) - 0.5) * 0.14, 0.0).normalize_or_zero(),
+                len: (width / cols.to_f32()) * (1.85 + next_f32(mut rng) * 0.55),
+                normal: math.Vec3.Z,
+                wid: (height / rows.to_f32()) * (1.55 + next_f32(mut rng) * 0.45),
+                color: hex_to_linear_rgb(pick_u32(mut rng, backing_pal), 0.0),
+                emit: 0.05,
+                seed: s_seed,
+                brush: if ((r + c) & 1u32) == 0u32 { BRUSH_WASH } else { BRUSH_FLAT2 },
+                flags: StrokeFlags {
+                    facing: STROKE_FACING_SURFACE,
+                    solid: true,
+                    portal_clip: true,
+                },
+                delay: stroke_front_at(pos, s_seed, math.Vec3.ZERO, 6.0),
+                layer_pass: 0.0,
+                bend: (next_f32(mut rng) - 0.5) * 0.12,
+            })
+        }
+    }
+
+    // 2. Deckled gouache border trim along all 4 card edges
+    let top_pts: [math.Vec3; 2] = [math.Vec3.new(-half_w, half_h, 0.015), math.Vec3.new(half_w, half_h, 0.015)]
+    let bot_pts: [math.Vec3; 2] = [math.Vec3.new(-half_w, -half_h, 0.015), math.Vec3.new(half_w, -half_h, 0.015)]
+    let left_pts: [math.Vec3; 2] = [math.Vec3.new(-half_w, -half_h, 0.015), math.Vec3.new(-half_w, half_h, 0.015)]
+    let right_pts: [math.Vec3; 2] = [math.Vec3.new(half_w, -half_h, 0.015), math.Vec3.new(half_w, half_h, 0.015)]
+
+    let sec_arr: [u32; 1] = [sec_hex]
+    let acc_arr: [u32; 1] = [accent_hex]
+
+    scatter_curve_strokes(mut opaque, top_pts, sec_arr, CurveScatterOptions {
+        count: 7u32,
+        seed: seed + 17u32,
+        brushes: [BRUSH_KNIFE, BRUSH_KNIFE, BRUSH_KNIFE, BRUSH_KNIFE],
+        brush_count: 1u32,
+        length_scale: 1.45,
+        width: 0.18,
+        jitter_radius: 0.03,
+        facing: STROKE_FACING_SURFACE,
+        emit: 0.48,
+        unlit: false,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_GOLD_LEAF,
+        portal_clip: true,
+        bend_amp: 0.05,
+        catmull_rom: false,
+    })
+    scatter_curve_strokes(mut opaque, bot_pts, acc_arr, CurveScatterOptions {
+        count: 7u32,
+        seed: seed + 31u32,
+        brushes: [BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT],
+        brush_count: 1u32,
+        length_scale: 1.45,
+        width: 0.24,
+        jitter_radius: 0.03,
+        facing: STROKE_FACING_SURFACE,
+        emit: 0.22,
+        unlit: false,
+        motion: STROKE_MOTION_NONE,
+        portal_clip: true,
+        bend_amp: 0.05,
+        catmull_rom: false,
+    })
+    scatter_curve_strokes(mut opaque, left_pts, sec_arr, CurveScatterOptions {
+        count: 5u32,
+        seed: seed + 47u32,
+        brushes: [BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT],
+        brush_count: 1u32,
+        length_scale: 1.45,
+        width: 0.24,
+        jitter_radius: 0.03,
+        facing: STROKE_FACING_SURFACE,
+        emit: 0.22,
+        unlit: false,
+        motion: STROKE_MOTION_NONE,
+        portal_clip: true,
+        bend_amp: 0.05,
+        catmull_rom: false,
+    })
+    scatter_curve_strokes(mut opaque, right_pts, acc_arr, CurveScatterOptions {
+        count: 5u32,
+        seed: seed + 61u32,
+        brushes: [BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT, BRUSH_DRY_FLAT],
+        brush_count: 1u32,
+        length_scale: 1.45,
+        width: 0.24,
+        jitter_radius: 0.03,
+        facing: STROKE_FACING_SURFACE,
+        emit: 0.22,
+        unlit: false,
+        motion: STROKE_MOTION_NONE,
+        portal_clip: true,
+        bend_amp: 0.05,
+        catmull_rom: false,
+    })
+
+    // 3. Soft backlit warm painted wash aura behind card
+    for g in 0u32..6u32 {
+        let gx = (g.to_f32() / 5.0 - 0.5) * width * 0.85
+        let gy = (next_f32(mut rng) - 0.5) * height * 0.45
+        add_stroke(mut additive, StrokeSpec {
+            pos: math.Vec3.new(gx, gy, -0.18),
+            dir: math.Vec3.new(1.0, (next_f32(mut rng) - 0.5) * 0.2, 0.0).normalize_or_zero(),
+            len: width * 0.48,
+            normal: math.Vec3.Z,
+            wid: height * 0.62,
+            color: hex_to_linear_rgb(if (g & 1u32) == 0u32 { accent_hex } else { sec_hex }, 0.0),
+            emit: 0.26,
+            seed: next_f32(mut rng),
+            brush: BRUSH_WASH,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_SURFACE,
+                unlit: true,
+                portal_clip: true,
+            },
+            delay: 0.06,
+        })
+    }
+
+    (opaque, additive)
+}
+
+priv fn add_static_node_cluster(
+    mut opaque: StrokeBuffer,
+    mut additive: StrokeBuffer,
+    pos: math.Vec3,
+    radius: f32,
+    primary_hex: u32,
+    secondary_hex: u32,
+    halo_hex: u32,
+    seed: u32,
+    is_sql: bool,
+    is_hero: bool,
+) {
+    let rng = SeededRng.new(seed)
+    let delay = stroke_front_at(pos, next_f32(mut rng), math.Vec3.new(0.0, 1.5, 0.0), 18.0)
+    let primary_col = hex_to_linear_rgb(primary_hex, 0.0)
+    let secondary_col = hex_to_linear_rgb(secondary_hex, 0.0)
+    let halo_col = hex_to_linear_rgb(halo_hex, 0.0)
+
+    // 1. Dark grounding under-dab
+    add_stroke(mut opaque, StrokeSpec {
+        pos: pos,
+        dir: math.Vec3.X,
+        len: radius * (if is_hero { 2.75 } else { 2.35 }),
+        normal: math.Vec3.Z,
+        wid: radius * (if is_hero { 2.55 } else { 2.20 }),
+        color: hex_to_linear_rgb(if is_hero { 0x38_1E18u32 } else { 0x1E_222Eu32 }, 0.0),
+        emit: if is_hero { 0.12 } else { 0.03 },
+        seed: next_f32(mut rng),
+        brush: if is_sql { BRUSH_KNIFE } else { BRUSH_DAB2 },
+        flags: StrokeFlags {
+            facing: STROKE_FACING_BILLBOARD,
+            solid: true,
+            portal_clip: true,
+        },
+        delay: std.f32.max(0.02, delay - 0.04),
+        layer_pass: 0.0,
+        aux: next_f32(mut rng) * std.f32.TAU,
+    })
+
+    // 2. Sculptural impasto pigment body dabs
+    let dab_count: u32 = if is_hero { 6u32 } else { 5u32 }
+    for d in 0u32..dab_count {
+        let ang = (d.to_f32() / dab_count.to_f32()) * std.f32.TAU + next_f32(mut rng) * 0.45
+        let elev = (next_f32(mut rng) - 0.5) * 0.7
+        let r_off = radius * (0.28 + next_f32(mut rng) * 0.34)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let d_pos = math.Vec3.new(pos.x + ca * r_off, pos.y + elev * radius * 0.55, pos.z + sa * r_off)
+        let brush = if is_sql {
+            if (d & 1u32) == 0u32 { BRUSH_KNIFE } else { BRUSH_FLAT }
+        } else {
+            if (d & 1u32) == 0u32 { BRUSH_DAB } else { BRUSH_ROUND }
+        }
+        add_stroke(mut opaque, StrokeSpec {
+            pos: d_pos,
+            dir: math.Vec3.new(-sa, 0.25, ca).normalize_or_zero(),
+            len: radius * (if is_hero { 1.82 } else { 1.56 }) * (0.85 + next_f32(mut rng) * 0.30),
+            normal: math.Vec3.new(ca, elev, sa).normalize_or_zero(),
+            wid: radius * (if is_hero { 1.36 } else { 1.16 }) * (0.85 + next_f32(mut rng) * 0.28),
+            color: if (d & 1u32) == 1u32 { secondary_col } else { primary_col },
+            emit: if is_hero { 0.58 } else { 0.30 },
+            seed: next_f32(mut rng),
+            brush: brush,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                motion: STROKE_MOTION_SWIRL,
+                body: if is_hero && d == 0u32 { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+                pop: is_hero,
+                portal_clip: true,
+            },
+            delay: delay,
+            layer_pass: 1.0,
+            sway: 0.25 + next_f32(mut rng) * 0.25,
+            aux: ang,
+        })
+    }
+
+    // 3. Luminous core highlight dot
+    add_stroke(mut opaque, StrokeSpec {
+        pos: pos,
+        dir: math.Vec3.X,
+        len: radius * (if is_hero { 1.42 } else { 1.04 }),
+        normal: math.Vec3.Z,
+        wid: radius * (if is_hero { 1.42 } else { 1.04 }),
+        color: if is_hero { hex_to_linear_rgb(0xFF_F6E8u32, 0.0) } else { secondary_col },
+        emit: if is_hero { 1.05 } else { 0.44 },
+        seed: next_f32(mut rng),
+        brush: BRUSH_DOT,
+        flags: StrokeFlags {
+            facing: STROKE_FACING_BILLBOARD,
+            unlit: true,
+            body: if is_hero { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_STANDARD },
+            portal_clip: true,
+        },
+        delay: std.f32.min(0.96, delay + 0.04),
+        layer_pass: 2.0,
+    })
+
+    // 4. Soft additive wash aura behind every node (+ halo ring on tier-0/core hero nodes)
+    add_stroke(mut additive, StrokeSpec {
+        pos: pos,
+        dir: math.Vec3.X,
+        len: radius * (if is_hero { 4.2 } else { 2.9 }),
+        normal: math.Vec3.Z,
+        wid: radius * (if is_hero { 4.2 } else { 2.9 }),
+        color: halo_col,
+        emit: if is_hero { 0.62 } else { 0.28 },
+        seed: next_f32(mut rng),
+        brush: BRUSH_WASH,
+        flags: StrokeFlags {
+            facing: STROKE_FACING_BILLBOARD,
+            unlit: true,
+            portal_clip: true,
+        },
+        delay: delay,
+    })
+    if is_hero {
+        add_halo_ring(mut additive, HaloRingSpec {
+            center: pos,
+            radius: radius * 1.95,
+            count: 6u32,
+            color: halo_col,
+            emit: 0.78,
+            brush: BRUSH_ROUND,
+            width: radius * 0.30,
+            arc_fill: 0.54,
+            speed: if (seed & 1u32) == 0u32 { 0.24 } else { -0.24 },
+            seed: next_f32(mut rng),
+            portal_clip: true,
+            body: STROKE_BODY_GOLD_LEAF,
+        })
+    }
+}
+
+priv fn build_valenhack_bat_buffer() -> StrokeBuffer {
+    let buf = StrokeBuffer.with_capacity(24u32)
+    let rng = SeededRng.new(3901u32)
+    for b in 0u32..6u32 {
+        let z_off = (b.to_f32() / 5.0 - 0.5) * 0.58
+        add_stroke(mut buf, StrokeSpec {
+            pos: math.Vec3.new(0.0, 0.02 * std.f32.sin(b.to_f32()), z_off),
+            dir: math.Vec3.Z,
+            len: 0.42,
+            normal: math.Vec3.Y,
+            wid: 0.22 - std.f32.abs(z_off) * 0.25,
+            color: hex_to_linear_rgb(if (b & 1u32) == 0u32 { 0xFF_F2E2u32 } else { 0xFF_B886u32 }, 0.0),
+            emit: 1.05,
+            seed: next_f32(mut rng),
+            brush: BRUSH_DAB,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_SURFACE,
+                body: STROKE_BODY_GOLD_LEAF,
+                portal_clip: true,
+            },
+            delay: 0.02,
+        })
+    }
+    for s_idx in 0u32..2u32 {
+        let side: f32 = if s_idx == 0u32 { -1.0 } else { 1.0 }
+        for w in 0u32..5u32 {
+            let wf = w.to_f32()
+            let span = 0.22 + wf * 0.14
+            let sweep_z = -0.04 - wf * 0.055
+            add_stroke(mut buf, StrokeSpec {
+                pos: math.Vec3.new(side * span, 0.04 + wf * 0.015, sweep_z),
+                dir: math.Vec3.new(side * 0.92, 0.12, -0.34).normalize_or_zero(),
+                len: 0.36 + (4.0 - wf) * 0.04,
+                normal: math.Vec3.Y,
+                wid: 0.18,
+                color: hex_to_linear_rgb(if w < 2u32 { 0xFF_6A3Du32 } else { 0xFF_985Cu32 }, 0.0),
+                emit: 0.95,
+                seed: next_f32(mut rng),
+                brush: if (w & 1u32) == 0u32 { BRUSH_BLADE } else { BRUSH_KNIFE },
+                flags: StrokeFlags {
+                    facing: STROKE_FACING_SURFACE,
+                    motion: STROKE_MOTION_WIND,
+                    portal_clip: true,
+                },
+                delay: 0.02,
+                bend: side * 0.22,
+                sway: 2.2,
+            })
+        }
+    }
+    buf
+}
+
+/// Evaluates quadratic Bezier point & tangent `(pt, unit_dir)` at `t in [0, 1]`.
+@budget(max_heap_allocs: 0)
+priv fn eval_quad_bezier(a: math.Vec3, m: math.Vec3, b: math.Vec3, t_raw: f32) -> (math.Vec3, math.Vec3) {
+    let t = std.f32.clamp(t_raw, 0.0, 1.0)
+    let omt = 1.0 - t
+    let p = a.scale(omt * omt).add(m.scale(2.0 * omt * t)).add(b.scale(t * t))
+    let deriv = m.sub(a).scale(2.0 * omt).add(b.sub(m).scale(2.0 * t))
+    let dir = if deriv.length_sq() > 1e-8 { deriv.normalize_or_zero() } else { math.Vec3.X }
+    (p, dir)
+}
+
+/// Evaluates cubic Bezier point & tangent `(pt, unit_dir)` at `t in [0, 1]` for DataHelper vertical bridges.
+@budget(max_heap_allocs: 0)
+priv fn eval_dh_bridge_curve(bridge_idx: u32, t_raw: f32) -> (math.Vec3, math.Vec3) {
+    let (u_id, v_id) = datahelper_bridge_pair(bridge_idx)
+    let a = datahelper_node_meta(u_id).pos
+    let b = datahelper_node_meta(v_id).pos
+    let z_bow: f32 = if (bridge_idx & 1u32) == 0u32 { 0.55 } else { -0.55 }
+    let z_bow2: f32 = if (bridge_idx & 1u32) == 0u32 { -0.45 } else { 0.45 }
+    let c1 = math.Vec3.new(
+        std.f32.lerp(a.x, b.x, 0.28),
+        std.f32.lerp(a.y, b.y, 0.32),
+        std.f32.lerp(a.z, b.z, 0.28) + z_bow,
+    )
+    let c2 = math.Vec3.new(
+        std.f32.lerp(a.x, b.x, 0.72),
+        std.f32.lerp(a.y, b.y, 0.68),
+        std.f32.lerp(a.z, b.z, 0.72) + z_bow2,
+    )
+    let t = std.f32.clamp(t_raw, 0.0, 1.0)
+    let omt = 1.0 - t
+    let omt2 = omt * omt
+    let t2 = t * t
+    let p = a.scale(omt2 * omt)
+        .add(c1.scale(3.0 * omt2 * t))
+        .add(c2.scale(3.0 * omt * t2))
+        .add(b.scale(t2 * t))
+    let d = c1.sub(a).scale(3.0 * omt2)
+        .add(c2.sub(c1).scale(6.0 * omt * t))
+        .add(b.sub(c2).scale(3.0 * t2))
+    let dir = if d.length_sq() > 1e-8 { d.normalize_or_zero() } else { math.Vec3.NEG_Y }
+    (p, dir)
+}
+
+/// Evaluates point & tangent `(pt, unit_dir)` along the active ValenHack multi-hop route at `u in [0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn eval_valenhack_route_curve(route_id: u32, u_raw: f32) -> (math.Vec3, math.Vec3) {
+    let (len, path) = valenhack_route_nodes(route_id)
+    if len < 2u32 {
+        return (valenhack_node_meta(0u32).pos, math.Vec3.X)
+    }
+    let hops = len - 1u32
+    let u = std.f32.clamp(u_raw, 0.0, 0.9999)
+    let scaled = u * hops.to_f32()
+    let seg_f = std.f32.floor(scaled)
+    let seg: u32 = if seg_f >= hops.to_f32() { hops - 1u32 } else { seg_f.to_u32() }
+    let local_t = std.f32.clamp(scaled - seg.to_f32(), 0.0, 1.0)
+
+    let a = valenhack_node_meta(path[seg.to_u64()]).pos
+    let b = valenhack_node_meta(path[(seg + 1u32).to_u64()]).pos
+    let mid = a.add(b).scale(0.5)
+    let lift = std.f32.min(1.2, a.distance(b) * 0.08 + 0.28)
+    let ctrl = math.Vec3.new(mid.x, mid.y + lift, mid.z)
+    eval_quad_bezier(a, ctrl, b, local_t)
+}
+
+/// Deterministically generates and packs all 22 static procedural Stroke Cloud slices
+/// for ValenHack (9 slices) and DataHelper (13 slices) into the static stroke slab.
+pub fn pack_spatial_graphs_into_slab(
+    quality_tier: u32,
+    mut dst_strokes: [f32],
+    start_cursor: u32,
+) -> (SpatialGraphsSlots, u32) {
+    let cur = start_cursor
+
+    // ---- 1. ValenHack Wave-Sea Topography, Beacon, Gouache Study Plate, Graph Nodes/Edges, Bat ----
+    let (vh_topo_op, vh_topo_add) = build_wave_topography_buffers(false, quality_tier, 941u32)
+    let vh_beacon = build_horizon_beacon_buffer(false, 7701u32)
+    let (vh_card_op, vh_card_add) = build_painted_card_buffers(5.2, 3.2, false, 9101u32)
+
+    let vh_nodes_op = StrokeBuffer.with_capacity(256u32)
+    let vh_nodes_add = StrokeBuffer.with_capacity(128u32)
+    for i in 0u32..VALENHACK_NODE_COUNT {
+        let m = valenhack_node_meta(i)
+        let is_hero = m.tier_or_comm == 0u32
+        let prim: u32 = if m.tier_or_comm == 0u32 {
+            0xFF_7A48u32
+        } else if m.tier_or_comm == 1u32 {
+            0xB4_8C78u32
+        } else {
+            0x78_849Eu32
+        }
+        let sec: u32 = if m.tier_or_comm == 0u32 { 0xFF_F0DBu32 } else { 0xD8_C6B8u32 }
+        let halo: u32 = if m.tier_or_comm == 0u32 { 0xFF_B480u32 } else { 0xB0_A8BEu32 }
+        add_static_node_cluster(
+            mut vh_nodes_op,
+            mut vh_nodes_add,
+            m.pos,
+            m.radius,
+            prim,
+            sec,
+            halo,
+            1200u32 + i * 37u32,
+            false,
+            is_hero,
+        )
+    }
+
+    let vh_edges = StrokeBuffer.with_capacity(256u32)
+    for e in 0u32..VALENHACK_EDGE_COUNT {
+        let (u_id, v_id) = valenhack_edge_pair(e)
+        let nu = valenhack_node_meta(u_id)
+        let nv = valenhack_node_meta(v_id)
+        let mid = nu.pos.add(nv.pos).scale(0.5)
+        let ctrl = math.Vec3.new(
+            mid.x,
+            mid.y + std.f32.min(1.3, nu.pos.distance(nv.pos) * 0.08 + 0.28),
+            mid.z,
+        )
+        let pts: [math.Vec3; 3] = [nu.pos, ctrl, nv.pos]
+        let pal: [u32; 2] = if nu.tier_or_comm == 0u32 {
+            [0xFF_D6BAu32, 0xFF_8854u32]
+        } else if nu.tier_or_comm == 1u32 {
+            [0xCB_B59Eu32, 0x82_90ADu32]
+        } else {
+            [0x75_829Eu32, 0x4D_5770u32]
+        }
+        scatter_curve_strokes(mut vh_edges, pts, pal, CurveScatterOptions {
+            count: 7u32,
+            seed: 2200u32 + e * 29u32,
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.48,
+            width: if nu.tier_or_comm == 0u32 { 0.11 } else { 0.08 },
+            jitter_radius: 0.025,
+            facing: STROKE_FACING_RIBBON,
+            emit: if nu.tier_or_comm == 0u32 { 0.45 } else { 0.24 },
+            unlit: true,
+            motion: STROKE_MOTION_NONE,
+            portal_clip: true,
+            bend_amp: 0.05,
+        })
+    }
+    // Tier-0 vertical grounding liner threads
+    let tether_pal: [u32; 2] = [0xFF_A266u32, 0x4A_2920u32]
+    for i in 0u32..3u32 {
+        let p = valenhack_node_meta(i).pos
+        let line: [math.Vec3; 2] = [
+            math.Vec3.new(p.x, p.y - 0.35, p.z),
+            math.Vec3.new(p.x, p.y - 3.3, p.z),
+        ]
+        scatter_curve_strokes(mut vh_edges, line, tether_pal, CurveScatterOptions {
+            count: 5u32,
+            seed: 2700u32 + i * 19u32,
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.40,
+            width: 0.075,
+            jitter_radius: 0.015,
+            facing: STROKE_FACING_RIBBON,
+            emit: 0.38,
+            unlit: true,
+            motion: STROKE_MOTION_NONE,
+            portal_clip: true,
+            catmull_rom: false,
+        })
+    }
+    let vh_bat = build_valenhack_bat_buffer()
+
+    // ---- 2. DataHelper Wave-Sea Topography, Beacon, Gouache Study Plate, SQL Deck, Halos, Edges, Nodes ----
+    let (dh_topo_op, dh_topo_add) = build_wave_topography_buffers(true, quality_tier, 1409u32)
+    let dh_beacon = build_horizon_beacon_buffer(true, 7807u32)
+    let (dh_card_op, dh_card_add) = build_painted_card_buffers(5.6, 3.5, true, 9401u32)
+
+    let dh_sql_deck_op = StrokeBuffer.with_capacity(80u32)
+    let dh_sql_deck_grid = StrokeBuffer.with_capacity(140u32)
+    let deck_rng = SeededRng.new(7109u32)
+    let sql_y: f32 = -2.38
+    let x_min: f32 = -7.6
+    let x_max: f32 = 11.4
+    let z_min: f32 = -3.8
+    let z_max: f32 = 3.8
+    for r in 0u32..6u32 {
+        let z = std.f32.lerp(z_min + 0.5, z_max - 0.5, r.to_f32() / 5.0)
+        for c in 0u32..10u32 {
+            let x = std.f32.lerp(x_min + 0.8, x_max - 0.8, c.to_f32() / 9.0)
+            let pos = math.Vec3.new(
+                x + (next_f32(mut deck_rng) - 0.5) * 0.4,
+                sql_y - 0.04,
+                z + (next_f32(mut deck_rng) - 0.5) * 0.35,
+            )
+            let s_seed = next_f32(mut deck_rng)
+            add_stroke(mut dh_sql_deck_op, StrokeSpec {
+                pos: pos,
+                dir: math.Vec3.new(1.0, 0.0, (next_f32(mut deck_rng) - 0.5) * 0.08).normalize_or_zero(),
+                len: 2.8 + next_f32(mut deck_rng) * 1.4,
+                normal: math.Vec3.Y,
+                wid: 1.55 + next_f32(mut deck_rng) * 0.55,
+                color: hex_to_linear_rgb(if next_f32(mut deck_rng) > 0.35 { 0x22_2434u32 } else { 0x2F_2524u32 }, 0.0),
+                emit: 0.06,
+                seed: s_seed,
+                brush: if next_f32(mut deck_rng) > 0.5 { BRUSH_KNIFE } else { BRUSH_WASH },
+                flags: StrokeFlags {
+                    facing: STROKE_FACING_SURFACE,
+                    solid: true,
+                    portal_clip: true,
+                },
+                delay: stroke_front_at(pos, s_seed, math.Vec3.new(1.9, sql_y, 0.0), 14.0),
+                layer_pass: 0.0,
+            })
+        }
+    }
+    let grid_pal: [u32; 2] = [0xFF_9A5Cu32, 0xFF_D8B0u32]
+    for r in 0u32..=5u32 {
+        let z = std.f32.lerp(z_min, z_max, r.to_f32() / 5.0)
+        let line: [math.Vec3; 2] = [math.Vec3.new(x_min, sql_y + 0.05, z), math.Vec3.new(x_max, sql_y + 0.05, z)]
+        scatter_curve_strokes(mut dh_sql_deck_grid, line, grid_pal, CurveScatterOptions {
+            count: 10u32,
+            seed: 7300u32 + r * 17u32,
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.38,
+            width: if r == 0u32 || r == 5u32 { 0.10 } else { 0.065 },
+            jitter_radius: 0.01,
+            facing: STROKE_FACING_SURFACE,
+            emit: 0.55,
+            unlit: true,
+            motion: STROKE_MOTION_NONE,
+            portal_clip: true,
+            bend_amp: 0.01,
+            catmull_rom: false,
+        })
+    }
+    for c in 0u32..=10u32 {
+        let x = std.f32.lerp(x_min, x_max, c.to_f32() / 10.0)
+        let line: [math.Vec3; 2] = [math.Vec3.new(x, sql_y + 0.05, z_min), math.Vec3.new(x, sql_y + 0.05, z_max)]
+        scatter_curve_strokes(mut dh_sql_deck_grid, line, grid_pal, CurveScatterOptions {
+            count: 5u32,
+            seed: 7500u32 + c * 19u32,
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.38,
+            width: if c == 0u32 || c == 10u32 { 0.10 } else { 0.065 },
+            jitter_radius: 0.01,
+            facing: STROKE_FACING_SURFACE,
+            emit: 0.52,
+            unlit: true,
+            motion: STROKE_MOTION_NONE,
+            portal_clip: true,
+            bend_amp: 0.01,
+            catmull_rom: false,
+        })
+    }
+
+    // 3 Painterly Community Halo Clouds (legal, ops, finance)
+    let dh_comm_halos = StrokeBuffer.with_capacity(64u32)
+    let halo_rng = SeededRng.new(8611u32)
+    let comm_centers: [math.Vec3; 3] = [
+        math.Vec3.new(-2.6, 4.6, -1.6),
+        math.Vec3.new(3.1, 4.4, 0.6),
+        math.Vec3.new(6.8, 4.4, 0.5),
+    ]
+    let comm_radii: [f32; 3] = [3.6, 3.9, 3.7]
+    let comm_hexes: [u32; 3] = [0xFF_B872u32, 0x68_BEE6u32, 0xFF_8248u32]
+    for i in 0u64..3u64 {
+        let col = hex_to_linear_rgb(comm_hexes[i], 0.0)
+        add_halo_ring(mut dh_comm_halos, HaloRingSpec {
+            center: comm_centers[i],
+            radius: comm_radii[i],
+            count: 14u32,
+            color: col,
+            emit: 0.48,
+            brush: BRUSH_DRY_ROUND,
+            width: 0.42,
+            arc_fill: 0.52,
+            speed: if (i & 1u64) == 0u64 { 0.12 } else { -0.12 },
+            seed: next_f32(mut halo_rng),
+            portal_clip: true,
+        })
+        add_stroke(mut dh_comm_halos, StrokeSpec {
+            pos: comm_centers[i],
+            dir: math.Vec3.X,
+            len: comm_radii[i] * 2.1,
+            normal: math.Vec3.Z,
+            wid: comm_radii[i] * 1.9,
+            color: col,
+            emit: 0.24,
+            seed: next_f32(mut halo_rng),
+            brush: BRUSH_WASH,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                portal_clip: true,
+            },
+            delay: 0.08,
+        })
+    }
+
+    // 15 Upper KG edges
+    let dh_kg_edges = StrokeBuffer.with_capacity(140u32)
+    for e in 0u32..DATAHELPER_KG_EDGE_COUNT {
+        let (u_id, v_id) = datahelper_kg_edge_pair(e)
+        let nu = datahelper_node_meta(u_id)
+        let nv = datahelper_node_meta(v_id)
+        let mid = nu.pos.add(nv.pos).scale(0.5)
+        let ctrl = math.Vec3.new(
+            mid.x,
+            mid.y + std.f32.min(1.2, nu.pos.distance(nv.pos) * 0.08 + 0.34),
+            mid.z,
+        )
+        let pts: [math.Vec3; 3] = [nu.pos, ctrl, nv.pos]
+        let pal: [u32; 2] = [datahelper_community_hex(nu.tier_or_comm), datahelper_community_hex(nv.tier_or_comm)]
+        scatter_curve_strokes(mut dh_kg_edges, pts, pal, CurveScatterOptions {
+            count: 8u32,
+            seed: 6100u32 + e * 23u32,
+            brushes: [BRUSH_LINER, BRUSH_ROUND, BRUSH_LINER, BRUSH_ROUND],
+            brush_count: 2u32,
+            length_scale: 1.50,
+            width: 0.11,
+            jitter_radius: 0.03,
+            facing: STROKE_FACING_RIBBON,
+            emit: 0.56,
+            unlit: true,
+            motion: STROKE_MOTION_SWIRL,
+            portal_clip: true,
+            bend_amp: 0.06,
+            sway: 0.16,
+        })
+    }
+
+    // 9 Lower SQL edges
+    let dh_sql_edges = StrokeBuffer.with_capacity(80u32)
+    let sql_edge_pal: [u32; 2] = [0xFF_9C60u32, 0xFF_DCB8u32]
+    for e in 0u32..DATAHELPER_SQL_EDGE_COUNT {
+        let (u_id, v_id) = datahelper_sql_edge_pair(e)
+        let nu = datahelper_node_meta(u_id)
+        let nv = datahelper_node_meta(v_id)
+        let mid = nu.pos.add(nv.pos).scale(0.5)
+        let pts: [math.Vec3; 3] = [nu.pos, math.Vec3.new(mid.x, mid.y + 0.06, mid.z), nv.pos]
+        scatter_curve_strokes(mut dh_sql_edges, pts, sql_edge_pal, CurveScatterOptions {
+            count: 7u32,
+            seed: 6600u32 + e * 31u32,
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.45,
+            width: 0.105,
+            jitter_radius: 0.02,
+            facing: STROKE_FACING_RIBBON,
+            emit: 0.62,
+            unlit: true,
+            motion: STROKE_MOTION_NONE,
+            portal_clip: true,
+            bend_amp: 0.02,
+        })
+    }
+
+    // 7 Vertical Curved Bridge Tether Filaments (KG -> SQL)
+    let dh_bridges = StrokeBuffer.with_capacity(140u32)
+    let br_pal: [u32; 3] = [0xFF_F0DBu32, 0xFF_AA66u32, 0xFF_8248u32]
+    for b in 0u32..DATAHELPER_BRIDGE_COUNT {
+        let (u_id, v_id) = datahelper_bridge_pair(b)
+        let a = datahelper_node_meta(u_id).pos
+        let bv = datahelper_node_meta(v_id).pos
+        let z1: f32 = if (b & 1u32) == 0u32 { 0.55 } else { -0.55 }
+        let z2: f32 = if (b & 1u32) == 0u32 { -0.45 } else { 0.45 }
+        let c1 = math.Vec3.new(std.f32.lerp(a.x, bv.x, 0.28), std.f32.lerp(a.y, bv.y, 0.32), std.f32.lerp(a.z, bv.z, 0.28) + z1)
+        let c2 = math.Vec3.new(std.f32.lerp(a.x, bv.x, 0.72), std.f32.lerp(a.y, bv.y, 0.68), std.f32.lerp(a.z, bv.z, 0.72) + z2)
+        let pts: [math.Vec3; 4] = [a, c1, c2, bv]
+        scatter_curve_strokes(mut dh_bridges, pts, br_pal, CurveScatterOptions {
+            count: 18u32,
+            seed: 8100u32 + b * 43u32,
+            brushes: [BRUSH_LINER, BRUSH_ROUND, BRUSH_LINER, BRUSH_ROUND],
+            brush_count: 2u32,
+            length_scale: 1.55,
+            width: 0.11,
+            jitter_radius: 0.025,
+            facing: STROKE_FACING_RIBBON,
+            emit: 0.72,
+            unlit: true,
+            motion: STROKE_MOTION_SWIRL,
+            body: STROKE_BODY_GOLD_LEAF,
+            portal_clip: true,
+            bend_amp: 0.07,
+            sway: 0.22,
+        })
+    }
+
+    // 20 DataHelper Nodes (12 KG + 8 SQL)
+    let dh_nodes_op = StrokeBuffer.with_capacity(256u32)
+    let dh_nodes_add = StrokeBuffer.with_capacity(128u32)
+    for i in 0u32..DATAHELPER_NODE_COUNT {
+        let m = datahelper_node_meta(i)
+        let is_sql = m.is_sql != 0u32
+        let comm_hex = datahelper_community_hex(m.tier_or_comm)
+        let prim: u32 = if is_sql { 0xFF_884Du32 } else { comm_hex }
+        let sec: u32 = if m.tier_or_comm == DH_COMM_CORE { 0xFF_F6E8u32 } else if is_sql { 0xFF_D8B8u32 } else { 0xFF_F2E0u32 }
+        let halo: u32 = if is_sql { 0xFF_A463u32 } else { comm_hex }
+        add_static_node_cluster(
+            mut dh_nodes_op,
+            mut dh_nodes_add,
+            m.pos,
+            m.radius,
+            prim,
+            sec,
+            halo,
+            5100u32 + i * 41u32,
+            is_sql,
+            m.tier_or_comm == DH_COMM_CORE,
+        )
+    }
+
+    // Pack all 22 static slices contiguously into the static stroke slab
+    let (s0, c0) = pack_sg_slice(vh_topo_op, mut dst_strokes, cur)
+    let (s1, c1) = pack_sg_slice(vh_topo_add, mut dst_strokes, c0)
+    let (s2, c2) = pack_sg_slice(vh_beacon, mut dst_strokes, c1)
+    let (s3, c3) = pack_sg_slice(vh_card_op, mut dst_strokes, c2)
+    let (s4, c4) = pack_sg_slice(vh_card_add, mut dst_strokes, c3)
+    let (s5, c5) = pack_sg_slice(vh_nodes_op, mut dst_strokes, c4)
+    let (s6, c6) = pack_sg_slice(vh_nodes_add, mut dst_strokes, c5)
+    let (s7, c7) = pack_sg_slice(vh_edges, mut dst_strokes, c6)
+    let (s8, c8) = pack_sg_slice(vh_bat, mut dst_strokes, c7)
+
+    let (s9, c9) = pack_sg_slice(dh_topo_op, mut dst_strokes, c8)
+    let (s10, c10) = pack_sg_slice(dh_topo_add, mut dst_strokes, c9)
+    let (s11, c11) = pack_sg_slice(dh_beacon, mut dst_strokes, c10)
+    let (s12, c12) = pack_sg_slice(dh_card_op, mut dst_strokes, c11)
+    let (s13, c13) = pack_sg_slice(dh_card_add, mut dst_strokes, c12)
+    let (s14, c14) = pack_sg_slice(dh_sql_deck_op, mut dst_strokes, c13)
+    let (s15, c15) = pack_sg_slice(dh_sql_deck_grid, mut dst_strokes, c14)
+    let (s16, c16) = pack_sg_slice(dh_comm_halos, mut dst_strokes, c15)
+    let (s17, c17) = pack_sg_slice(dh_kg_edges, mut dst_strokes, c16)
+    let (s18, c18) = pack_sg_slice(dh_sql_edges, mut dst_strokes, c17)
+    let (s19, c19) = pack_sg_slice(dh_bridges, mut dst_strokes, c18)
+    let (s20, c20) = pack_sg_slice(dh_nodes_op, mut dst_strokes, c19)
+    let (s21, c21) = pack_sg_slice(dh_nodes_add, mut dst_strokes, c20)
+
+    let slots = SpatialGraphsSlots {
+        vh_topo_opaque: s0,
+        vh_topo_additive: s1,
+        vh_beacon_additive: s2,
+        vh_card_opaque: s3,
+        vh_card_additive: s4,
+        vh_nodes_opaque: s5,
+        vh_nodes_additive: s6,
+        vh_edges_additive: s7,
+        vh_bat_opaque: s8,
+        dh_topo_opaque: s9,
+        dh_topo_additive: s10,
+        dh_beacon_additive: s11,
+        dh_card_opaque: s12,
+        dh_card_additive: s13,
+        dh_sql_deck_opaque: s14,
+        dh_sql_deck_grid_additive: s15,
+        dh_community_halos_additive: s16,
+        dh_kg_edges_additive: s17,
+        dh_sql_edges_additive: s18,
+        dh_bridges_additive: s19,
+        dh_nodes_opaque: s20,
+        dh_nodes_additive: s21,
+    }
+    (slots, c21)
+}
+
+/// Registers all 22 static slice `first_stroke` offsets into `static_slice_firsts[base_idx..base_idx+22]`.
+pub fn register_spatial_graph_slice_firsts(
+    slots: SpatialGraphsSlots,
+    mut static_slice_firsts: [u32; 64],
+    base_idx: u64,
+) {
+    static_slice_firsts[base_idx + 0u64] = slots.vh_topo_opaque.first_stroke
+    static_slice_firsts[base_idx + 1u64] = slots.vh_topo_additive.first_stroke
+    static_slice_firsts[base_idx + 2u64] = slots.vh_beacon_additive.first_stroke
+    static_slice_firsts[base_idx + 3u64] = slots.vh_card_opaque.first_stroke
+    static_slice_firsts[base_idx + 4u64] = slots.vh_card_additive.first_stroke
+    static_slice_firsts[base_idx + 5u64] = slots.vh_nodes_opaque.first_stroke
+    static_slice_firsts[base_idx + 6u64] = slots.vh_nodes_additive.first_stroke
+    static_slice_firsts[base_idx + 7u64] = slots.vh_edges_additive.first_stroke
+    static_slice_firsts[base_idx + 8u64] = slots.vh_bat_opaque.first_stroke
+    static_slice_firsts[base_idx + 9u64] = slots.dh_topo_opaque.first_stroke
+    static_slice_firsts[base_idx + 10u64] = slots.dh_topo_additive.first_stroke
+    static_slice_firsts[base_idx + 11u64] = slots.dh_beacon_additive.first_stroke
+    static_slice_firsts[base_idx + 12u64] = slots.dh_card_opaque.first_stroke
+    static_slice_firsts[base_idx + 13u64] = slots.dh_card_additive.first_stroke
+    static_slice_firsts[base_idx + 14u64] = slots.dh_sql_deck_opaque.first_stroke
+    static_slice_firsts[base_idx + 15u64] = slots.dh_sql_deck_grid_additive.first_stroke
+    static_slice_firsts[base_idx + 16u64] = slots.dh_community_halos_additive.first_stroke
+    static_slice_firsts[base_idx + 17u64] = slots.dh_kg_edges_additive.first_stroke
+    static_slice_firsts[base_idx + 18u64] = slots.dh_sql_edges_additive.first_stroke
+    static_slice_firsts[base_idx + 19u64] = slots.dh_bridges_additive.first_stroke
+    static_slice_firsts[base_idx + 20u64] = slots.dh_nodes_opaque.first_stroke
+    static_slice_firsts[base_idx + 21u64] = slots.dh_nodes_additive.first_stroke
+}
+
+// ============================================================================
+// Allocation-Free Coordinate Transforms & 3D Graph Node Picking (100..139)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn sg_local_to_world_dir(yaw: f32, v: math.Vec3) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(yaw)
+    math.Vec3.new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_graph_group_frame(
+    is_dh: bool,
+    sw: [f32; 3],
+    time_sec: f32,
+    reduced_motion: bool,
+) -> (math.Vec3, f32) {
+    let spec = sanctuary_fan_spec(if is_dh { SANCTUARY_ID_DATAHELPER } else { SANCTUARY_ID_VALENHACK })
+    let sway = if reduced_motion { 0.0 } else { std.f32.sin(time_sec * 0.16) * 0.032 }
+    let local_pos = if !is_dh {
+        math.Vec3.new(
+            6.2 + sw[1u64] * 0.2 + sw[2u64] * 0.1,
+            2.1 + sw[2u64] * 0.2,
+            -6.5 + sw[1u64] * 0.35 - sw[2u64] * 0.4,
+        )
+    } else {
+        math.Vec3.new(
+            3.4 + sw[1u64] * 0.35,
+            0.35 + sw[2u64] * 0.2,
+            -1.6 + sw[1u64] * 0.35,
+        )
+    }
+    let local_yaw = if !is_dh {
+        sway + sw[0u64] * 0.05 - sw[2u64] * 0.04
+    } else {
+        sway + sw[0u64] * 0.04 - sw[2u64] * 0.04
+    }
+    let world_origin = local_to_world_point(spec.position, spec.diorama_yaw, local_pos)
+    (world_origin, spec.diorama_yaw + local_yaw)
+}
+
+/// Computes world-space center of a graph node (`is_dh = false` -> ValenHack, `true` -> DataHelper).
+@budget(max_heap_allocs: 0)
+pub fn compute_graph_node_world_pos(
+    is_dh: bool,
+    node_idx: u32,
+    sw: [f32; 3],
+    time_sec: f32,
+    reduced_motion: bool,
+) -> math.Vec3 {
+    let (group_origin, total_yaw) = compute_graph_group_frame(is_dh, sw, time_sec, reduced_motion)
+    let meta = if is_dh { datahelper_node_meta(node_idx) } else { valenhack_node_meta(node_idx) }
+    local_to_world_point(group_origin, total_yaw, meta.pos)
+}
+
+/// Resolves the ValenHack route index (`0..3`) when clicking ValenHack node `node_idx (0..19)`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_valenhack_click_route(node_idx: u32, current_route: u32) -> u32 {
+    let first_match: u32 = SPATIAL_GRAPH_NONE_NODE
+    for r in 0u32..VALENHACK_ROUTE_COUNT {
+        if valenhack_node_hop_on_route(r, node_idx) != 0u32 {
+            if first_match == SPATIAL_GRAPH_NONE_NODE {
+                first_match = r
+            }
+            if r != current_route {
+                return r
+            }
+        }
+    }
+    if first_match != SPATIAL_GRAPH_NONE_NODE {
+        return first_match
+    }
+    // Background branch nodes outside the 4 canonical routes map deterministically to nearest route
+    match node_idx {
+        8u32 => 0u32,  // cultura -> tributos
+        9u32 => 1u32,  // cita -> mudanza
+        7u32 => 3u32,  // urbanismo -> ora
+        18u32 => 3u32, // ayudas-alquiler -> ora
+        19u32 => 3u32, // declaracion-obra -> ora
+        _ => current_route & 3u32,
+    }
+}
+
+/// Resolves the DataHelper retrieval mode (`0..3`) when clicking DataHelper node `node_idx (0..19)`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_datahelper_click_mode(node_idx: u32) -> u32 {
+    // Core hub nodes -> Hybrid Graph + SQL (0)
+    if node_idx == 0u32 || node_idx == 11u32 || node_idx == 19u32 {
+        return 0u32
+    }
+    // Multimodal PDF/WAV + SQL audit tether nodes -> Multimodal Tether (3)
+    if node_idx == 5u32 || node_idx == 6u32 || node_idx == 16u32 || node_idx == 18u32 {
+        return 3u32
+    }
+    // Other upper KG nodes -> Knowledge Graph Community (1)
+    if node_idx < DATAHELPER_KG_NODE_COUNT {
+        return 1u32
+    }
+    // Other lower SQL nodes -> Exact Relational SQL (2)
+    2u32
+}
+
+/// Performs zero-allocation 3D raycast hover & click picking against all 20 DataHelper nodes (`100..119`)
+/// and all 20 ValenHack nodes (`120..139`) whenever within interaction distance (`dFade > 0.05` and unsealed).
+/// On `ACTION_POINTER_CLICK_3D`, selects the node and synchronizes `editorial.selected_option`.
+@budget(max_heap_allocs: 0)
+pub fn step_spatial_graphs_pointer_interaction(
+    mut state: SpatialGraphsState,
+    pose: CameraPose,
+    camera_right: math.Vec3,
+    input: FrameInput,
+    time_sec: f32,
+    reduced_motion: bool,
+    mut editorial: EditorialState,
+) -> u32 {
+    state.hovered_target_id = HOVER_TARGET_NONE
+
+    if editorial.intro_dismissed == 0u32
+        || input.pointer_active == 0u32
+        || input.is_dragging != 0u32
+        || is_sealed_behind_entry_portal(pose.position.z, pose.threshold.aperture_world_radius)
+    {
+        return HOVER_TARGET_NONE
+    }
+
+    let ray = unproject_pointer_ray(
+        pose.position,
+        pose.forward,
+        camera_right,
+        pose.up,
+        pose.fov_y_rad,
+        input.viewport_width,
+        input.viewport_height,
+        input.pointer_ndc_x,
+        input.pointer_ndc_y,
+    )
+    if ray.valid == 0u32 {
+        return HOVER_TARGET_NONE
+    }
+
+    let best_target: u32 = HOVER_TARGET_NONE
+    let best_t: f32 = 1e30
+
+    // 1. Test DataHelper 20 nodes (IDs 100..119) when within interaction distance
+    let dh_spec = sanctuary_fan_spec(SANCTUARY_ID_DATAHELPER)
+    let dh_fade = compute_spatial_graph_dist_fade(pose.position.sub(dh_spec.position).length())
+    if dh_fade > 0.05 {
+        let (dh_origin, dh_yaw) = compute_graph_group_frame(true, state.dh_stage_w, time_sec, reduced_motion)
+        for ni in 0u32..DATAHELPER_NODE_COUNT {
+            let meta = datahelper_node_meta(ni)
+            let center = local_to_world_point(dh_origin, dh_yaw, meta.pos)
+            let t_hit = ray_intersects_sphere(ray, center, meta.radius * SPATIAL_GRAPH_PICK_RADIUS_MUL, PICK_MIN_RAY_T)
+            if t_hit > PICK_MIN_RAY_T && t_hit < best_t {
+                let hp = ray.origin.add(ray.dir.scale(t_hit))
+                if ray_passes_entry_portal_aperture(ray, hp, pose.threshold.aperture_world_radius) {
+                    best_t = t_hit
+                    best_target = HOVER_TARGET_DH_NODE_BASE + ni
+                }
+            }
+        }
+    }
+
+    // 2. Test ValenHack 20 nodes (IDs 120..139) when within interaction distance
+    let vh_spec = sanctuary_fan_spec(SANCTUARY_ID_VALENHACK)
+    let vh_fade = compute_spatial_graph_dist_fade(pose.position.sub(vh_spec.position).length())
+    if vh_fade > 0.05 {
+        let (vh_origin, vh_yaw) = compute_graph_group_frame(false, state.vh_stage_w, time_sec, reduced_motion)
+        for ni in 0u32..VALENHACK_NODE_COUNT {
+            let meta = valenhack_node_meta(ni)
+            let center = local_to_world_point(vh_origin, vh_yaw, meta.pos)
+            let t_hit = ray_intersects_sphere(ray, center, meta.radius * SPATIAL_GRAPH_PICK_RADIUS_MUL, PICK_MIN_RAY_T)
+            if t_hit > PICK_MIN_RAY_T && t_hit < best_t {
+                let hp = ray.origin.add(ray.dir.scale(t_hit))
+                if ray_passes_entry_portal_aperture(ray, hp, pose.threshold.aperture_world_radius) {
+                    best_t = t_hit
+                    best_target = HOVER_TARGET_VH_NODE_BASE + ni
+                }
+            }
+        }
+    }
+
+    state.hovered_target_id = best_target
+
+    if best_target != HOVER_TARGET_NONE && input.action_code == ACTION_POINTER_CLICK_3D {
+        if best_target >= HOVER_TARGET_DH_NODE_BASE && best_target < HOVER_TARGET_VH_NODE_BASE {
+            let ni = best_target - HOVER_TARGET_DH_NODE_BASE
+            state.selected_dh_node = ni
+            editorial.selected_option[SANCTUARY_ID_DATAHELPER.to_u64()] = resolve_datahelper_click_mode(ni)
+        } else if best_target >= HOVER_TARGET_VH_NODE_BASE
+            && best_target < HOVER_TARGET_VH_NODE_BASE + VALENHACK_NODE_COUNT
+        {
+            let ni = best_target - HOVER_TARGET_VH_NODE_BASE
+            state.selected_vh_node = ni
+            let cur_route = editorial.selected_option[SANCTUARY_ID_VALENHACK.to_u64()]
+            editorial.selected_option[SANCTUARY_ID_VALENHACK.to_u64()] = resolve_valenhack_click_route(ni, cur_route)
+        }
+    }
+
+    best_target
+}
+
+// ============================================================================
+// Allocation-Free Dynamic Stroke Writer, Batch Emitter & PassThroughQuad Emitter
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn sg_write_dynamic_stroke(
+    mut dst: [f32],
+    slot_idx: u32,
+    pos: math.Vec3,
+    dir: math.Vec3,
+    len: f32,
+    normal: math.Vec3,
+    wid: f32,
+    col: math.Vec3,
+    emit: f32,
+    seed: f32,
+    brush: u32,
+    flags_bits: u32,
+    lift: f32,
+    sway: f32,
+    aux: f32,
+    mut min_v: math.Vec3,
+    mut max_v: math.Vec3,
+) {
+    let base = slot_idx.to_u64() * STROKE_FLOATS.to_u64()
+    if base + STROKE_FLOATS.to_u64() > dst.len() {
+        return
+    }
+    let d = if dir.length_sq() > 1e-8 { dir.normalize_or_zero() } else { math.Vec3.X }
+    let n = if normal.length_sq() > 1e-8 { normal.normalize_or_zero() } else { math.Vec3.Y }
+    dst[base + 0u64] = pos.x
+    dst[base + 1u64] = pos.y
+    dst[base + 2u64] = pos.z
+    dst[base + 3u64] = 0.0
+    dst[base + 4u64] = d.x
+    dst[base + 5u64] = d.y
+    dst[base + 6u64] = d.z
+    dst[base + 7u64] = std.f32.max(0.02, len)
+    dst[base + 8u64] = n.x
+    dst[base + 9u64] = n.y
+    dst[base + 10u64] = n.z
+    dst[base + 11u64] = std.f32.max(0.01, wid)
+    dst[base + 12u64] = col.x
+    dst[base + 13u64] = col.y
+    dst[base + 14u64] = col.z
+    dst[base + 15u64] = emit
+    dst[base + 16u64] = seed
+    dst[base + 17u64] = brush.to_f32()
+    dst[base + 18u64] = 0.0
+    dst[base + 19u64] = flags_bits.to_f32()
+    dst[base + 20u64] = 0.01
+    dst[base + 21u64] = 0.18
+    dst[base + 22u64] = 1.0
+    dst[base + 23u64] = 1.0
+    dst[base + 24u64] = 0.06
+    dst[base + 25u64] = lift
+    dst[base + 26u64] = sway
+    dst[base + 27u64] = aux
+    dst[base + 28u64] = 0.0
+    dst[base + 29u64] = 0.0
+    dst[base + 30u64] = 1.0
+
+    min_v = min_v.min(pos)
+    max_v = max_v.max(pos)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sg_append_dynamic_halo_ring(
+    mut dst: [f32],
+    mut cursor: u32,
+    center: math.Vec3,
+    radius: f32,
+    dash_count: u32,
+    width: f32,
+    col: math.Vec3,
+    emit: f32,
+    speed: f32,
+    phase_offset: f32,
+    mut min_v: math.Vec3,
+    mut max_v: math.Vec3,
+) {
+    let halo_flags = pack_stroke_flags(StrokeFlags {
+        facing: STROKE_FACING_HALO,
+        unlit: true,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_GOLD_LEAF,
+        portal_clip: true,
+    })
+    let n = if dash_count < 3u32 { 3u32 } else { dash_count }
+    let dash_len = (std.f32.TAU * std.f32.max(0.08, radius) / n.to_f32()) * 0.62
+    for i in 0u32..n {
+        if cursor >= MAX_DYNAMIC_STROKES {
+            return
+        }
+        let ang = phase_offset + (i.to_f32() / n.to_f32()) * std.f32.TAU
+        sg_write_dynamic_stroke(
+            mut dst,
+            cursor,
+            center,
+            math.Vec3.X,
+            dash_len,
+            math.Vec3.Z,
+            width,
+            col,
+            emit,
+            std.f32.fract(i.to_f32() * 0.173 + 0.19),
+            BRUSH_ROUND,
+            halo_flags,
+            radius,
+            speed,
+            ang,
+            mut min_v,
+            mut max_v,
+        )
+        cursor += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_sg_batch(
+    mut plan: FramePlan,
+    slice: BatchSlice,
+    blend_mode: u32,
+    flags: u32,
+    model_cols: [f32; 16],
+    opacity: f32,
+    awaken: f32,
+    awaken_age: f32,
+) {
+    if slice.stroke_count == 0u32 || opacity <= 0.004 || plan.batch_count >= MAX_DRAW_BATCHES {
+        return
+    }
+    let idx = plan.batch_count.to_u64()
+    plan.batches[idx] = DrawBatch {
+        first_stroke: slice.first_stroke,
+        stroke_count: slice.stroke_count,
+        blend_mode: blend_mode,
+        flags: flags,
+        model_matrix: model_cols,
+        opacity: std.f32.clamp(opacity, 0.0, 1.35),
+        awaken: std.f32.clamp(awaken, 0.0, 1.0),
+        awaken_age: awaken_age,
+        iris_radius: 0.0,
+        retract_radius: 0.0,
+        reveal_head: 2.0,
+        sky_portal_mode: 0.0,
+        sky_palette_tint: 0.0,
+        bounding_sphere: slice.bounding_sphere,
+    }
+    plan.batch_count += 1u32
+}
+
+/// Computes bottom-half atlas UV `(u0, v0, du, dv)` for node pill label `atlas_idx (0..39)`
+/// (`0..19` = ValenHack, `20..39` = DataHelper).
+@budget(max_heap_allocs: 0)
+pub fn spatial_node_label_uv(atlas_idx: u32) -> (f32, f32, f32, f32) {
+    let col = (atlas_idx % SG_LABEL_COLS).to_f32()
+    let row = (atlas_idx / SG_LABEL_COLS).to_f32()
+    let u0 = (col * SG_LABEL_CELL_W + 1.0) / SG_ATLAS_SIZE
+    let v0 = (SG_LABEL_ORIGIN_Y + row * SG_LABEL_CELL_H + 1.0) / SG_ATLAS_SIZE
+    let du = (SG_LABEL_CELL_W - 2.0) / SG_ATLAS_SIZE
+    let dv = (SG_LABEL_CELL_H - 2.0) / SG_ATLAS_SIZE
+    (u0, v0, du, dv)
+}
+
+/// Computes bottom-half atlas UV `(u0, v0, du, dv)` for floating study plate `(is_dh, card_idx 0..2)`.
+@budget(max_heap_allocs: 0)
+pub fn spatial_study_plate_uv(is_dh: bool, card_idx: u32) -> (f32, f32, f32, f32) {
+    let col = (if card_idx >= SG_PLATE_COLS { SG_PLATE_COLS - 1u32 } else { card_idx }).to_f32()
+    let row: f32 = if is_dh { 1.0 } else { 0.0 }
+    let u0 = (col * SG_PLATE_CELL_W + 1.0) / SG_ATLAS_SIZE
+    let v0 = (SG_PLATE_ORIGIN_Y + row * SG_PLATE_CELL_H + 1.0) / SG_ATLAS_SIZE
+    let du = (SG_PLATE_CELL_W - 2.0) / SG_ATLAS_SIZE
+    let dv = (SG_PLATE_CELL_H - 2.0) / SG_ATLAS_SIZE
+    (u0, v0, du, dv)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_pass_through_quad(
+    mut plan: FramePlan,
+    center: math.Vec3,
+    right: math.Vec3,
+    up: math.Vec3,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    u0: f32,
+    v0: f32,
+    du: f32,
+    packed_tint_dv: f32,
+) {
+    if plan.pass_through_quad_count >= MAX_PASS_THROUGH_QUADS || opacity <= 0.004 {
+        return
+    }
+    let idx = plan.pass_through_quad_count.to_u64()
+    plan.pass_through_quads[idx] = PassThroughQuad {
+        center_width: [center.x, center.y, center.z, width],
+        right_height: [right.x, right.y, right.z, height],
+        up_opacity: [up.x, up.y, up.z, std.f32.clamp(opacity, 0.0, 1.0)],
+        uv_rect_flags: [u0, v0, du, packed_tint_dv],
+    }
+    plan.pass_through_quad_count += 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_stage_weights(
+    mut sw: [f32; 3],
+    target_act: u32,
+    dt_sec: f32,
+    snap: bool,
+) {
+    let t0: f32 = if target_act == 0u32 { 1.0 } else { 0.0 }
+    let t1: f32 = if target_act == 1u32 { 1.0 } else { 0.0 }
+    let t2: f32 = if target_act == 2u32 { 1.0 } else { 0.0 }
+    if snap {
+        sw[0u64] = t0
+        sw[1u64] = t1
+        sw[2u64] = t2
+        return
+    }
+    let rate = std.f32.min(1.0, dt_sec * 5.2)
+    sw[0u64] += (t0 - sw[0u64]) * rate
+    sw[1u64] += (t1 - sw[1u64]) * rate
+    sw[2u64] += (t2 - sw[2u64]) * rate
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_study_plates_for_world(
+    is_dh: bool,
+    card_opaque_slice: BatchSlice,
+    card_additive_slice: BatchSlice,
+    sw: [f32; 3],
+    awaken: f32,
+    awaken_age: f32,
+    d_fade: f32,
+    time_sec: f32,
+    reduced_motion: bool,
+    mut plan: FramePlan,
+) {
+    let spec = sanctuary_fan_spec(if is_dh { SANCTUARY_ID_DATAHELPER } else { SANCTUARY_ID_VALENHACK })
+    let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
+    let group_off = if is_dh {
+        math.Vec3.new(1.4, 0.2, 0.0)
+    } else {
+        math.Vec3.new(1.2, 0.3, 0.0)
+    }
+    let ref_w: f32 = if is_dh { 5.6 } else { 5.2 }
+    let ref_h: f32 = if is_dh { 3.5 } else { 3.2 }
+    let eff_t = if reduced_motion { 0.0 } else { time_sec }
+
+    for ci in 0u32..3u32 {
+        let card = spatial_study_plate_spec(is_dh, ci)
+        let sx = card.stage_x[0u64] * sw[0u64] + card.stage_x[1u64] * sw[1u64] + card.stage_x[2u64] * sw[2u64]
+        let sy = card.stage_y[0u64] * sw[0u64] + card.stage_y[1u64] * sw[1u64] + card.stage_y[2u64] * sw[2u64]
+        let sz = card.stage_z[0u64] * sw[0u64] + card.stage_z[1u64] * sw[1u64] + card.stage_z[2u64] * sw[2u64]
+        let stage_focus = card.stage_op[0u64] * sw[0u64] + card.stage_op[1u64] * sw[1u64] + card.stage_op[2u64] * sw[2u64]
+
+        let local_pos = math.Vec3.new(
+            group_off.x + card.base_pos.x + sx + std.f32.sin(eff_t * 0.42 + card.phase) * 0.12,
+            group_off.y + card.base_pos.y + sy + std.f32.cos(eff_t * 0.56 + card.phase) * 0.15,
+            group_off.z + card.base_pos.z + sz,
+        )
+        let rx = card.base_rot.x + std.f32.sin(eff_t * 0.35 + card.phase) * 0.018
+        let ry = card.base_rot.y + std.f32.cos(eff_t * 0.30 + card.phase) * 0.028
+        let rz = card.base_rot.z
+        let local_q = math.Quat.from_euler(math.EulerRot.Xyz, rx, ry, rz)
+        let world_q = base_rot.mul(local_q)
+        let world_pos = local_to_world_point(spec.position, spec.diorama_yaw, local_pos)
+
+        let card_scale = math.Vec3.new(card.width / ref_w, card.height / ref_h, 1.0)
+        let card_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(card_scale, world_q, world_pos),
+        )
+
+        let vis = (0.28 + awaken * 0.72) * d_fade * stage_focus
+        emit_sg_batch(
+            mut plan,
+            card_additive_slice,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            card_model,
+            std.f32.min(0.45, vis * 0.38),
+            awaken,
+            awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            card_opaque_slice,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            card_model,
+            std.f32.min(1.0, vis),
+            awaken,
+            awaken_age,
+        )
+
+        // Emit crisp gAux.b = -1.0 PassThroughQuad study plate face 0.06u in front of gouache backing
+        let world_right = world_q.mul_vec3(math.Vec3.X).normalize_or_zero()
+        let world_up = world_q.mul_vec3(math.Vec3.Y).normalize_or_zero()
+        let world_fwd = world_q.mul_vec3(math.Vec3.Z).normalize_or_zero()
+        let face_center = world_pos.add(world_fwd.scale(0.06))
+        let (u0, v0, du, dv) = spatial_study_plate_uv(is_dh, ci)
+        emit_pass_through_quad(
+            mut plan,
+            face_center,
+            world_right,
+            world_up,
+            card.width * 0.94,
+            card.height * 0.93,
+            std.f32.min(0.97, vis * 0.96),
+            u0,
+            v0,
+            du,
+            dv, // tint_id == 0 -> full-color white passthrough
+        )
+    }
+}
+
+/// Steps act choreography, emits all static procedural Stroke Cloud batches, updates zero-alloc
+/// dynamic pulses / Bat Guide / active route & mode highlights / Stage-2 & hover halo rings in
+/// `dynamic_strokes[180..512)`, and emits crisp `PassThroughQuad` node labels (20) + study plates (3)
+/// for both `ValenHack` and `DataHelper`.
+@budget(max_heap_allocs: 0)
+pub fn step_and_emit_spatial_graphs(
+    mut state: SpatialGraphsState,
+    slots: SpatialGraphsSlots,
+    sanctuary_world: SanctuaryWorldState,
+    editorial: EditorialState,
+    camera_pos: math.Vec3,
+    camera_right: math.Vec3,
+    camera_up: math.Vec3,
+    aperture_world_radius: f32,
+    active_sanctuary_id: u32,
+    active_act: u32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+    mut dynamic_strokes: [f32],
+    mut plan: FramePlan,
+) {
+    state.last_dynamic_count = 0u32
+
+    // Completely skip all -Z spatial graph emission while sealed behind Entry Portal
+    if is_sealed_behind_entry_portal(camera_pos.z, aperture_world_radius) {
+        return
+    }
+
+    let eff_t = if reduced_motion { 0.0 } else { time_sec }
+    let snap = shot_preset_id != 0u32 || reduced_motion
+    let vh_target_act: u32 = if active_sanctuary_id == SANCTUARY_ID_VALENHACK { active_act } else { 1u32 }
+    let dh_target_act: u32 = if active_sanctuary_id == SANCTUARY_ID_DATAHELPER { active_act } else { 1u32 }
+    step_stage_weights(mut state.vh_stage_w, vh_target_act, dt_sec, snap)
+    step_stage_weights(mut state.dh_stage_w, dh_target_act, dt_sec, snap)
+
+    let dyn_cursor: u32 = SPATIAL_GRAPHS_DYNAMIC_OFFSET
+    let dyn_min = math.Vec3.splat(std.f32.INFINITY)
+    let dyn_max = math.Vec3.splat(std.f32.NEG_INFINITY)
+
+    let ribbon_gold_flags = pack_stroke_flags(StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_GOLD_LEAF,
+        portal_clip: true,
+    })
+    let ribbon_std_flags = pack_stroke_flags(StrokeFlags {
+        facing: STROKE_FACING_RIBBON,
+        unlit: true,
+        portal_clip: true,
+    })
+    let inactive_label_dv_tint = pack_pass_through_tint_dv(
+        0.72,
+        0.76,
+        0.84,
+        (SG_LABEL_CELL_H - 2.0) / SG_ATLAS_SIZE,
+    )
+
+    let cam_r = if camera_right.length_sq() > 1e-8 { camera_right.normalize_or_zero() } else { math.Vec3.X }
+    let cam_u = if camera_up.length_sq() > 1e-8 { camera_up.normalize_or_zero() } else { math.Vec3.Y }
+
+    // =========================================================================
+    // 1. VALENHACK (sanctuary_id = 5)
+    // =========================================================================
+    let vh_spec = sanctuary_fan_spec(SANCTUARY_ID_VALENHACK)
+    let vh_dist = camera_pos.sub(vh_spec.position).length()
+    let vh_fade = compute_spatial_graph_dist_fade(vh_dist)
+    let vh_awaken_raw = sanctuary_world.awaken[SANCTUARY_ID_VALENHACK.to_u64()]
+    let vh_awaken = if shot_preset_id != 0u32 {
+        1.0
+    } else if vh_awaken_raw > 0.05 {
+        vh_awaken_raw
+    } else {
+        std.f32.max(0.72, vh_fade)
+    }
+    let vh_awaken_age = if shot_preset_id != 0u32 {
+        10.0
+    } else {
+        std.f32.max(4.0, sanctuary_world.awaken_age[SANCTUARY_ID_VALENHACK.to_u64()])
+    }
+    let vh_base_rot = math.Quat.from_axis_angle(math.Vec3.Y, vh_spec.diorama_yaw)
+    let vh_base_model = mat4_to_cols_array(
+        math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, vh_base_rot, vh_spec.position),
+    )
+
+    // Distant horizon Halo beacon always reads cleanly across the forward -Z Sanctuary Fan
+    emit_sg_batch(
+        mut plan,
+        slots.vh_beacon_additive,
+        BLEND_ADDITIVE,
+        BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+        vh_base_model,
+        0.58 + 0.34 * vh_fade,
+        vh_awaken,
+        vh_awaken_age,
+    )
+
+    if vh_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+        let sw = state.vh_stage_w
+        let af = vh_awaken * vh_fade
+        let route_id = editorial.selected_option[SANCTUARY_ID_VALENHACK.to_u64()] & 3u32
+        let route_boost = sw[0u64] * 0.62 + sw[1u64] * 1.0 + sw[2u64] * 0.96
+
+        // 1a. Wave-sea brushstroke topography
+        let topo_local = math.Vec3.new(0.0, -6.8 - sw[1u64] * 0.3 - sw[2u64] * 0.55, -10.0)
+        let topo_world = local_to_world_point(vh_spec.position, vh_spec.diorama_yaw, topo_local)
+        let topo_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, vh_base_rot, topo_world),
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_topo_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            topo_model,
+            vh_fade,
+            vh_awaken,
+            vh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_topo_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            topo_model,
+            vh_fade * (0.25 + vh_awaken * 0.75),
+            vh_awaken,
+            vh_awaken_age,
+        )
+
+    // 1b. 3 Floating Study Plates (gouache backings + crisp PassThroughQuad faces within 95u)
+        let vh_quad_fade = 1.0 - std.f32.smoothstep(68.0, 95.0, vh_dist)
+        if vh_quad_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+            emit_study_plates_for_world(
+                false,
+                slots.vh_card_opaque,
+                slots.vh_card_additive,
+                sw,
+                vh_awaken,
+                vh_awaken_age,
+                vh_quad_fade,
+                time_sec,
+                reduced_motion,
+                mut plan,
+            )
+        }
+
+        // 1c. 20-Node Directed Municipal Graph static batches
+        let (vh_g_origin, vh_g_yaw) = compute_graph_group_frame(false, sw, time_sec, reduced_motion)
+        let vh_g_rot = math.Quat.from_axis_angle(math.Vec3.Y, vh_g_yaw)
+        let vh_g_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, vh_g_rot, vh_g_origin),
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_edges_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            vh_g_model,
+            (0.10 + vh_awaken * (sw[0u64] * 0.62 + sw[1u64] * 0.24 + sw[2u64] * 0.28)) * vh_fade,
+            vh_awaken,
+            vh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_nodes_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            vh_g_model,
+            vh_fade,
+            vh_awaken,
+            vh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_nodes_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            vh_g_model,
+            (0.22 + vh_awaken * 0.78) * vh_fade,
+            vh_awaken,
+            vh_awaken_age,
+        )
+
+        // 1d. Sculpted Painterly Bat Guide gliding hop-by-hop along the active citizen route
+        let bat_u = if shot_preset_id != 0u32 { 0.56 } else { std.f32.fract(0.12 + eff_t * 0.13) }
+        let (bat_local, bat_tan_local) = eval_valenhack_route_curve(route_id, bat_u)
+        let bat_bob_local = math.Vec3.new(
+            bat_local.x,
+            bat_local.y + 0.44 + std.f32.sin(eff_t * 7.5) * 0.08,
+            bat_local.z,
+        )
+        let bat_world = local_to_world_point(vh_g_origin, vh_g_yaw, bat_bob_local)
+        let bat_fwd_w = sg_local_to_world_dir(vh_g_yaw, bat_tan_local).normalize_or_zero()
+        let bat_quat = glider_look_at_quat(bat_world, bat_world.sub(bat_fwd_w), math.Vec3.Y)
+        let bat_scale = 0.72 + sw[2u64] * 0.36
+        let bat_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(math.Vec3.splat(bat_scale), bat_quat, bat_world),
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.vh_bat_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            bat_model,
+            af,
+            vh_awaken,
+            vh_awaken_age,
+        )
+
+        // 1e. Dynamic ValenHack strokes: active route glow + active node halos + 16 pulses + hover/Stage-2 rings
+        let col_vh_cream = hex_to_linear_rgb(0xFF_F6E8u32, 0.0)
+        let col_vh_orange = hex_to_linear_rgb(0xFF_7A45u32, 0.0)
+        let col_vh_vermilion = hex_to_linear_rgb(0xFF_5E3Au32, 0.0)
+
+        // Active route luminous calligraphy (40 strokes along selected route)
+        for s in 0u32..40u32 {
+            if dyn_cursor >= MAX_DYNAMIC_STROKES {
+                break
+            }
+            let u = (s.to_f32() + 0.5) / 40.0
+            let (pt_l, dir_l) = eval_valenhack_route_curve(route_id, u)
+            let pt_w = local_to_world_point(vh_g_origin, vh_g_yaw, pt_l)
+            let dir_w = sg_local_to_world_dir(vh_g_yaw, dir_l)
+            let col = if (s & 1u32) == 0u32 { col_vh_cream } else { col_vh_orange }
+            sg_write_dynamic_stroke(
+                mut dynamic_strokes,
+                dyn_cursor,
+                pt_w,
+                dir_w,
+                0.78,
+                math.Vec3.Y,
+                0.20,
+                col,
+                1.18 * route_boost * af,
+                std.f32.fract(s.to_f32() * 0.618034),
+                if (s & 1u32) == 0u32 { BRUSH_LINER } else { BRUSH_ROUND },
+                ribbon_gold_flags,
+                0.0,
+                0.22,
+                0.0,
+                mut dyn_min,
+                mut dyn_max,
+            )
+            dyn_cursor += 1u32
+        }
+
+        // 16 traveling light pulses along active shortest-path route
+        for b in 0u32..VALENHACK_PULSE_COUNT {
+            if dyn_cursor >= MAX_DYNAMIC_STROKES {
+                break
+            }
+            let u = std.f32.fract(b.to_f32() / VALENHACK_PULSE_COUNT.to_f32() + eff_t * 0.18)
+            let (pt_l, dir_l) = eval_valenhack_route_curve(route_id, u)
+            let pt_w = local_to_world_point(vh_g_origin, vh_g_yaw, pt_l)
+            let dir_w = sg_local_to_world_dir(vh_g_yaw, dir_l)
+            let pulse_len = (0.42 + af * 0.48 * route_boost) * (0.85 + 0.25 * std.f32.sin(eff_t * 5.0 + b.to_f32()))
+            let col = if b % 3u32 == 0u32 { col_vh_cream } else { col_vh_orange }
+            sg_write_dynamic_stroke(
+                mut dynamic_strokes,
+                dyn_cursor,
+                pt_w,
+                dir_w,
+                pulse_len,
+                math.Vec3.Y,
+                0.17,
+                col,
+                1.55 * af * route_boost,
+                std.f32.fract(b.to_f32() * 0.371),
+                if (b & 1u32) == 0u32 { BRUSH_LINER } else { BRUSH_DAB },
+                if b % 3u32 == 0u32 { ribbon_gold_flags } else { ribbon_std_flags },
+                0.0,
+                0.15,
+                0.0,
+                mut dyn_min,
+                mut dyn_max,
+            )
+            dyn_cursor += 1u32
+        }
+
+        // Active route node halo rings (6 dashes per node on selected route)
+        let (r_len, r_path) = valenhack_route_nodes(route_id)
+        for hi in 0u32..r_len {
+            let ni = r_path[hi.to_u64()]
+            let meta = valenhack_node_meta(ni)
+            let nw = local_to_world_point(vh_g_origin, vh_g_yaw, meta.pos)
+            sg_append_dynamic_halo_ring(
+                mut dynamic_strokes,
+                mut dyn_cursor,
+                nw,
+                meta.radius * 2.15,
+                6u32,
+                meta.radius * 0.34,
+                col_vh_orange,
+                1.05 * af,
+                if (hi & 1u32) == 0u32 { 0.32 } else { -0.32 },
+                hi.to_f32() * 0.5,
+                mut dyn_min,
+                mut dyn_max,
+            )
+        }
+
+        // Hovered / selected ValenHack node halo burst
+        let focus_vh_node: u32 = if state.hovered_target_id >= HOVER_TARGET_VH_NODE_BASE
+            && state.hovered_target_id < HOVER_TARGET_VH_NODE_BASE + VALENHACK_NODE_COUNT
+        {
+            state.hovered_target_id - HOVER_TARGET_VH_NODE_BASE
+        } else {
+            state.selected_vh_node
+        }
+        if focus_vh_node < VALENHACK_NODE_COUNT {
+            let fm = valenhack_node_meta(focus_vh_node)
+            let fw = local_to_world_point(vh_g_origin, vh_g_yaw, fm.pos)
+            sg_append_dynamic_halo_ring(
+                mut dynamic_strokes,
+                mut dyn_cursor,
+                fw,
+                fm.radius * 2.65,
+                10u32,
+                0.14,
+                col_vh_cream,
+                1.35 * vh_fade,
+                0.65,
+                0.2,
+                mut dyn_min,
+                mut dyn_max,
+            )
+        }
+
+        // Stage-2 (act == 1 & act == 2) Voice Harmonic Halo Rings (3 expanding rings)
+        let ring_focus = sw[1u64] * 0.68 + sw[2u64] * 0.96
+        if ring_focus > 0.05 {
+            for r in 0u32..3u32 {
+                let phase_u = std.f32.fract(eff_t * 0.55 + r.to_f32() * 0.33)
+                let ring_r = 0.64 * (0.55 + phase_u * 2.5)
+                let ring_c = if r == 0u32 {
+                    bat_world
+                } else {
+                    let hop_i: u32 = if r == 1u32 { r_len - 1u32 } else { r_len / 2u32 }
+                    let hn = valenhack_node_meta(r_path[hop_i.to_u64()])
+                    local_to_world_point(vh_g_origin, vh_g_yaw, hn.pos)
+                }
+                let ring_emit = (1.0 - phase_u) * 0.92 * ring_focus * af
+                if ring_emit > 0.04 {
+                    sg_append_dynamic_halo_ring(
+                        mut dynamic_strokes,
+                        mut dyn_cursor,
+                        ring_c,
+                        ring_r,
+                        8u32,
+                        0.11,
+                        col_vh_vermilion,
+                        ring_emit,
+                        0.45,
+                        r.to_f32() * 0.7,
+                        mut dyn_min,
+                        mut dyn_max,
+                    )
+                }
+            }
+        }
+
+        // 1f. Emit all 20 ValenHack camera-facing billboard PassThroughQuad node labels (within 95u)
+        if vh_quad_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+            for i in 0u32..VALENHACK_NODE_COUNT {
+                let meta = valenhack_node_meta(i)
+                let hop = valenhack_node_hop_on_route(route_id, i)
+                let on_route = hop != 0u32
+                let is_hovered = state.hovered_target_id == HOVER_TARGET_VH_NODE_BASE + i
+                    || state.selected_vh_node == i
+                let bob = std.f32.sin(eff_t * 1.15 + i.to_f32() * 0.67 + 0.4) * (if on_route { 0.04 } else { 0.06 })
+                let nw = local_to_world_point(vh_g_origin, vh_g_yaw, meta.pos)
+                let label_pos = math.Vec3.new(nw.x, nw.y + meta.radius + 0.74 + bob, nw.z)
+
+                let base_w: f32 = if on_route { 5.0 } else { 3.35 }
+                let h_scale: f32 = if is_hovered { 1.14 } else { 1.0 }
+                let quad_w = base_w * h_scale
+                let quad_h = quad_w / SG_LABEL_ASPECT
+
+                let bg_floor: f32 = if meta.tier_or_comm <= 1u32 {
+                    0.28 + 0.30 * sw[0u64]
+                } else {
+                    0.20 + 0.24 * sw[0u64]
+                }
+                let q_af = vh_awaken * vh_quad_fade
+                let target_op = if on_route {
+                    std.f32.min(1.0, (0.68 + route_boost * 0.32) * q_af)
+                } else if is_hovered {
+                    0.98 * q_af
+                } else {
+                    bg_floor * q_af
+                }
+
+                let (u0, v0, du, dv) = spatial_node_label_uv(i)
+                let packed_dv = if on_route || is_hovered { dv } else { inactive_label_dv_tint }
+                emit_pass_through_quad(
+                    mut plan,
+                    label_pos,
+                    cam_r,
+                    cam_u,
+                    quad_w,
+                    quad_h,
+                    std.f32.max(0.14 * vh_quad_fade, target_op),
+                    u0,
+                    v0,
+                    du,
+                    packed_dv,
+                )
+            }
+        }
+    }
+
+    // =========================================================================
+    // 2. DATAHELPER (sanctuary_id = 4)
+    // =========================================================================
+    let dh_spec = sanctuary_fan_spec(SANCTUARY_ID_DATAHELPER)
+    let dh_dist = camera_pos.sub(dh_spec.position).length()
+    let dh_fade = compute_spatial_graph_dist_fade(dh_dist)
+    let dh_awaken_raw = sanctuary_world.awaken[SANCTUARY_ID_DATAHELPER.to_u64()]
+    let dh_awaken = if shot_preset_id != 0u32 {
+        1.0
+    } else if dh_awaken_raw > 0.05 {
+        dh_awaken_raw
+    } else {
+        std.f32.max(0.72, dh_fade)
+    }
+    let dh_awaken_age = if shot_preset_id != 0u32 {
+        10.0
+    } else {
+        std.f32.max(4.0, sanctuary_world.awaken_age[SANCTUARY_ID_DATAHELPER.to_u64()])
+    }
+    let dh_base_rot = math.Quat.from_axis_angle(math.Vec3.Y, dh_spec.diorama_yaw)
+    let dh_base_model = mat4_to_cols_array(
+        math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, dh_base_rot, dh_spec.position),
+    )
+
+    // Distant horizon Halo beacon always reads cleanly across the forward -Z Sanctuary Fan
+    emit_sg_batch(
+        mut plan,
+        slots.dh_beacon_additive,
+        BLEND_ADDITIVE,
+        BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+        dh_base_model,
+        0.58 + 0.34 * dh_fade,
+        dh_awaken,
+        dh_awaken_age,
+    )
+
+    if dh_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+        let sw = state.dh_stage_w
+        let af = dh_awaken * dh_fade
+        let mode_id = editorial.selected_option[SANCTUARY_ID_DATAHELPER.to_u64()] & 3u32
+        let (active_layer, highlight_mask) = datahelper_mode_info(mode_id)
+
+        let kg_weight = sw[0u64] * 0.92 + sw[2u64] * 0.96
+            + sw[1u64] * (if active_layer == DH_LAYER_SQL { 0.28 } else { 1.0 })
+        let sql_weight = sw[0u64] * 0.84 + sw[2u64] * 0.96
+            + sw[1u64] * (if active_layer == DH_LAYER_KG { 0.28 } else { 1.0 })
+        let bridge_weight = sw[0u64] * 0.65 + sw[2u64] * 1.0
+            + sw[1u64] * (if active_layer == DH_LAYER_BOTH { 0.96 } else { 0.34 })
+
+        // 2a. Wave-sea brushstroke topography
+        let topo_local = math.Vec3.new(0.0, -6.8 - sw[1u64] * 0.3 - sw[2u64] * 0.55, -10.0)
+        let topo_world = local_to_world_point(dh_spec.position, dh_spec.diorama_yaw, topo_local)
+        let topo_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, dh_base_rot, topo_world),
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_topo_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            topo_model,
+            dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_topo_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            topo_model,
+            dh_fade * (0.25 + dh_awaken * 0.75),
+            dh_awaken,
+            dh_awaken_age,
+        )
+
+        // 2b. 3 Floating Multimodal Study Plates (PDF, XLS, WAV) within 95u
+        let dh_quad_fade = 1.0 - std.f32.smoothstep(68.0, 95.0, dh_dist)
+        if dh_quad_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+            emit_study_plates_for_world(
+                true,
+                slots.dh_card_opaque,
+                slots.dh_card_additive,
+                sw,
+                dh_awaken,
+                dh_awaken_age,
+                dh_quad_fade,
+                time_sec,
+                reduced_motion,
+                mut plan,
+            )
+        }
+
+        // 2c. 20-Node Dual-Layer Architecture static batches
+        let (dh_g_origin, dh_g_yaw) = compute_graph_group_frame(true, sw, time_sec, reduced_motion)
+        let dh_g_rot = math.Quat.from_axis_angle(math.Vec3.Y, dh_g_yaw)
+        let dh_g_model = mat4_to_cols_array(
+            math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, dh_g_rot, dh_g_origin),
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_community_halos_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            0.28 * kg_weight * af,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_sql_deck_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.28 + dh_awaken * 0.64 * sql_weight) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_sql_deck_grid_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.08 + dh_awaken * 0.46 * sql_weight) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_kg_edges_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.08 + dh_awaken * 0.56 * kg_weight) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_sql_edges_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.08 + dh_awaken * 0.58 * sql_weight) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_bridges_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.10 + dh_awaken * 0.68 * bridge_weight * (0.86 + 0.14 * std.f32.sin(eff_t * 2.6))) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_nodes_opaque,
+            BLEND_OPAQUE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+        emit_sg_batch(
+            mut plan,
+            slots.dh_nodes_additive,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP,
+            dh_g_model,
+            (0.22 + dh_awaken * 0.78) * dh_fade,
+            dh_awaken,
+            dh_awaken_age,
+        )
+
+        // 2d. Dynamic DataHelper strokes: 26 traveling packets + highlighted node halos + hover + convergence rings
+        let col_dh_cream = hex_to_linear_rgb(0xFF_F0DBu32, 0.0)
+        let col_dh_amber = hex_to_linear_rgb(0xFF_9454u32, 0.0)
+        let col_dh_cyan = hex_to_linear_rgb(0x68_BEE6u32, 0.0)
+
+        // 26 deterministic traveling packets (18 bridge + 8 intra-layer, routed by active mode)
+        let pkt_rng = SeededRng.new(42_026u32)
+        for i in 0u32..DATAHELPER_PACKET_COUNT {
+            let speed_r = next_f32(mut pkt_rng)
+            let offset_r = next_f32(mut pkt_rng)
+            if dyn_cursor >= MAX_DYNAMIC_STROKES {
+                break
+            }
+
+            let is_bridge = i < 18u32
+            let pt_l = math.Vec3.ZERO
+            let dir_l = math.Vec3.X
+            let vis_w: f32 = 1.0
+            let pkt_col = col_dh_amber
+
+            if is_bridge {
+                let br_idx = i % DATAHELPER_BRIDGE_COUNT
+                let (bu, bv) = datahelper_bridge_pair(br_idx)
+                let br_hot = ((highlight_mask & (1u32 << bu)) != 0u32) || ((highlight_mask & (1u32 << bv)) != 0u32)
+                let speed = 0.22 + speed_r * 0.22
+                let u_raw = std.f32.fract(offset_r + eff_t * speed)
+                let rev = (i & 1u32) == 1u32
+                let u = if rev { 1.0 - u_raw } else { u_raw }
+                let (p, d) = eval_dh_bridge_curve(br_idx, u)
+                pt_l = p
+                dir_l = if rev { d.neg() } else { d }
+                vis_w = bridge_weight * (if br_hot { 1.15 } else { 0.48 })
+                pkt_col = if i % 3u32 == 0u32 { col_dh_cream } else { col_dh_amber }
+            } else {
+                let is_kg_edge = (i & 1u32) == 0u32
+                let (eu, ev) = if is_kg_edge {
+                    datahelper_kg_edge_pair(i % DATAHELPER_KG_EDGE_COUNT)
+                } else {
+                    datahelper_sql_edge_pair(i % DATAHELPER_SQL_EDGE_COUNT)
+                }
+                let nu = datahelper_node_meta(eu)
+                let nv = datahelper_node_meta(ev)
+                let mid = nu.pos.add(nv.pos).scale(0.5)
+                let ctrl = math.Vec3.new(mid.x, mid.y + (if is_kg_edge { 0.35 } else { 0.08 }), mid.z)
+                let speed = 0.26 + speed_r * 0.24
+                let u = std.f32.fract(offset_r + eff_t * speed)
+                let (p, d) = eval_quad_bezier(nu.pos, ctrl, nv.pos, u)
+                pt_l = p
+                dir_l = d
+                let edge_hot = ((highlight_mask & (1u32 << eu)) != 0u32) || ((highlight_mask & (1u32 << ev)) != 0u32)
+                vis_w = (if is_kg_edge { kg_weight } else { sql_weight }) * (if edge_hot { 1.15 } else { 0.50 })
+                pkt_col = if is_kg_edge { col_dh_cream } else { col_dh_amber }
+            }
+
+            let pt_w = local_to_world_point(dh_g_origin, dh_g_yaw, pt_l)
+            let dir_w = sg_local_to_world_dir(dh_g_yaw, dir_l)
+            let pkt_len = (0.34 + af * 0.44 * vis_w) * (0.85 + 0.25 * std.f32.sin(eff_t * 4.5 + i.to_f32()))
+            sg_write_dynamic_stroke(
+                mut dynamic_strokes,
+                dyn_cursor,
+                pt_w,
+                dir_w,
+                pkt_len,
+                math.Vec3.Y,
+                0.15,
+                pkt_col,
+                1.48 * af * std.f32.clamp(vis_w, 0.2, 1.25),
+                std.f32.fract(i.to_f32() * 0.618034),
+                if (i & 1u32) == 0u32 { BRUSH_LINER } else { BRUSH_DAB },
+                if i % 3u32 == 0u32 { ribbon_gold_flags } else { ribbon_std_flags },
+                0.0,
+                0.12,
+                0.0,
+                mut dyn_min,
+                mut dyn_max,
+            )
+            dyn_cursor += 1u32
+        }
+
+        // Highlighted mode node halo rings (6 dashes per active node in current retrieval mode)
+        for ni in 0u32..DATAHELPER_NODE_COUNT {
+            if (highlight_mask & (1u32 << ni)) == 0u32 {
+                continue
+            }
+            let meta = datahelper_node_meta(ni)
+            let nw = local_to_world_point(dh_g_origin, dh_g_yaw, meta.pos)
+            let ring_col = if meta.is_sql != 0u32 {
+                col_dh_amber
+            } else {
+                hex_to_linear_rgb(datahelper_community_hex(meta.tier_or_comm), 0.0)
+            }
+            sg_append_dynamic_halo_ring(
+                mut dynamic_strokes,
+                mut dyn_cursor,
+                nw,
+                meta.radius * 2.1,
+                6u32,
+                meta.radius * 0.34,
+                ring_col,
+                1.05 * af,
+                if (ni & 1u32) == 0u32 { 0.28 } else { -0.28 },
+                ni.to_f32() * 0.4,
+                mut dyn_min,
+                mut dyn_max,
+            )
+        }
+
+        // Hovered / selected DataHelper node halo burst
+        let focus_dh_node: u32 = if state.hovered_target_id >= HOVER_TARGET_DH_NODE_BASE
+            && state.hovered_target_id < HOVER_TARGET_VH_NODE_BASE
+        {
+            state.hovered_target_id - HOVER_TARGET_DH_NODE_BASE
+        } else {
+            state.selected_dh_node
+        }
+        if focus_dh_node < DATAHELPER_NODE_COUNT {
+            let fm = datahelper_node_meta(focus_dh_node)
+            let fw = local_to_world_point(dh_g_origin, dh_g_yaw, fm.pos)
+            sg_append_dynamic_halo_ring(
+                mut dynamic_strokes,
+                mut dyn_cursor,
+                fw,
+                fm.radius * 2.65,
+                10u32,
+                0.14,
+                col_dh_cream,
+                1.35 * dh_fade,
+                -0.62,
+                0.3,
+                mut dyn_min,
+                mut dyn_max,
+            )
+        }
+
+        // Stage-2 (act == 1 & act == 2) Hybrid Router Convergence Halo Rings at kg-router (11) & sql-verified (19)
+        let conv_focus = sw[1u64] * 0.65 + sw[2u64] * 0.96
+        if conv_focus > 0.05 {
+            let targets: [u32; 2] = [11u32, 19u32]
+            for r in 0u32..2u32 {
+                let phase_u = std.f32.fract(eff_t * 0.48 + r.to_f32() * 0.45)
+                let ring_r = 0.62 * (0.6 + phase_u * 2.3)
+                let tm = datahelper_node_meta(targets[r.to_u64()])
+                let tw = local_to_world_point(dh_g_origin, dh_g_yaw, tm.pos)
+                let ring_emit = (1.0 - phase_u) * 0.88 * conv_focus * af
+                if ring_emit > 0.04 {
+                    sg_append_dynamic_halo_ring(
+                        mut dynamic_strokes,
+                        mut dyn_cursor,
+                        tw,
+                        ring_r,
+                        10u32,
+                        0.11,
+                        col_dh_cyan,
+                        ring_emit,
+                        0.48,
+                        r.to_f32() * 0.9,
+                        mut dyn_min,
+                        mut dyn_max,
+                    )
+                }
+            }
+        }
+
+        // 2e. Emit all 20 DataHelper camera-facing billboard PassThroughQuad node labels (within 95u)
+        if dh_quad_fade > SPATIAL_GRAPH_FADE_CULL_EPS {
+            for i in 0u32..DATAHELPER_NODE_COUNT {
+                let meta = datahelper_node_meta(i)
+                let is_hl = (highlight_mask & (1u32 << i)) != 0u32
+                let is_hovered = state.hovered_target_id == HOVER_TARGET_DH_NODE_BASE + i
+                    || state.selected_dh_node == i
+                let layer_vis = if meta.is_sql != 0u32 { sql_weight } else { kg_weight }
+                let bob_amp: f32 = if meta.is_sql != 0u32 { 0.025 } else { 0.06 }
+                let bob_freq: f32 = if meta.is_sql != 0u32 { 1.4 } else { 1.1 }
+                let bob = std.f32.sin(eff_t * bob_freq + i.to_f32() * 0.71 + 0.3) * bob_amp
+                let nw = local_to_world_point(dh_g_origin, dh_g_yaw, meta.pos)
+                let label_pos = math.Vec3.new(nw.x, nw.y + meta.radius + 0.74 + bob, nw.z)
+
+                let base_w: f32 = if is_hl { 4.6 } else { 3.2 }
+                let h_scale: f32 = if is_hovered { 1.14 } else { 1.0 }
+                let quad_w = base_w * h_scale
+                let quad_h = quad_w / SG_LABEL_ASPECT
+
+                let bg_floor: f32 = if meta.tier_or_comm == DH_COMM_CORE {
+                    0.38
+                } else {
+                    0.22 + 0.20 * sw[0u64]
+                }
+                let q_af = dh_awaken * dh_quad_fade
+                let target_op = if is_hl {
+                    std.f32.min(1.0, (0.68 + 0.32 * layer_vis) * q_af)
+                } else if is_hovered {
+                    0.98 * q_af
+                } else {
+                    bg_floor * std.f32.max(0.45, layer_vis) * q_af
+                }
+
+                let (u0, v0, du, dv) = spatial_node_label_uv(VALENHACK_NODE_COUNT + i)
+                let packed_dv = if is_hl || is_hovered { dv } else { inactive_label_dv_tint }
+                emit_pass_through_quad(
+                    mut plan,
+                    label_pos,
+                    cam_r,
+                    cam_u,
+                    quad_w,
+                    quad_h,
+                    std.f32.max(0.14 * dh_quad_fade, target_op),
+                    u0,
+                    v0,
+                    du,
+                    packed_dv,
+                )
+            }
+        }
+    }
+
+    // 3. Emit single additive dynamic DrawBatch starting at fixed offset 180 (0 steady-state VAO churn)
+    let dyn_written = dyn_cursor - SPATIAL_GRAPHS_DYNAMIC_OFFSET
+    state.last_dynamic_count = dyn_written
+    if dyn_written > 0u32 && plan.batch_count < MAX_DRAW_BATCHES {
+        let bs_center = dyn_min.add(dyn_max).scale(0.5)
+        let bs_radius = dyn_max.sub(bs_center).length() + 4.5
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: SPATIAL_GRAPHS_DYNAMIC_OFFSET,
+            stroke_count: dyn_written,
+            blend_mode: BLEND_ADDITIVE,
+            flags: BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP | BATCH_FLAG_DYNAMIC_SLICE,
+            model_matrix: mat4_to_cols_array(math.Mat4.IDENTITY),
+            opacity: 1.0,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: [bs_center.x, bs_center.y, bs_center.z, bs_radius],
+        }
+        plan.batch_count += 1u32
+
+        if dyn_cursor > plan.dynamic_stroke_count {
+            plan.dynamic_stroke_count = if dyn_cursor > MAX_DYNAMIC_STROKES {
+                MAX_DYNAMIC_STROKES
+            } else {
+                dyn_cursor
+            }
+        }
+    }
+}

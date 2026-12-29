@@ -214,7 +214,7 @@ test "ignition_init configures High, Balanced, and Low manifests, initial_style_
     let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 0u16)
     let lod_verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), 0.0)
     let lod_indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 0u16)
-    let strokes = Vec.filled<f32>(36_000u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let strokes = Vec.filled<f32>(64_000u64 * STROKE_FLOATS.to_u64(), 0.0)
     let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
 
     // 1. Balanced tier with initial_style_id = WATERCOLOUR (3)

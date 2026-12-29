@@ -115,7 +115,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     let indices = Vec.filled<u16>(STRIP_INDEX_COUNT.to_u64(), 0u16)
     let lod_verts = Vec.filled<f32>(STRIP_LOD_VERTICES_FLOAT_LEN.to_u64(), 0.0)
     let lod_indices = Vec.filled<u16>(STRIP_LOD_INDEX_COUNT.to_u64(), 0u16)
-    let strokes = Vec.filled<f32>(36_000u64 * STROKE_FLOATS.to_u64(), 0.0)
+    let strokes = Vec.filled<f32>(64_000u64 * STROKE_FLOATS.to_u64(), 0.0)
     let dyn_strokes = Vec.filled<f32>(MAX_DYNAMIC_STROKE_FLOATS.to_u64(), 0.0)
 
     let ptrs = BufferPointers {
@@ -165,7 +165,7 @@ test "ignition_init builds v2 Entry Portal Universe and ignition_frame runs reve
     assert manifest.dynamic_strokes_ptr == 0x9000u32
     assert manifest.max_dynamic_strokes == MAX_DYNAMIC_STROKES
     assert manifest.stroke_stride_bytes == STROKE_STRIDE_BYTES
-    assert manifest.registered_batch_count == 31u32
+    assert manifest.registered_batch_count == 53u32
     assert manifest.quality_tier == QUALITY_TIER_HIGH
     assert manifest.total_stroke_count > 24_000u32
     assert manifest.total_stroke_count <= MAX_STROKES

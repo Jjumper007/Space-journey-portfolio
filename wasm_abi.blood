@@ -12,7 +12,7 @@ namespace painted_ignition
 // - Strictly zero JS imports and @budget(max_heap_allocs: 0) on ignition_frame.
 
 priv const CORRIDOR_OPACITY_CULL_EPS: f32 = 0.005
-priv const REGISTERED_BATCH_COUNT: u32 = 31u32
+priv const REGISTERED_BATCH_COUNT: u32 = 53u32
 
 @repr(C) @derive(Copy)
 pub struct EngineState {
@@ -24,7 +24,8 @@ pub struct EngineState {
     pub glider_slots: GliderBatchSlots = GliderBatchSlots {}
     pub cushion_slots: SilhouetteCushionSlots = SilhouetteCushionSlots {}
     pub robot_ripple_slots: CompanionRobotRippleSlots = CompanionRobotRippleSlots {}
-    pub static_slice_firsts: [u32; 32] = [0u32; 32]
+    pub spatial_graphs_slots: SpatialGraphsSlots = SpatialGraphsSlots {}
+    pub static_slice_firsts: [u32; 64] = [0u32; 64]
     pub registered_batch_count: u32 = 0u32
     pub total_stroke_count: u32 = 0u32
     pub frame_index: u32 = 0u32
@@ -47,6 +48,7 @@ pub struct EngineState {
     pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
     pub companion_robot: CompanionRobotState = CompanionRobotState {}
     pub aya_arbiter: AyaArbiterState = AyaArbiterState.new()
+    pub spatial_graphs: SpatialGraphsState = SpatialGraphsState.new()
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
@@ -79,7 +81,8 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.glider_slots = GliderBatchSlots {}
     engine.cushion_slots = SilhouetteCushionSlots {}
     engine.robot_ripple_slots = CompanionRobotRippleSlots {}
-    engine.static_slice_firsts = [0u32; 32]
+    engine.spatial_graphs_slots = SpatialGraphsSlots {}
+    engine.static_slice_firsts = [0u32; 64]
     engine.registered_batch_count = 0u32
     engine.total_stroke_count = 0u32
     engine.frame_index = 0u32
@@ -99,6 +102,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.sanctuary_world = SanctuaryWorldState {}
     engine.companion_robot = CompanionRobotState.neutral()
     engine.aya_arbiter = AyaArbiterState.new()
+    engine.spatial_graphs = SpatialGraphsState.new()
     init_one_thread_curve(mut engine.one_thread)
     init_portfolio_story(engine.one_thread, mut engine.story)
     init_glider_runtime(mut engine.glider)
@@ -262,7 +266,7 @@ pub fn ignition_build_thread_ribbon(
 
 @export("ignition_registered_slice_first")
 pub fn ignition_registered_slice_first(engine: EngineState, slice_idx: u32) -> u32 {
-    if slice_idx >= engine.registered_batch_count || slice_idx >= 32u32 {
+    if slice_idx >= engine.registered_batch_count || slice_idx >= 64u32 {
         return 0u32
     }
     engine.static_slice_firsts[slice_idx.to_u64()]
@@ -363,8 +367,9 @@ pub fn ignition_init(
     let (glider_slots, c6) = pack_glider_into_slab(mut strokes, c5)
     let (cushion_slots, c7) = pack_silhouette_cushions_into_slab(mut strokes, c6)
     let (robot_ripple_slots, c8) = pack_companion_robot_ripples_into_slab(mut strokes, c7)
+    let (spatial_graphs_slots, c9) = pack_spatial_graphs_into_slab(quality_tier, mut strokes, c8)
 
-    if c8.to_u64() > capacity_strokes || c8 > MAX_STROKES || c8 <= c7 {
+    if c9.to_u64() > capacity_strokes || c9 > MAX_STROKES || c9 <= c8 {
         zero_manifest_error(mut manifest)
         return 0u32
     }
@@ -377,6 +382,7 @@ pub fn ignition_init(
     engine.glider_slots = glider_slots
     engine.cushion_slots = cushion_slots
     engine.robot_ripple_slots = robot_ripple_slots
+    engine.spatial_graphs_slots = spatial_graphs_slots
 
     engine.static_slice_firsts[0u64] = sky_slots.exterior_solid.first_stroke
     engine.static_slice_firsts[1u64] = sky_slots.exterior_additive.first_stroke
@@ -405,9 +411,14 @@ pub fn ignition_init(
     }
     engine.static_slice_firsts[29u64] = robot_ripple_slots.robot_under_ripple.first_stroke
     engine.static_slice_firsts[30u64] = robot_ripple_slots.python_pool_ripple.first_stroke
+    register_spatial_graph_slice_firsts(
+        spatial_graphs_slots,
+        mut engine.static_slice_firsts,
+        31u64,
+    )
 
     engine.registered_batch_count = REGISTERED_BATCH_COUNT
-    engine.total_stroke_count = c8
+    engine.total_stroke_count = c9
     engine.quality_tier = quality_tier
     engine.initial_style_id = initial_style_id
     engine.paint_style = PaintStyleRuntime.with_style(initial_style_id)
@@ -550,6 +561,16 @@ priv fn step_frame(
         )
     }
 
+    let graph_hovered_target = step_spatial_graphs_pointer_interaction(
+        mut engine.spatial_graphs,
+        pose,
+        flight_frame.camera_right,
+        input,
+        time_sec,
+        reduced_motion,
+        mut engine.editorial,
+    )
+
     let (robot_hit_center, robot_hit_radius) = compute_companion_robot_hitbox(
         engine.companion_robot,
         py_desc,
@@ -571,6 +592,7 @@ priv fn step_frame(
         robot_hit_radius,
     )
     if aya_hovered_target == 0u32
+        && graph_hovered_target == 0u32
         && input.action_code == ACTION_POINTER_CLICK_3D
         && pick.target_id != HOVER_TARGET_NONE
     {
@@ -585,6 +607,8 @@ priv fn step_frame(
     }
     let resolved_hovered_target: u32 = if aya_hovered_target != 0u32 {
         aya_hovered_target
+    } else if graph_hovered_target != 0u32 {
+        graph_hovered_target
     } else {
         pick.target_id
     }
@@ -786,6 +810,25 @@ priv fn step_frame(
             input,
             time_sec,
             dt_sec,
+            mut dynamic_strokes,
+            mut plan,
+        )
+
+        step_and_emit_spatial_graphs(
+            mut engine.spatial_graphs,
+            engine.spatial_graphs_slots,
+            engine.sanctuary_world,
+            engine.editorial,
+            pose.position,
+            flight_frame.camera_right,
+            pose.up,
+            pose.threshold.aperture_world_radius,
+            flight_frame.active_sanctuary_id,
+            flight_frame.active_act,
+            time_sec,
+            dt_sec,
+            reduced_motion,
+            input.shot_preset_id,
             mut dynamic_strokes,
             mut plan,
         )
