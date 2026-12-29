@@ -1,10 +1,14 @@
 namespace painted_ignition
 
-// Shared zero-copy @repr(C) WebAssembly linear-memory ABI contract between Blood and web/host.js.
+// Shared zero-copy @repr(C) WebAssembly linear-memory ABI contract (v2) between Blood and web/host.js.
 // Every field uses 4-byte scalar/array types (u32 / f32) so byte offsets are identical on x86_64 and wasm32.
 
 pub const ABI_MAGIC: u32 = 0x5049_474Eu32 // "PIGN"
-pub const ABI_VERSION: u32 = 1u32
+pub const ABI_VERSION: u32 = 2u32
+
+pub const QUALITY_TIER_HIGH: u32 = 0u32
+pub const QUALITY_TIER_BALANCED: u32 = 1u32
+pub const QUALITY_TIER_LOW: u32 = 2u32
 
 pub const ATLAS_COLS: u32 = 4u32
 pub const ATLAS_ROWS: u32 = 4u32
@@ -14,10 +18,25 @@ pub const ATLAS_WIDTH: u32 = 2048u32
 pub const ATLAS_HEIGHT: u32 = 1024u32
 pub const ATLAS_BYTE_LEN: u32 = 8_388_608u32 // 2048 * 1024 * 4
 
+pub const ATLAS_LOW_TIP_WIDTH: u32 = 256u32
+pub const ATLAS_LOW_TIP_HEIGHT: u32 = 128u32
+pub const ATLAS_LOW_WIDTH: u32 = 1024u32
+pub const ATLAS_LOW_HEIGHT: u32 = 512u32
+pub const ATLAS_LOW_BYTE_LEN: u32 = 2_097_152u32 // 1024 * 512 * 4
+
+pub const GRAD_WIDTH: u32 = 1024u32
+pub const GRAD_HEIGHT: u32 = 512u32
+pub const GRAD_BYTE_LEN: u32 = 1_048_576u32 // 1024 * 512 * 2 (RG8)
+
+pub const GRAD_LOW_WIDTH: u32 = 512u32
+pub const GRAD_LOW_HEIGHT: u32 = 256u32
+pub const GRAD_LOW_BYTE_LEN: u32 = 262_144u32 // 512 * 256 * 2 (RG8)
+
 pub const WEAVE_WIDTH: u32 = 512u32
 pub const WEAVE_HEIGHT: u32 = 512u32
 pub const WEAVE_BYTE_LEN: u32 = 1_048_576u32 // 512 * 512 * 4
 
+// Foreground curved brushstroke strip mesh: 6x2 (21 verts, 24 tris = 72 u16 indices)
 pub const STRIP_SEGS_U: u32 = 6u32
 pub const STRIP_SEGS_V: u32 = 2u32
 pub const STRIP_VERTEX_COUNT: u32 = 21u32
@@ -26,12 +45,26 @@ pub const STRIP_VERTEX_STRIDE_BYTES: u32 = 20u32
 pub const STRIP_VERTICES_FLOAT_LEN: u32 = 105u32
 pub const STRIP_INDEX_COUNT: u32 = 72u32
 
+// Distant / sky LOD brushstroke strip mesh: 2x1 (6 verts, 4 tris = 12 u16 indices)
+pub const STRIP_LOD_SEGS_U: u32 = 2u32
+pub const STRIP_LOD_SEGS_V: u32 = 1u32
+pub const STRIP_LOD_VERTEX_COUNT: u32 = 6u32
+pub const STRIP_LOD_VERTICES_FLOAT_LEN: u32 = 30u32
+pub const STRIP_LOD_INDEX_COUNT: u32 = 12u32
+
 pub const STROKE_FLOATS: u32 = 31u32
 pub const STROKE_STRIDE_BYTES: u32 = 124u32
-pub const MAX_STROKES: u32 = 36_000u32
-pub const MAX_STROKE_FLOATS: u32 = 1_116_000u32 // MAX_STROKES * 31
+pub const MAX_STROKES: u32 = 96_000u32
+pub const MAX_STROKE_FLOATS: u32 = 2_976_000u32 // MAX_STROKES * 31
 
-pub const MAX_DRAW_BATCHES: u32 = 24u32
+pub const MAX_DYNAMIC_STROKES: u32 = 512u32
+pub const MAX_DYNAMIC_STROKE_FLOATS: u32 = 15_872u32 // MAX_DYNAMIC_STROKES * 31
+pub const MAX_DYNAMIC_STROKE_BYTES: u32 = 63_488u32 // MAX_DYNAMIC_STROKES * 124
+
+pub const MAX_PASS_THROUGH_QUADS: u32 = 192u32
+pub const MAX_DRAW_BATCHES: u32 = 160u32
+pub const MAX_SANCTUARIES: u32 = 7u32
+pub const MAX_SANCTUARY_LAYERS: u32 = 16u32
 
 pub const BLEND_OPAQUE: u32 = 0u32
 pub const BLEND_TRANSLUCENT: u32 = 1u32
@@ -40,6 +73,10 @@ pub const BLEND_ADDITIVE: u32 = 2u32
 pub const BATCH_FLAG_DEPTH_TEST: u32 = 1u32
 pub const BATCH_FLAG_DEPTH_WRITE: u32 = 2u32
 pub const BATCH_FLAG_PORTAL_CLIP: u32 = 4u32
+pub const BATCH_FLAG_STRIP_2X1: u32 = 8u32
+pub const BATCH_FLAG_OPAQUE_SKY_BASE: u32 = 16u32
+pub const BATCH_FLAG_DYNAMIC_SLICE: u32 = 32u32
+pub const BATCH_FLAG_STREAMED_SANCTUARY: u32 = 64u32
 
 pub const KEY_ACTION_NONE: u32 = 0u32
 pub const KEY_ACTION_NEXT_STYLE: u32 = 1u32
@@ -55,43 +92,73 @@ pub const GUARD_REDUCED_MOTION: u32 = 2u32
 pub const NAV_PHASE_ENTRY_CORRIDOR: u32 = 0u32
 pub const NAV_PHASE_OPEN_EXPLORATION: u32 = 1u32
 
+// 12 u32 words = 48 bytes
 @repr(C) @derive(Copy)
 pub struct BufferPointers {
     pub atlas_ptr: u32 = 0u32
+    pub grad_ptr: u32 = 0u32
     pub weave_ptr: u32 = 0u32
     pub strip_verts_ptr: u32 = 0u32
     pub strip_indices_ptr: u32 = 0u32
+    pub strip_lod_verts_ptr: u32 = 0u32
+    pub strip_lod_indices_ptr: u32 = 0u32
     pub strokes_ptr: u32 = 0u32
+    pub dynamic_strokes_ptr: u32 = 0u32
+    pub quality_tier: u32 = QUALITY_TIER_HIGH
+    pub initial_style_id: u32 = 0u32
+    pub reserved0: u32 = 0u32
 }
 
-// 20 u32 words = 80 bytes
+// 32 u32 words = 128 bytes
 @repr(C) @derive(Copy)
 pub struct InitManifest {
+    // words 0..1
     pub magic: u32 = ABI_MAGIC
     pub version: u32 = ABI_VERSION
+    // words 2..5
     pub atlas_ptr: u32 = 0u32
     pub atlas_width: u32 = ATLAS_WIDTH
     pub atlas_height: u32 = ATLAS_HEIGHT
     pub atlas_byte_len: u32 = ATLAS_BYTE_LEN
+    // words 6..9
+    pub grad_ptr: u32 = 0u32
+    pub grad_width: u32 = GRAD_WIDTH
+    pub grad_height: u32 = GRAD_HEIGHT
+    pub grad_byte_len: u32 = GRAD_BYTE_LEN
+    // words 10..13
     pub weave_ptr: u32 = 0u32
     pub weave_width: u32 = WEAVE_WIDTH
     pub weave_height: u32 = WEAVE_HEIGHT
     pub weave_byte_len: u32 = WEAVE_BYTE_LEN
+    // words 14..18
     pub strip_verts_ptr: u32 = 0u32
     pub strip_vertex_count: u32 = STRIP_VERTEX_COUNT
     pub strip_vertex_stride_bytes: u32 = STRIP_VERTEX_STRIDE_BYTES
     pub strip_indices_ptr: u32 = 0u32
     pub strip_index_count: u32 = STRIP_INDEX_COUNT
+    // words 19..22
+    pub strip_lod_verts_ptr: u32 = 0u32
+    pub strip_lod_vertex_count: u32 = STRIP_LOD_VERTEX_COUNT
+    pub strip_lod_indices_ptr: u32 = 0u32
+    pub strip_lod_index_count: u32 = STRIP_LOD_INDEX_COUNT
+    // words 23..25
     pub strokes_ptr: u32 = 0u32
     pub total_stroke_count: u32 = 0u32
     pub stroke_stride_bytes: u32 = STROKE_STRIDE_BYTES
+    // words 26..27
+    pub dynamic_strokes_ptr: u32 = 0u32
+    pub max_dynamic_strokes: u32 = MAX_DYNAMIC_STROKES
+    // words 28..31
     pub registered_batch_count: u32 = 0u32
+    pub quality_tier: u32 = QUALITY_TIER_HIGH
+    pub initial_style_id: u32 = 0u32
     pub reserved0: u32 = 0u32
 }
 
-// 16 4-byte words = 64 bytes
+// 20 4-byte words = 80 bytes
 @repr(C) @derive(Copy)
 pub struct FrameInput {
+    // words 0..9
     pub time_sec: f32 = 0.0
     pub dt_sec: f32 = 0.0166667
     pub viewport_width: f32 = 1280.0
@@ -102,10 +169,15 @@ pub struct FrameInput {
     pub pointer_ndc_y: f32 = 0.0
     pub drag_delta_x: f32 = 0.0
     pub drag_delta_y: f32 = 0.0
+    // words 10..19
     pub pointer_active: u32 = 0u32
     pub is_dragging: u32 = 0u32
     pub guard_flags: u32 = 0u32
     pub key_action: u32 = KEY_ACTION_NONE
+    pub quality_tier: u32 = QUALITY_TIER_HIGH
+    pub action_code: u32 = 0u32
+    pub action_arg: u32 = 0u32
+    pub shot_preset_id: u32 = 0u32
     pub reserved0: u32 = 0u32
     pub reserved1: u32 = 0u32
 }
@@ -134,7 +206,45 @@ pub struct DrawBatch {
     pub bounding_sphere: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
 }
 
-// Header = 184 words (736 bytes), batches = 24 * 32 = 768 words (3072 bytes), total = 952 words (3808 bytes)
+// 16 4-byte words = 64 bytes
+@repr(C) @derive(Copy)
+pub struct PassThroughQuad {
+    pub center_width: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub right_height: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    pub up_opacity: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+    pub uv_rect_flags: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+}
+
+// 12 4-byte words = 48 bytes
+@repr(C) @derive(Copy)
+pub struct SanctuaryLayerDesc {
+    pub first_stroke: u32 = 0u32
+    pub stroke_count: u32 = 0u32
+    pub blend_mode: u32 = BLEND_OPAQUE
+    pub flags: u32 = 3u32
+    pub layer_role: u32 = 0u32
+    pub reserved0: u32 = 0u32
+    pub reserved1: u32 = 0u32
+    pub reserved2: u32 = 0u32
+    pub bounding_sphere: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+// 264 4-byte words = 1056 bytes
+@repr(C) @derive(Copy)
+pub struct SanctuaryDesc {
+    pub sanctuary_id: u32 = 0u32
+    pub layer_count: u32 = 0u32
+    pub total_strokes: u32 = 0u32
+    pub reserved0: u32 = 0u32
+    pub group_offset: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub pivots: [f32; 64] = [0.0; 64]
+    pub layers: [SanctuaryLayerDesc; 16] = [SanctuaryLayerDesc {}; 16]
+}
+
+// Header = 224 words (896 bytes),
+// batches = 160 * 32 = 5120 words (20,480 bytes),
+// pass_through_quads = 192 * 16 = 3072 words (12,288 bytes),
+// total = 8416 words (33,664 bytes).
 @repr(C) @derive(Copy)
 pub struct FramePlan {
     // words 0..15
@@ -194,13 +304,33 @@ pub struct FramePlan {
     pub post_fx: [f32; 8] = [0.0, 0.72, 0.0, 0.5, 0.5, 0.0, 1.0, 0.62]
     // words 176..179: [ray_color_b, clear_r, clear_g, clear_b]
     pub post_fx_extra: [f32; 4] = [0.34, 0.0, 0.0, 0.0]
-    // words 180..183
+    // words 180..195: v2 frame control & editorial/audio/tier metadata
     pub batch_count: u32 = 0u32
     pub active_style_id: u32 = 0u32
     pub navigation_phase: u32 = NAV_PHASE_ENTRY_CORRIDOR
-    pub reserved_hdr: u32 = 0u32
-    // words 184..951
-    pub batches: [DrawBatch; 24] = [DrawBatch {}; 24]
+    pub dynamic_stroke_count: u32 = 0u32
+    pub pass_through_quad_count: u32 = 0u32
+    pub active_sanctuary_index: u32 = 0u32
+    pub active_act: u32 = 0u32
+    pub clean_canvas_active: u32 = 0u32
+    pub hovered_target_id: u32 = 0u32
+    pub active_case_or_mode: u32 = 0u32
+    pub shot_ready: u32 = 0u32
+    pub audio_flags: u32 = 0u32
+    pub timeline_progress: f32 = 0.0
+    pub intro_dismiss_progress: f32 = 0.0
+    pub quality_tier: u32 = QUALITY_TIER_HIGH
+    pub ray_step_count: u32 = 16u32
+    // words 196..203: continuous procedural WebAudio envelopes
+    pub audio_envelopes: [f32; 8] = [0.0; 8]
+    // words 204..219: One Thread luminous filament ribbon shader uniforms
+    pub thread_uniforms: [f32; 16] = [0.0; 16]
+    // words 220..223: reserved header words
+    pub reserved_hdr: [u32; 4] = [0u32; 4]
+    // words 224..5343: ordered DrawBatch commands
+    pub batches: [DrawBatch; 160] = [DrawBatch {}; 160]
+    // words 5344..8415: crisp gAux.b = -1.0 pass-through 3D typography quads
+    pub pass_through_quads: [PassThroughQuad; 192] = [PassThroughQuad {}; 192]
 }
 
 pub fn mat4_to_cols_array(m: math.Mat4) -> [f32; 16] {

@@ -1022,14 +1022,19 @@ pub fn write_sky_and_celestial_batches(
     mut plan: FramePlan,
 ) {
     let state = compute_sky_threshold_state(camera_pos.z, aperture_world_radius)
-    let sky_flags = BATCH_FLAG_DEPTH_TEST
+    let sky_flags = BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_STRIP_2X1
 
     if state.inner_visible {
+        let inner_solid_flags = if !state.inner_clipped {
+            sky_flags | BATCH_FLAG_OPAQUE_SKY_BASE
+        } else {
+            sky_flags
+        }
         push_batch(
             mut plan,
             slots.inner_solid,
             BLEND_OPAQUE,
-            sky_flags,
+            inner_solid_flags,
             state.inner_opacity,
             2.0,
             0.24,
@@ -1082,7 +1087,7 @@ pub fn write_sky_and_celestial_batches(
             mut plan,
             slots.corridor_wisps_additive,
             BLEND_ADDITIVE,
-            sky_flags,
+            BATCH_FLAG_DEPTH_TEST,
             state.corridor_wisps_opacity,
             0.0,
             0.0,

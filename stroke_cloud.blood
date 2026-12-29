@@ -110,6 +110,54 @@ pub fn generate_stroke_strip_mesh_into(mut out_verts: [f32], mut out_indices: [u
     }
 }
 
+/// Generates the low-subdivision 2x1 LOD brushstroke strip mesh into caller-provided buffers:
+/// 3 columns (u in {0.0, 0.5, 1.0}) x 2 rows (v_uv in {0.0, 1.0}, v = v_uv - 0.5)
+/// = 6 vertices (30 interleaved f32: [pos_x, pos_y, 0.0, uv_u, uv_v]) and 12 u16 triangle indices (4 tris).
+pub fn generate_stroke_strip_lod_mesh_into(mut out_verts: [f32], mut out_indices: [u16]) {
+    let segs_u: u32 = STRIP_LOD_SEGS_U
+    let segs_v: u32 = STRIP_LOD_SEGS_V
+    let cols: u32 = segs_u + 1u32
+    let rows: u32 = segs_v + 1u32
+    if out_verts.len() < STRIP_LOD_VERTICES_FLOAT_LEN.to_u64()
+        || out_indices.len() < STRIP_LOD_INDEX_COUNT.to_u64()
+    {
+        return
+    }
+
+    let vi: u64 = 0u64
+    for r in 0u32..rows {
+        let v_uv: f32 = r.to_f32() / segs_v.to_f32()
+        let v: f32 = v_uv - 0.5
+        for c in 0u32..cols {
+            let u: f32 = c.to_f32() / segs_u.to_f32()
+            let base = vi * 5u64
+            out_verts[base] = u
+            out_verts[base + 1u64] = v
+            out_verts[base + 2u64] = 0.0
+            out_verts[base + 3u64] = u
+            out_verts[base + 4u64] = v_uv
+            vi += 1u64
+        }
+    }
+
+    let ii: u64 = 0u64
+    for r in 0u32..segs_v {
+        for c in 0u32..segs_u {
+            let i0: u16 = (r * cols + c).to_u16()
+            let i1: u16 = i0 + 1u16
+            let i2: u16 = i0 + cols.to_u16()
+            let i3: u16 = i2 + 1u16
+            out_indices[ii] = i0
+            out_indices[ii + 1u64] = i1
+            out_indices[ii + 2u64] = i3
+            out_indices[ii + 3u64] = i0
+            out_indices[ii + 4u64] = i3
+            out_indices[ii + 5u64] = i2
+            ii += 6u64
+        }
+    }
+}
+
 /// Converts a single sRGB channel in [0, 1] to linear light (IEC 61966-2-1).
 pub fn srgb_channel_to_linear(c: f32) -> f32 {
     if c <= 0.0 {

@@ -193,6 +193,19 @@ pub fn PaintStyleRuntime.new() -> PaintStyleRuntime {
     }
 }
 
+pub fn PaintStyleRuntime.with_style(style_id: u32) -> PaintStyleRuntime {
+    let clamped: u32 = if style_id < PAINT_STYLE_COUNT {
+        style_id
+    } else {
+        PAINT_STYLE_IMPASTO
+    }
+    PaintStyleRuntime {
+        active_style_id: clamped,
+        current: paint_style_preset(clamped),
+        blend_progress: 1.0,
+    }
+}
+
 pub fn apply_paint_style_key_action(mut rt: PaintStyleRuntime, key_action: u32) {
     let cur_id: u32 = if rt.active_style_id < PAINT_STYLE_COUNT {
         rt.active_style_id

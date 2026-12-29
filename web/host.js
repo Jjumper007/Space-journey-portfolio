@@ -1,15 +1,23 @@
-// Thin Vanilla WebGL2 MRT Host for the Painted Ignition Blood WASM engine.
+// Thin Vanilla WebGL2 MRT Host for the Painted Ignition Blood WASM engine (v2 ABI).
 // Zero external dependencies; zero-copy @repr(C) linear-memory ABI matching abi_types.blood.
 
 const ABI_MAGIC = 0x5049474e
-const ABI_VERSION = 1
+const ABI_VERSION = 2
 
 const ATLAS_BYTE_LEN = 8_388_608 // 2048 * 1024 * 4
+const GRAD_BYTE_LEN = 1_048_576 // 1024 * 512 * 2 (RG8)
 const WEAVE_BYTE_LEN = 1_048_576 // 512 * 512 * 4
-const STRIP_VERTICES_FLOAT_LEN = 105 // 21 verts * 5 floats
+const STRIP_VERTICES_FLOAT_LEN = 105 // 21 verts * 5 floats (6x2)
 const STRIP_INDEX_COUNT = 72
+const STRIP_LOD_VERTICES_FLOAT_LEN = 30 // 6 verts * 5 floats (2x1)
+const STRIP_LOD_INDEX_COUNT = 12
 const STROKE_FLOATS = 31
 const STROKE_STRIDE_BYTES = 124
+const MAX_DYNAMIC_STROKES = 512
+const MAX_DYNAMIC_STROKE_FLOATS = MAX_DYNAMIC_STROKES * STROKE_FLOATS
+const MAX_DRAW_BATCHES = 160
+
+const QUALITY_TIER_HIGH = 0
 
 const BLEND_OPAQUE = 0
 const BLEND_TRANSLUCENT = 1
@@ -18,6 +26,10 @@ const BLEND_ADDITIVE = 2
 const BATCH_FLAG_DEPTH_TEST = 1
 const BATCH_FLAG_DEPTH_WRITE = 2
 const BATCH_FLAG_PORTAL_CLIP = 4
+const BATCH_FLAG_STRIP_2X1 = 8
+const BATCH_FLAG_OPAQUE_SKY_BASE = 16
+const BATCH_FLAG_DYNAMIC_SLICE = 32
+const BATCH_FLAG_STREAMED_SANCTUARY = 64
 
 const KEY_ACTION_NONE = 0
 const KEY_ACTION_NEXT_STYLE = 1
@@ -32,10 +44,16 @@ const GUARD_REDUCED_MOTION = 2
 
 const NAV_PHASE_ENTRY_CORRIDOR = 0
 
-// FramePlan word layout (4-byte words; matches abi_types.blood verbatim)
+// v2 FramePlan word layout (4-byte words; matches abi_types.blood verbatim)
+const INPUT_WORDS = 20
+const MANIFEST_WORDS = 32
+const BUFFER_PTRS_WORDS = 12
+const PLAN_TOTAL_WORDS = 8416
 const PLAN_BATCH_COUNT_WORD = 180
 const PLAN_NAV_PHASE_WORD = 182
-const PLAN_BATCHES_START_WORD = 184
+const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
+const PLAN_RAY_STEP_COUNT_WORD = 195
+const PLAN_BATCHES_START_WORD = 224
 const DRAW_BATCH_WORDS = 32
 
 const CLEAR_ZERO = new Float32Array([0, 0, 0, 0])
@@ -416,6 +434,8 @@ precision highp float;
 uniform vec3 cameraPosition;
 
 uniform sampler2D uBrush;
+uniform sampler2D uBrushGrad;
+uniform vec2 uInvAtlasSize;
 uniform float uTime;
 uniform float uHeight;
 uniform float uRelief;
@@ -429,6 +449,7 @@ uniform float uGoldBoost;
 uniform float uAwaken;
 uniform float uIsAdditive;
 uniform float uIsTranslucent;
+uniform float uOpaqueSkyBase;
 
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
@@ -490,29 +511,30 @@ void tipUvBounds(float brushIndex, vec2 localUv, out vec2 atlasUv, out vec2 tipM
   float col = mod(idx, 4.0);
   float row = floor(idx * 0.25);
   vec2 tipBase = vec2(col, row) * 0.25;
-  // Half-texel clamp inside the 512x256 Brush Tip of the 2048x1024 atlas
-  tipMin = tipBase + vec2(0.5 / 2048.0, 0.5 / 1024.0);
-  tipMax = tipBase + vec2(0.25 - 0.5 / 2048.0, 0.25 - 0.5 / 1024.0);
+  // Resolution-independent half-texel clamp inside each 4x4 Brush Tip tile
+  tipMin = tipBase + 0.5 * uInvAtlasSize;
+  tipMax = tipBase + vec2(0.25) - 0.5 * uInvAtlasSize;
   vec2 insetUv = clamp(localUv, vec2(0.002, 0.004), vec2(0.998, 0.996));
-  atlasUv = tipBase + insetUv * 0.25;
+  atlasUv = clamp(tipBase + insetUv * 0.25, tipMin, tipMax);
 }
 
 void main() {
-  if (vAlphaMul < 0.01) discard;
-
   int body = (vFlags >> 6) & 3;
   bool isSolid = ((vFlags >> 9) & 1) == 1;
   bool isDome = ((vFlags >> 11) & 1) == 1;
   bool portalClip = ((vFlags >> 12) & 1) == 1;
+  bool isOpaqueSkyBase = (uOpaqueSkyBase > 0.5) && isDome && isSolid;
 
-  if (portalClip && uPortalClipActive > 0.5 && uPortalCamZ > 0.25 && vWorldPos.z < 0.0) {
+  if (!isOpaqueSkyBase && vAlphaMul < 0.01) discard;
+
+  if (!isOpaqueSkyBase && portalClip && uPortalClipActive > 0.5 && uPortalCamZ > 0.25 && vWorldPos.z < 0.0) {
     float denom = max(0.0001, uPortalCamZ - vWorldPos.z);
     float tPlane = uPortalCamZ / denom;
     vec2 hitXY = mix(cameraPosition.xy, vWorldPos.xy, tPlane);
     if (length(hitXY) > uPortalApertureRadius) discard;
   }
 
-  if (uSkyPortalMode > 0.5) {
+  if (!isOpaqueSkyBase && uSkyPortalMode > 0.5) {
     bool isExteriorSky = uSkyPortalMode < 1.5;
     if (uPortalCamZ > 0.25) {
       bool portalOpen = uPortalApertureRadius > 0.05;
@@ -542,16 +564,17 @@ void main() {
   tipUvBounds(effectiveBrush, vUv, atlasUv, tipMin, tipMax);
   vec3 b = texture(uBrush, atlasUv).rgb;
 
-  if (uKnifeBias > 0.01 && uKnifeBias <= 0.5 && vBrush < 8.0) {
-    vec2 kUv;
+  vec2 knifeUv = atlasUv;
+  bool blendKnife = (uKnifeBias > 0.01 && uKnifeBias <= 0.5 && vBrush < 8.0);
+  if (blendKnife) {
     vec2 kMin;
     vec2 kMax;
-    tipUvBounds(8.0, vUv, kUv, kMin, kMax);
-    vec3 bk = texture(uBrush, kUv).rgb;
+    tipUvBounds(8.0, vUv, knifeUv, kMin, kMax);
+    vec3 bk = texture(uBrush, knifeUv).rgb;
     b = mix(b, bk, uKnifeBias * 2.0);
   }
 
-  float a = b.g * vAlphaMul;
+  float a = isOpaqueSkyBase ? 1.0 : (b.g * vAlphaMul);
 
   // Watercolour wash pigment variation:
   // On opaque alphaToCoverage strokes, keep solid-core alpha intact (zero MSAA screen-door dithering)
@@ -563,13 +586,13 @@ void main() {
     float gran = noise2(vUv * vec2(7.5, 3.8) + vec2(vSeed * 31.7, vSeed * 17.3));
     float gran2 = noise2(vUv * vec2(15.0, 7.5) - vec2(vSeed * 11.1, vSeed * 23.9));
     washBlotch = 0.84 + 0.30 * (gran * 0.65 + gran2 * 0.35);
-    if (uIsTranslucent > 0.5) {
+    if (uIsTranslucent > 0.5 && !isOpaqueSkyBase) {
       float alphaWashWeight = (isDome && isSolid && uSkyPortalMode > 1.5) ? 0.12 : 1.0;
       a *= mix(1.0, clamp(washBlotch * (0.78 + 0.30 * rim), 0.25, 1.0), washAmt * alphaWashWeight);
     }
   }
 
-  if (a < 0.06) discard;
+  if (!isOpaqueSkyBase && a < 0.06) discard;
 
   // Underpainting -> Paint Front bristle-tip draw reveal
   float front = vUv.x + (b.b - 0.5) * 0.14;
@@ -599,30 +622,29 @@ void main() {
 
   float bodyK = vScreenBodyK;
   float sunVis = clamp(vSunVis, 0.0, 1.0);
-  float domeReliefMul = isDome ? 0.09 : 1.0;
-  float reliefScale = uRelief * domeReliefMul * (1.0 - washAmt * 0.72) * mix(0.45, 1.0, bodyK);
+  float reliefScale = uRelief * (1.0 - washAmt * 0.72) * mix(0.45, 1.0, bodyK);
 
-  if (reliefScale > 0.01 && uIsAdditive < 0.5) {
-    vec2 texStep = vec2(1.6 / 2048.0, 1.6 / 1024.0);
-    float hR = texture(uBrush, clamp(atlasUv + vec2(texStep.x, 0.0), tipMin, tipMax)).r;
-    float hL = texture(uBrush, clamp(atlasUv - vec2(texStep.x, 0.0), tipMin, tipMax)).r;
-    float hU = texture(uBrush, clamp(atlasUv + vec2(0.0, texStep.y), tipMin, tipMax)).r;
-    float hD = texture(uBrush, clamp(atlasUv - vec2(0.0, texStep.y), tipMin, tipMax)).r;
+  // 0 extra relief fetches on Painted Sky Dome (isDome == true);
+  // 1 pre-baked half-res RG8 uBrushGrad lookup for foreground relief (!isDome).
+  if (!isDome && reliefScale > 0.01 && uIsAdditive < 0.5) {
+    vec2 gradRaw = texture(uBrushGrad, atlasUv).rg;
+    if (blendKnife) {
+      gradRaw = mix(gradRaw, texture(uBrushGrad, knifeUv).rg, uKnifeBias * 2.0);
+    }
+    vec2 dh = gradRaw * (255.0 / 127.0) - (128.0 / 127.0);
 
-    float hx = (hR - hL) * reliefScale;
-    float hy = (hU - hD) * reliefScale * 0.5;
+    float hx = dh.x * reliefScale;
+    float hy = dh.y * reliefScale * 0.5;
     vec3 perturbed = normalize(N - normalize(vT) * hx - normalize(vB) * hy);
 
     float microDiff = (dot(perturbed, uSunDir) - dot(N, uSunDir)) * uMicro * mix(0.28, 1.0, sunVis);
     col *= max(0.42, 1.0 + microDiff);
 
     // Wet Blinn-Phong sun specular sheen gated by direct sunVis and attenuated by bodyK
-    if (!isDome) {
-      vec3 H = normalize(uSunDir + V);
-      float shininess = mix(28.0, 68.0, wet);
-      float spec = pow(max(dot(perturbed, H), 0.0), shininess) * uGloss * (0.35 + 0.95 * wet) * b.r * bodyK * sunVis;
-      col += uSunColor * spec * 0.52;
-    }
+    vec3 H = normalize(uSunDir + V);
+    float shininess = mix(28.0, 68.0, wet);
+    float spec = pow(max(dot(perturbed, H), 0.0), shininess) * uGloss * (0.35 + 0.95 * wet) * b.r * bodyK * sunVis;
+    col += uSunColor * spec * 0.52;
     N = perturbed;
   }
 
@@ -726,7 +748,12 @@ void main() {
   float brightMask = smoothstep(uThreshold, uThreshold + 0.55, luma);
   vec3 bloomCol = col.rgb * max(brightMask, clamp(emitBoost * 0.85, 0.0, 1.25));
   bloomCol *= (1.0 - passFlag);
-  fragColor = vec4(max(bloomCol, vec3(0.0)), 1.0);
+
+  // Pack crepuscular light-shaft energy into quarter-res alpha (* 0.5 for RGBA8 headroom)
+  float rayBright = smoothstep(0.62, 1.45, luma);
+  float openSky = 1.0 - clamp(aux.a * 0.72, 0.0, 0.85);
+  float shaftEnergy = (emitBoost * 0.65 + rayBright * 0.55 + openSky * 0.08) * (1.0 - passFlag);
+  fragColor = vec4(max(bloomCol, vec3(0.0)), clamp(shaftEnergy * 0.5, 0.0, 1.0));
 }
 `
 
@@ -749,13 +776,17 @@ void main() {
 
 const LIGHT_SHAFTS_FRAG = `#version 300 es
 precision highp float;
-uniform sampler2D tColor;
-uniform sampler2D tAux;
+uniform sampler2D tExtract;
 uniform vec2 uLightScreenPos;
 uniform vec3 uRayColor;
 uniform float uRayActive;
+uniform int uRayStepCount;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
+
+float interleavedGradientNoise(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
 
 void main() {
   if (uRayActive < 0.005) {
@@ -763,28 +794,29 @@ void main() {
     return;
   }
 
-  vec2 delta = (vUv - uLightScreenPos) * (0.86 / 32.0);
-  vec2 coord = vUv;
+  int steps = clamp(uRayStepCount, 12, 16);
+  float fSteps = float(steps);
+  vec2 delta = (vUv - uLightScreenPos) * (0.86 / fSteps);
+  float jitter = interleavedGradientNoise(gl_FragCoord.xy);
+  vec2 coord = vUv - delta * jitter;
+  float stepDecay = pow(0.945, 32.0 / fSteps);
   float decay = 1.0;
   vec3 accum = vec3(0.0);
 
-  for (int i = 0; i < 32; i++) {
-    coord -= delta;
+  for (int i = 0; i < 16; i++) {
+    if (i >= steps) break;
     if (coord.x < 0.0 || coord.x > 1.0 || coord.y < 0.0 || coord.y > 1.0) break;
-    vec4 sCol = texture(tColor, coord);
-    vec4 sAux = texture(tAux, coord);
-    float passMask = 1.0 - smoothstep(-0.25, -0.75, sAux.b);
-    float emitTerm = max(0.0, sAux.b);
-    float bright = smoothstep(0.62, 1.45, max(sCol.r, max(sCol.g, sCol.b)));
-    float openSky = 1.0 - clamp(sAux.a * 0.72, 0.0, 0.85);
-    float shaftEnergy = (emitTerm * 0.65 + bright * 0.55 + openSky * 0.08) * passMask;
-    accum += mix(sCol.rgb, uRayColor, 0.45) * shaftEnergy * decay;
-    decay *= 0.945;
+    vec4 s = texture(tExtract, coord);
+    float shaftEnergy = s.a * 2.0;
+    accum += mix(s.rgb, uRayColor, 0.48) * shaftEnergy * decay;
+    decay *= stepDecay;
+    coord -= delta;
   }
 
   float distOrigin = length(vUv - uLightScreenPos);
   float radialEnv = exp(-distOrigin * 1.45) * uRayActive;
-  fragColor = vec4(accum * (radialEnv / 18.0), 1.0);
+  float norm = (1.0 - stepDecay) / ((1.0 - 0.945) * 18.0);
+  fragColor = vec4(accum * (radialEnv * norm), 1.0);
 }
 `
 
@@ -827,8 +859,7 @@ float resolveAuxDepth(vec4 auxSample) {
   return auxSample.a < 0.02 ? 1.0 : auxSample.g;
 }
 
-float sampleNeighborContourDepth(vec2 uv, float fallbackDepth) {
-  vec4 s = texture(tAux, uv);
+float contourDepthFromSample(vec4 s, float fallbackDepth) {
   if (s.b < -0.5) return fallbackDepth;
   return resolveAuxDepth(s);
 }
@@ -846,9 +877,9 @@ void main() {
   // Crisp pass-through typography bypass (gAux.b = -1.0)
   float passFlag = smoothstep(-0.25, -0.75, flag);
 
-  // Camera-tracking linen weave / cold-press paper UV
+  // Camera-tracking linen weave / cold-press paper UV (single sample: R=linen, G=linen slope, B=paper, A=paper slope)
   vec2 weaveUv = (vUv * uResolution / 512.0) * uWeaveScale + uWeaveOffset;
-  vec3 wSample = texture(tWeave, weaveUv).rgb;
+  vec4 wSample = texture(tWeave, weaveUv);
   float bgTex = mix(wSample.r, wSample.b, uWarmPaper * 0.78);
   float paperTex = wSample.b;
 
@@ -862,34 +893,24 @@ void main() {
   float paperTooth = mix(1.0, 0.94 + 0.12 * paperTex, uWarmPaper * 0.72);
   vec3 col = canvasGround * (1.0 - cov) + raw * paperTooth;
 
-  // Impasto height-slope relief strictly from 3D stroke paintHeight (tAux.r)
-  float hR = texture(tAux, vUv + vec2(texel.x * 1.25, 0.0)).r;
-  float hL = texture(tAux, vUv - vec2(texel.x * 1.25, 0.0)).r;
-  float hU = texture(tAux, vUv + vec2(0.0, texel.y * 1.25)).r;
-  float hD = texture(tAux, vUv - vec2(0.0, texel.y * 1.25)).r;
+  // Single-pass 4-tap cardinal tAux neighbors reused for BOTH impasto height slope & charcoal silhouette contours
+  vec4 auxR = texture(tAux, vUv + vec2(texel.x * 1.25, 0.0));
+  vec4 auxL = texture(tAux, vUv - vec2(texel.x * 1.25, 0.0));
+  vec4 auxU = texture(tAux, vUv + vec2(0.0, texel.y * 1.25));
+  vec4 auxD = texture(tAux, vUv - vec2(0.0, texel.y * 1.25));
+
+  float hR = auxR.r;
+  float hL = auxL.r;
+  float hU = auxU.r;
+  float hD = auxD.r;
   vec2 paintSlope = vec2(hR - hL, hU - hD);
 
-  // Linen weave slope strictly on uncovered background canvas (bgOnly == 0 on 3D paint)
-  vec2 bgWeaveSlope = vec2(0.0);
-  if (bgOnly > 0.005) {
-    vec2 wStep = (texel * uResolution / 512.0) * uWeaveScale * 1.35;
-    float wR = texture(tWeave, weaveUv + vec2(wStep.x, 0.0)).r;
-    float wL = texture(tWeave, weaveUv - vec2(wStep.x, 0.0)).r;
-    float wU = texture(tWeave, weaveUv + vec2(0.0, wStep.y)).r;
-    float wD = texture(tWeave, weaveUv - vec2(0.0, wStep.y)).r;
-    bgWeaveSlope = vec2(wR - wL, wU - wD) * (uWeaveStrength * 0.45 * bgOnly);
-  }
-
-  // Soft cold-press paper slope strictly in Watercolour mode
-  vec2 paperSlope = vec2(0.0);
-  if (uWarmPaper > 0.01) {
-    vec2 pStep = (texel * uResolution / 512.0) * uWeaveScale * 1.6;
-    float pR = texture(tWeave, weaveUv + vec2(pStep.x, 0.0)).b;
-    float pL = texture(tWeave, weaveUv - vec2(pStep.x, 0.0)).b;
-    float pU = texture(tWeave, weaveUv + vec2(0.0, pStep.y)).b;
-    float pD = texture(tWeave, weaveUv - vec2(0.0, pStep.y)).b;
-    paperSlope = vec2(pR - pL, pU - pD) * (0.38 * uWarmPaper);
-  }
+  // Pre-baked directional linen weave & cold-press paper slopes (0 extra neighbor tWeave fetches)
+  vec2 lightDirXY = normalize(vec2(-0.5, 0.62));
+  float linenSlopeVal = wSample.g * (255.0 / 127.0) - (128.0 / 127.0);
+  float paperSlopeVal = wSample.a * (255.0 / 127.0) - (128.0 / 127.0);
+  vec2 bgWeaveSlope = lightDirXY * (linenSlopeVal * uWeaveStrength * 0.52 * bgOnly);
+  vec2 paperSlope = lightDirXY * (paperSlopeVal * 0.44 * uWarmPaper);
 
   float thickMask = clamp(h * 1.15, 0.0, 1.0);
   vec2 combinedSlope = paintSlope * uImpastoRelief * cov + bgWeaveSlope + paperSlope;
@@ -917,13 +938,13 @@ void main() {
   col += vec3(1.0, 0.96, 0.88) * gloss * 0.40;
 
   // Clean charcoal/umber silhouette contour strictly across large depth jumps (> 0.14)
-  // Excludes pass-through crisp typography (gAux.b < -0.5) and uses zero white-noise grain
+  // Reuses auxR/auxL/auxU/auxD with 0 extra tAux texture fetches
   float contourStrength = max(uContourStrength, 0.14);
   if (contourStrength > 0.005 && passFlag < 0.5) {
-    float dR = sampleNeighborContourDepth(vUv + vec2(texel.x * 1.25, 0.0), resolvedDepth);
-    float dL = sampleNeighborContourDepth(vUv - vec2(texel.x * 1.25, 0.0), resolvedDepth);
-    float dU = sampleNeighborContourDepth(vUv + vec2(0.0, texel.y * 1.25), resolvedDepth);
-    float dD = sampleNeighborContourDepth(vUv - vec2(0.0, texel.y * 1.25), resolvedDepth);
+    float dR = contourDepthFromSample(auxR, resolvedDepth);
+    float dL = contourDepthFromSample(auxL, resolvedDepth);
+    float dU = contourDepthFromSample(auxU, resolvedDepth);
+    float dD = contourDepthFromSample(auxD, resolvedDepth);
 
     float maxDepthJump = max(
       max(abs(resolvedDepth - dR), abs(resolvedDepth - dL)),
@@ -937,7 +958,7 @@ void main() {
     col = mix(col, inkCol, clamp(ink * 0.74, 0.0, 0.74));
   }
 
-  // Dual-radius Gaussian bloom (1/4 + 1/12 res) + 32-tap radial crepuscular light shafts
+  // Dual-radius Gaussian bloom (1/4 + 1/12 res) + 12-16 tap IGN dithered quarter-res light shafts
   vec3 bloomQ = texture(tBloomQuarter, vUv).rgb;
   vec3 bloomT = texture(tBloomTwelfth, vUv).rgb;
   vec3 rays = texture(tRays, vUv).rgb;
@@ -1291,6 +1312,11 @@ async function boot() {
   const manifestBytes = exports.ignition_manifest_bytes() >>> 0
   const inputBytes = exports.ignition_input_bytes() >>> 0
   const planBytes = exports.ignition_plan_bytes() >>> 0
+  const ptrsBytes = exports.ignition_buffer_ptrs_bytes() >>> 0
+  const gradBytes = exports.ignition_grad_bytes() >>> 0
+  const stripLodVertsBytes = exports.ignition_strip_lod_verts_bytes() >>> 0
+  const stripLodIndicesBytes = exports.ignition_strip_lod_indices_bytes() >>> 0
+  const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
   const maxStrokes = exports.ignition_max_strokes() >>> 0
 
   const alloc = (bytes) => {
@@ -1303,39 +1329,59 @@ async function boot() {
   const manifestPtr = alloc(manifestBytes)
   const inputPtr = alloc(inputBytes)
   const planPtr = alloc(planBytes)
-  const ptrsPtr = alloc(20)
+  const ptrsPtr = alloc(ptrsBytes)
   const atlasPtr = alloc(ATLAS_BYTE_LEN)
+  const gradPtr = alloc(gradBytes)
   const weavePtr = alloc(WEAVE_BYTE_LEN)
   const stripVertsPtr = alloc(STRIP_VERTICES_FLOAT_LEN * 4)
   const stripIndicesPtr = alloc(160) // 72 * 2 = 144 bytes, 16-byte aligned
+  const stripLodVertsPtr = alloc(stripLodVertsBytes)
+  const stripLodIndicesPtr = alloc(Math.max(32, stripLodIndicesBytes)) // 12 * 2 = 24 bytes, 16-byte aligned
   const strokesPtr = alloc(maxStrokes * STROKE_STRIDE_BYTES)
+  const dynamicStrokesPtr = alloc(dynamicStrokesBytes)
 
-  // Write BufferPointers after all allocations (post any memory.grow)
-  const ptrsView = mem.subU32(ptrsPtr, 5)
+  // Write v2 BufferPointers after all allocations (post any memory.grow)
+  const ptrsView = mem.subU32(ptrsPtr, BUFFER_PTRS_WORDS)
   ptrsView[0] = atlasPtr
-  ptrsView[1] = weavePtr
-  ptrsView[2] = stripVertsPtr
-  ptrsView[3] = stripIndicesPtr
-  ptrsView[4] = strokesPtr
+  ptrsView[1] = gradPtr
+  ptrsView[2] = weavePtr
+  ptrsView[3] = stripVertsPtr
+  ptrsView[4] = stripIndicesPtr
+  ptrsView[5] = stripLodVertsPtr
+  ptrsView[6] = stripLodIndicesPtr
+  ptrsView[7] = strokesPtr
+  ptrsView[8] = dynamicStrokesPtr
+  ptrsView[9] = QUALITY_TIER_HIGH
+  ptrsView[10] = 0
+  ptrsView[11] = 0
 
-  // Initialize Blood engine: populates atlas, weave, 6x2 strip mesh, stroke cloud, and manifest
-  exports.ignition_init(
+  // Initialize Blood engine: populates atlas, RG8 grad, weave, 6x2 + 2x1 strip meshes, stroke cloud, and manifest
+  const initOk = exports.ignition_init(
     enginePtr,
     manifestPtr,
     atlasPtr,
     ATLAS_BYTE_LEN,
+    gradPtr,
+    gradBytes,
     weavePtr,
     WEAVE_BYTE_LEN,
     stripVertsPtr,
     STRIP_VERTICES_FLOAT_LEN,
     stripIndicesPtr,
     STRIP_INDEX_COUNT,
+    stripLodVertsPtr,
+    STRIP_LOD_VERTICES_FLOAT_LEN,
+    stripLodIndicesPtr,
+    STRIP_LOD_INDEX_COUNT,
     strokesPtr,
     maxStrokes * STROKE_FLOATS,
     ptrsPtr
-  )
+  ) >>> 0
+  if (initOk === 0) {
+    throw new Error('ignition_init failed')
+  }
 
-  const mU32 = mem.subU32(manifestPtr, 20)
+  const mU32 = mem.subU32(manifestPtr, MANIFEST_WORDS)
   const manifest = {
     magic: mU32[0] >>> 0,
     version: mU32[1] >>> 0,
@@ -1343,19 +1389,31 @@ async function boot() {
     atlasWidth: mU32[3] >>> 0,
     atlasHeight: mU32[4] >>> 0,
     atlasByteLen: mU32[5] >>> 0,
-    weavePtr: mU32[6] >>> 0,
-    weaveWidth: mU32[7] >>> 0,
-    weaveHeight: mU32[8] >>> 0,
-    weaveByteLen: mU32[9] >>> 0,
-    stripVertsPtr: mU32[10] >>> 0,
-    stripVertexCount: mU32[11] >>> 0,
-    stripVertexStrideBytes: mU32[12] >>> 0,
-    stripIndicesPtr: mU32[13] >>> 0,
-    stripIndexCount: mU32[14] >>> 0,
-    strokesPtr: mU32[15] >>> 0,
-    totalStrokeCount: mU32[16] >>> 0,
-    strokeStrideBytes: mU32[17] >>> 0,
-    registeredBatchCount: mU32[18] >>> 0,
+    gradPtr: mU32[6] >>> 0,
+    gradWidth: mU32[7] >>> 0,
+    gradHeight: mU32[8] >>> 0,
+    gradByteLen: mU32[9] >>> 0,
+    weavePtr: mU32[10] >>> 0,
+    weaveWidth: mU32[11] >>> 0,
+    weaveHeight: mU32[12] >>> 0,
+    weaveByteLen: mU32[13] >>> 0,
+    stripVertsPtr: mU32[14] >>> 0,
+    stripVertexCount: mU32[15] >>> 0,
+    stripVertexStrideBytes: mU32[16] >>> 0,
+    stripIndicesPtr: mU32[17] >>> 0,
+    stripIndexCount: mU32[18] >>> 0,
+    stripLodVertsPtr: mU32[19] >>> 0,
+    stripLodVertexCount: mU32[20] >>> 0,
+    stripLodIndicesPtr: mU32[21] >>> 0,
+    stripLodIndexCount: mU32[22] >>> 0,
+    strokesPtr: mU32[23] >>> 0,
+    totalStrokeCount: mU32[24] >>> 0,
+    strokeStrideBytes: mU32[25] >>> 0,
+    dynamicStrokesPtr: mU32[26] >>> 0,
+    maxDynamicStrokes: mU32[27] >>> 0,
+    registeredBatchCount: mU32[28] >>> 0,
+    qualityTier: mU32[29] >>> 0,
+    initialStyleId: mU32[30] >>> 0,
   }
 
   if (manifest.magic !== ABI_MAGIC || manifest.version !== ABI_VERSION) {
@@ -1386,6 +1444,8 @@ async function boot() {
     'projectionMatrix',
     'cameraPosition',
     'uBrush',
+    'uBrushGrad',
+    'uInvAtlasSize',
     'uTime',
     'uAwaken',
     'uAwakenAge',
@@ -1423,6 +1483,7 @@ async function boot() {
     'uGoldBoost',
     'uIsAdditive',
     'uIsTranslucent',
+    'uOpaqueSkyBase',
     'uPortalClipActive',
     'uPortalApertureRadius',
     'uPortalCamZ',
@@ -1438,11 +1499,11 @@ async function boot() {
   const blurProg = createProgram(gl, FULLSCREEN_VERT, GAUSSIAN_BLUR_FRAG, ['tInput', 'uTexelStep'])
 
   const rayProg = createProgram(gl, FULLSCREEN_VERT, LIGHT_SHAFTS_FRAG, [
-    'tColor',
-    'tAux',
+    'tExtract',
     'uLightScreenPos',
     'uRayColor',
     'uRayActive',
+    'uRayStepCount',
   ])
 
   const compositeProg = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, [
@@ -1468,9 +1529,11 @@ async function boot() {
     'uWarmPaper',
   ])
 
-  // Bind fixed sampler units once per program
+  // Bind fixed sampler units & constant uniforms once per program
   gl.useProgram(strokeProg.prog)
   gl.uniform1i(strokeProg.u.uBrush, 0)
+  gl.uniform1i(strokeProg.u.uBrushGrad, 1)
+  gl.uniform2f(strokeProg.u.uInvAtlasSize, 1.0 / manifest.atlasWidth, 1.0 / manifest.atlasHeight)
 
   gl.useProgram(extractProg.prog)
   gl.uniform1i(extractProg.u.tColor, 0)
@@ -1480,8 +1543,7 @@ async function boot() {
   gl.uniform1i(blurProg.u.tInput, 0)
 
   gl.useProgram(rayProg.prog)
-  gl.uniform1i(rayProg.u.tColor, 0)
-  gl.uniform1i(rayProg.u.tAux, 1)
+  gl.uniform1i(rayProg.u.tExtract, 0)
 
   gl.useProgram(compositeProg.prog)
   gl.uniform1i(compositeProg.u.tColor, 0)
@@ -1519,8 +1581,30 @@ async function boot() {
     gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
   if (extAniso) {
     const maxAniso = gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1
-    gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxAniso))
+    gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, maxAniso))
   }
+
+  // Half-resolution RG8 Brush Tip height-gradient texture (uBrushGrad)
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2)
+  const brushGradTex = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, brushGradTex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RG8,
+    manifest.gradWidth,
+    manifest.gradHeight,
+    0,
+    gl.RG,
+    gl.UNSIGNED_BYTE,
+    mem.subU8(manifest.gradPtr, manifest.gradByteLen)
+  )
+  gl.generateMipmap(gl.TEXTURE_2D)
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
 
   const weaveTex = gl.createTexture()
   gl.bindTexture(gl.TEXTURE_2D, weaveTex)
@@ -1543,10 +1627,7 @@ async function boot() {
 
   const blackTex = createBlackPixelTexture(gl)
 
-  // 6x2 strip mesh + instanced Stroke Cloud VAO
-  const strokeVao = gl.createVertexArray()
-  gl.bindVertexArray(strokeVao)
-
+  // Upload both 6x2 foreground and 2x1 distant/sky brushstroke strip geometries
   const stripVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, stripVbo)
   gl.bufferData(
@@ -1554,11 +1635,6 @@ async function boot() {
     mem.subU8(manifest.stripVertsPtr, manifest.stripVertexCount * manifest.stripVertexStrideBytes),
     gl.STATIC_DRAW
   )
-  gl.enableVertexAttribArray(0)
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, manifest.stripVertexStrideBytes, 0)
-  gl.enableVertexAttribArray(1)
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, manifest.stripVertexStrideBytes, 12)
-
   const stripIbo = gl.createBuffer()
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripIbo)
   gl.bufferData(
@@ -1567,6 +1643,25 @@ async function boot() {
     gl.STATIC_DRAW
   )
 
+  const stripLodVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, stripLodVbo)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    mem.subU8(
+      manifest.stripLodVertsPtr,
+      manifest.stripLodVertexCount * manifest.stripVertexStrideBytes
+    ),
+    gl.STATIC_DRAW
+  )
+  const stripLodIbo = gl.createBuffer()
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, stripLodIbo)
+  gl.bufferData(
+    gl.ELEMENT_ARRAY_BUFFER,
+    mem.subU8(manifest.stripLodIndicesPtr, manifest.stripLodIndexCount * 2),
+    gl.STATIC_DRAW
+  )
+
+  // Static procedural Stroke Cloud VBO + pre-allocated dynamic stroke VBO
   const strokesVbo = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
   const strokesByteLen = Math.max(
@@ -1579,6 +1674,14 @@ async function boot() {
     gl.STATIC_DRAW
   )
 
+  const dynamicStrokesVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynamicStrokesVbo)
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    manifest.maxDynamicStrokes * manifest.strokeStrideBytes,
+    gl.DYNAMIC_DRAW
+  )
+
   const INSTANCE_ATTRS = [
     [2, 4, 0],
     [3, 4, 16],
@@ -1589,11 +1692,68 @@ async function boot() {
     [8, 4, 96],
     [9, 3, 112],
   ]
-  for (const [loc, size, offset] of INSTANCE_ATTRS) {
-    gl.enableVertexAttribArray(loc)
-    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, STROKE_STRIDE_BYTES, offset)
-    gl.vertexAttribDivisor(loc, 1)
+
+  // Dedicated per-slice VAOs for both 6x2 and 2x1 strip meshes:
+  // created at slice registration time so steady-state renderFrame issues 0 vertexAttribPointer calls.
+  const staticVao6x2 = new Map()
+  const staticVao2x1 = new Map()
+  const dynamicVao6x2 = new Map()
+  const dynamicVao2x1 = new Map()
+
+  function buildSliceVao(instanceVbo, firstStroke, useLod2x1) {
+    const vao = gl.createVertexArray()
+    gl.bindVertexArray(vao)
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, useLod2x1 ? stripLodVbo : stripVbo)
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, manifest.stripVertexStrideBytes, 0)
+    gl.enableVertexAttribArray(1)
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, manifest.stripVertexStrideBytes, 12)
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, useLod2x1 ? stripLodIbo : stripIbo)
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo)
+    const byteBase = firstStroke * STROKE_STRIDE_BYTES
+    for (const [loc, size, offset] of INSTANCE_ATTRS) {
+      gl.enableVertexAttribArray(loc)
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + offset)
+      gl.vertexAttribDivisor(loc, 1)
+    }
+
+    gl.bindVertexArray(null)
+    return vao
   }
+
+  function registerSliceVaos(isDynamic, firstStroke) {
+    const map6 = isDynamic ? dynamicVao6x2 : staticVao6x2
+    const map2 = isDynamic ? dynamicVao2x1 : staticVao2x1
+    const vbo = isDynamic ? dynamicStrokesVbo : strokesVbo
+    if (!map6.has(firstStroke)) {
+      map6.set(firstStroke, buildSliceVao(vbo, firstStroke, false))
+    }
+    if (!map2.has(firstStroke)) {
+      map2.set(firstStroke, buildSliceVao(vbo, firstStroke, true))
+    }
+  }
+
+  function getSliceVao(isDynamic, firstStroke, useLod2x1) {
+    const map = isDynamic
+      ? (useLod2x1 ? dynamicVao2x1 : dynamicVao6x2)
+      : (useLod2x1 ? staticVao2x1 : staticVao6x2)
+    let vao = map.get(firstStroke)
+    if (!vao) {
+      vao = buildSliceVao(isDynamic ? dynamicStrokesVbo : strokesVbo, firstStroke, useLod2x1)
+      map.set(firstStroke, vao)
+    }
+    return vao
+  }
+
+  // Pre-create dedicated 6x2 & 2x1 VAOs for all registered static slices + dynamic slice at boot
+  for (let i = 0; i < manifest.registeredBatchCount; i++) {
+    const firstStroke = exports.ignition_registered_slice_first(enginePtr, i) >>> 0
+    registerSliceVaos(false, firstStroke)
+  }
+  registerSliceVaos(true, 0)
 
   const fullscreenVao = gl.createVertexArray()
   gl.bindVertexArray(null)
@@ -1897,10 +2057,10 @@ async function boot() {
   function syncFrameViews() {
     if (memory.buffer !== cachedBuf) {
       cachedBuf = memory.buffer
-      inF32 = new Float32Array(cachedBuf, inputPtr, 16)
-      inU32 = new Uint32Array(cachedBuf, inputPtr, 16)
-      pF32 = new Float32Array(cachedBuf, planPtr, 952)
-      pU32 = new Uint32Array(cachedBuf, planPtr, 952)
+      inF32 = new Float32Array(cachedBuf, inputPtr, INPUT_WORDS)
+      inU32 = new Uint32Array(cachedBuf, inputPtr, INPUT_WORDS)
+      pF32 = new Float32Array(cachedBuf, planPtr, PLAN_TOTAL_WORDS)
+      pU32 = new Uint32Array(cachedBuf, planPtr, PLAN_TOTAL_WORDS)
     }
   }
 
@@ -1918,7 +2078,7 @@ async function boot() {
     const dtSec = Math.min(0.1, Math.max(0.001, rawDt))
     prevTimeMs = nowMs
 
-    // Write FrameInput directly into WASM linear memory
+    // Write v2 FrameInput directly into WASM linear memory
     syncFrameViews()
     inF32[0] = timeSec
     inF32[1] = dtSec
@@ -1934,8 +2094,12 @@ async function boot() {
     inU32[11] = isDragging
     inU32[12] = guardFlags
     inU32[13] = pendingKeyAction
-    inU32[14] = 0
+    inU32[14] = QUALITY_TIER_HIGH
     inU32[15] = 0
+    inU32[16] = 0
+    inU32[17] = 0
+    inU32[18] = 0
+    inU32[19] = 0
 
     // Reset one-shot input accumulators
     pendingScrollDelta = 0
@@ -1944,11 +2108,30 @@ async function boot() {
     pendingKeyAction = KEY_ACTION_NONE
 
     // Single WASM crossing per frame
-    exports.ignition_frame(enginePtr, inputPtr, planPtr)
+    exports.ignition_frame(
+      enginePtr,
+      inputPtr,
+      planPtr,
+      dynamicStrokesPtr,
+      MAX_DYNAMIC_STROKE_FLOATS
+    )
     syncFrameViews()
 
-    const batchCount = Math.min(24, pU32[PLAN_BATCH_COUNT_WORD] >>> 0)
+    const batchCount = Math.min(MAX_DRAW_BATCHES, pU32[PLAN_BATCH_COUNT_WORD] >>> 0)
     lastNavPhase = pU32[PLAN_NAV_PHASE_WORD] >>> 0
+    const dynamicStrokeCount = Math.min(
+      manifest.maxDynamicStrokes,
+      pU32[PLAN_DYNAMIC_STROKE_COUNT_WORD] >>> 0
+    )
+
+    if (dynamicStrokeCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynamicStrokesVbo)
+      gl.bufferSubData(
+        gl.ARRAY_BUFFER,
+        0,
+        mem.subU8(manifest.dynamicStrokesPtr, dynamicStrokeCount * STROKE_STRIDE_BYTES)
+      )
+    }
 
     // ------------------------------------------------------------------
     // Pass 0: Render 3D Stroke Cloud batches into 4x MSAA Dual-Target MRT
@@ -1984,6 +2167,8 @@ async function boot() {
 
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, brushTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, brushGradTex)
 
     // Frame-level uniforms
     gl.uniformMatrix4fv(su.viewMatrix, false, pF32, 0, 16)
@@ -2026,9 +2211,6 @@ async function boot() {
     gl.uniform1f(su.uDabScale, pF32[150])
     gl.uniform1f(su.uInkLine, pF32[151])
 
-    gl.bindVertexArray(strokeVao)
-    gl.bindBuffer(gl.ARRAY_BUFFER, strokesVbo)
-
     for (let i = 0; i < batchCount; i++) {
       const b = PLAN_BATCHES_START_WORD + i * DRAW_BATCH_WORDS
       const firstStroke = pU32[b + 0] >>> 0
@@ -2039,6 +2221,10 @@ async function boot() {
 
       if (strokeCount === 0 || opacity <= 0.001) continue
 
+      const useLod2x1 = (flags & BATCH_FLAG_STRIP_2X1) !== 0
+      const isOpaqueSkyBase = (flags & BATCH_FLAG_OPAQUE_SKY_BASE) !== 0
+      const isDynamic = (flags & BATCH_FLAG_DYNAMIC_SLICE) !== 0
+
       if ((flags & BATCH_FLAG_DEPTH_TEST) !== 0) {
         gl.enable(gl.DEPTH_TEST)
       } else {
@@ -2046,6 +2232,7 @@ async function boot() {
       }
       gl.depthMask((flags & BATCH_FLAG_DEPTH_WRITE) !== 0)
       gl.uniform1f(su.uPortalClipActive, (flags & BATCH_FLAG_PORTAL_CLIP) !== 0 ? 1.0 : 0.0)
+      gl.uniform1f(su.uOpaqueSkyBase, isOpaqueSkyBase ? 1.0 : 0.0)
 
       if (blendMode === BLEND_ADDITIVE) {
         gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
@@ -2084,19 +2271,12 @@ async function boot() {
       gl.uniform1f(su.uSkyPortalMode, pF32[b + 26])
       gl.uniform1f(su.uSkyPaletteTint, pF32[b + 27])
 
-      const byteBase = firstStroke * STROKE_STRIDE_BYTES
-      gl.vertexAttribPointer(2, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 0)
-      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 16)
-      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 32)
-      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 48)
-      gl.vertexAttribPointer(6, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 64)
-      gl.vertexAttribPointer(7, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 80)
-      gl.vertexAttribPointer(8, 4, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 96)
-      gl.vertexAttribPointer(9, 3, gl.FLOAT, false, STROKE_STRIDE_BYTES, byteBase + 112)
+      // Bind dedicated pre-created slice VAO (0 vertexAttribPointer calls in render loop)
+      gl.bindVertexArray(getSliceVao(isDynamic, firstStroke, useLod2x1))
 
       gl.drawElementsInstanced(
         gl.TRIANGLES,
-        manifest.stripIndexCount,
+        useLod2x1 ? manifest.stripLodIndexCount : manifest.stripIndexCount,
         gl.UNSIGNED_SHORT,
         0,
         strokeCount
@@ -2150,9 +2330,12 @@ async function boot() {
     const bloomEnabled = pF32[168] > 0.5
     const bloomThreshold = pF32[169]
     const lightShaftsEnabled = pF32[170] > 0.5
+    const rayActive = pF32[173]
+    const raysShouldRun = lightShaftsEnabled && rayActive >= 0.005
+    const rayStepCount = pU32[PLAN_RAY_STEP_COUNT_WORD] || 16
 
-    if (bloomEnabled) {
-      // Pass 1: Bloom bright + emissive extract -> 1/4 res
+    if (bloomEnabled || raysShouldRun) {
+      // Pass 1: Bloom bright + emissive + ray-energy extract -> 1/4 res
       gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomQuarterA.fbo)
       gl.viewport(0, 0, targets.qw, targets.qh)
       gl.useProgram(extractProg.prog)
@@ -2162,8 +2345,25 @@ async function boot() {
       gl.bindTexture(gl.TEXTURE_2D, targets.auxTex)
       gl.uniform1f(extractProg.u.uThreshold, bloomThreshold)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
+    }
 
-      // Pass 2 & 3: Tight Gaussian blur H & V (1/4 res)
+    if (raysShouldRun) {
+      // Pass 2 (conditional): 12-16 tap IGN dithered quarter-res crepuscular light shafts
+      // Executed before blur overwrites bloomQuarterA; skipped completely when ray_active < 0.005.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.rayTarget.fbo)
+      gl.viewport(0, 0, targets.qw, targets.qh)
+      gl.useProgram(rayProg.prog)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, targets.bloomQuarterA.tex)
+      gl.uniform2f(rayProg.u.uLightScreenPos, pF32[171], pF32[172])
+      gl.uniform1f(rayProg.u.uRayActive, rayActive)
+      gl.uniform3f(rayProg.u.uRayColor, pF32[174], pF32[175], pF32[176])
+      gl.uniform1i(rayProg.u.uRayStepCount, rayStepCount)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+    }
+
+    if (bloomEnabled) {
+      // Pass 3 & 4: Tight Gaussian blur H & V (1/4 res)
       gl.useProgram(blurProg.prog)
       gl.activeTexture(gl.TEXTURE0)
 
@@ -2177,7 +2377,7 @@ async function boot() {
       gl.uniform2f(blurProg.u.uTexelStep, 0.0, 1.2 / targets.qh)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
 
-      // Pass 4 & 5: Wide Gaussian blur H & V (1/12 res)
+      // Pass 5 & 6: Wide Gaussian blur H & V (1/12 res)
       gl.viewport(0, 0, targets.tw, targets.th)
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomTwelfthB.fbo)
@@ -2188,21 +2388,6 @@ async function boot() {
       gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomTwelfthA.fbo)
       gl.bindTexture(gl.TEXTURE_2D, targets.bloomTwelfthB.tex)
       gl.uniform2f(blurProg.u.uTexelStep, 0.0, 1.5 / targets.th)
-      gl.drawArrays(gl.TRIANGLES, 0, 3)
-    }
-
-    if (lightShaftsEnabled) {
-      // Pass 6: 32-tap radial crepuscular light shafts -> 1/4 res
-      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.rayTarget.fbo)
-      gl.viewport(0, 0, targets.qw, targets.qh)
-      gl.useProgram(rayProg.prog)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, targets.colorTex)
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, targets.auxTex)
-      gl.uniform2f(rayProg.u.uLightScreenPos, pF32[171], pF32[172])
-      gl.uniform1f(rayProg.u.uRayActive, pF32[173])
-      gl.uniform3f(rayProg.u.uRayColor, pF32[174], pF32[175], pF32[176])
       gl.drawArrays(gl.TRIANGLES, 0, 3)
     }
 
@@ -2223,7 +2408,7 @@ async function boot() {
     gl.activeTexture(gl.TEXTURE4)
     gl.bindTexture(gl.TEXTURE_2D, bloomEnabled ? targets.bloomTwelfthA.tex : blackTex)
     gl.activeTexture(gl.TEXTURE5)
-    gl.bindTexture(gl.TEXTURE_2D, lightShaftsEnabled ? targets.rayTarget.tex : blackTex)
+    gl.bindTexture(gl.TEXTURE_2D, raysShouldRun ? targets.rayTarget.tex : blackTex)
 
     gl.uniform2f(cu.uResolution, targets.w, targets.h)
     gl.uniform3f(cu.uCanvas, pF32[152], pF32[153], pF32[154])
@@ -2233,7 +2418,7 @@ async function boot() {
     gl.uniform1f(cu.uCreviceAO, pF32[158])
     gl.uniform1f(cu.uCompositeGloss, pF32[159])
     gl.uniform1f(cu.uBloomStrength, pF32[160])
-    gl.uniform1f(cu.uRayStrength, pF32[161])
+    gl.uniform1f(cu.uRayStrength, raysShouldRun ? pF32[161] : 0.0)
     gl.uniform1f(cu.uContourStrength, pF32[162])
     gl.uniform1f(cu.uSaturation, pF32[163])
     gl.uniform1f(cu.uExposure, pF32[164])

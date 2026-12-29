@@ -1,0 +1,230 @@
+namespace painted_ignition
+
+// Zero-allocation world-space 6-plane frustum culling and Entry Portal iris-cone culling.
+// All routines are pure @repr(C) @derive(Copy) value operations safe inside @budget(max_heap_allocs: 0).
+
+priv const PORTAL_CONE_MARGIN: f32 = 0.5
+
+@repr(C) @derive(Copy)
+pub struct FrustumPlanes {
+    // Six inward-facing unit planes (nx, ny, nz, d): left, right, bottom, top, near, far.
+    pub planes: [math.Vec4; 6] = [math.Vec4.ZERO; 6]
+}
+
+priv fn normalize_plane(a: f32, b: f32, c: f32, d: f32) -> math.Vec4 {
+    let len_sq = a * a + b * b + c * c
+    if !std.f32.is_finite(len_sq) || len_sq <= 1e-12 {
+        return math.Vec4.ZERO
+    }
+    let inv = 1.0 / std.f32.sqrt(len_sq)
+    math.Vec4.new(a * inv, b * inv, c * inv, d * inv)
+}
+
+/// Extracts the 6 inward-facing world-space frustum planes from `view_proj = proj * view`
+/// in OpenGL/WebGL clip space ([-w, +w] on x, y, z) using Gribb-Hartmann row combinations.
+pub fn extract_frustum_planes(view_proj: math.Mat4) -> FrustumPlanes {
+    let r0x = view_proj.x_axis.x
+    let r0y = view_proj.y_axis.x
+    let r0z = view_proj.z_axis.x
+    let r0w = view_proj.w_axis.x
+
+    let r1x = view_proj.x_axis.y
+    let r1y = view_proj.y_axis.y
+    let r1z = view_proj.z_axis.y
+    let r1w = view_proj.w_axis.y
+
+    let r2x = view_proj.x_axis.z
+    let r2y = view_proj.y_axis.z
+    let r2z = view_proj.z_axis.z
+    let r2w = view_proj.w_axis.z
+
+    let r3x = view_proj.x_axis.w
+    let r3y = view_proj.y_axis.w
+    let r3z = view_proj.z_axis.w
+    let r3w = view_proj.w_axis.w
+
+    FrustumPlanes {
+        planes: [
+            // Left: row3 + row0 >= 0
+            normalize_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+            // Right: row3 - row0 >= 0
+            normalize_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+            // Bottom: row3 + row1 >= 0
+            normalize_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+            // Top: row3 - row1 >= 0
+            normalize_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+            // Near: row3 + row2 >= 0
+            normalize_plane(r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w),
+            // Far: row3 - row2 >= 0
+            normalize_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+        ],
+    }
+}
+
+/// Transforms a local bounding sphere `[cx, cy, cz, radius]` by column-major `model_cols`,
+/// scaling radius conservatively by the maximum basis-column length.
+pub fn transform_bounding_sphere(model_cols: [f32; 16], local_bs: [f32; 4]) -> (math.Vec3, f32) {
+    let lx = local_bs[0u64]
+    let ly = local_bs[1u64]
+    let lz = local_bs[2u64]
+    let lr = std.f32.max(0.0, local_bs[3u64])
+
+    let wx = model_cols[0u64] * lx + model_cols[4u64] * ly + model_cols[8u64] * lz + model_cols[12u64]
+    let wy = model_cols[1u64] * lx + model_cols[5u64] * ly + model_cols[9u64] * lz + model_cols[13u64]
+    let wz = model_cols[2u64] * lx + model_cols[6u64] * ly + model_cols[10u64] * lz + model_cols[14u64]
+
+    let sx = std.f32.sqrt(
+        model_cols[0u64] * model_cols[0u64]
+            + model_cols[1u64] * model_cols[1u64]
+            + model_cols[2u64] * model_cols[2u64],
+    )
+    let sy = std.f32.sqrt(
+        model_cols[4u64] * model_cols[4u64]
+            + model_cols[5u64] * model_cols[5u64]
+            + model_cols[6u64] * model_cols[6u64],
+    )
+    let sz = std.f32.sqrt(
+        model_cols[8u64] * model_cols[8u64]
+            + model_cols[9u64] * model_cols[9u64]
+            + model_cols[10u64] * model_cols[10u64],
+    )
+    let max_scale = std.f32.max(sx, std.f32.max(sy, sz))
+    (math.Vec3.new(wx, wy, wz), lr * max_scale)
+}
+
+/// Returns true if the world-space sphere intersects or lies inside all 6 frustum planes.
+pub fn sphere_in_frustum(frustum: FrustumPlanes, center: math.Vec3, radius: f32) -> bool {
+    if !center.is_finite() || !std.f32.is_finite(radius) {
+        return true
+    }
+    let r = std.f32.max(0.0, radius)
+    for i in 0u64..6u64 {
+        let p = frustum.planes[i]
+        let dist = p.x * center.x + p.y * center.y + p.z * center.z + p.w
+        if dist < -r {
+            return false
+        }
+    }
+    true
+}
+
+/// Conservative 3D Entry Portal iris-cone visibility test for portal-clipped batches:
+/// When `camera_pos.z > 0.25` and `BATCH_FLAG_PORTAL_CLIP` is set, culls batches whose
+/// world bounding sphere lies strictly behind `z = 0` (`world_center.z + world_radius <= 0.0`)
+/// and whose perspective projection onto `z = 0` cannot intersect the circular portal aperture
+/// (`aperture_world_radius + PORTAL_CONE_MARGIN`). Never culls sky domes or straddling batches.
+pub fn sphere_passes_portal_cone_cull(
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    world_center: math.Vec3,
+    world_radius: f32,
+    flags: u32,
+    sky_portal_mode: f32,
+) -> bool {
+    if sky_portal_mode > 0.5 {
+        return true
+    }
+    if (flags & BATCH_FLAG_PORTAL_CLIP) == 0u32 {
+        return true
+    }
+    if camera_pos.z <= INNER_SKY_PORTAL_CROSSING_Z {
+        return true
+    }
+    if !world_center.is_finite() || !std.f32.is_finite(world_radius) {
+        return true
+    }
+
+    let r = std.f32.max(0.0, world_radius)
+    if world_center.z + r > 0.0 {
+        return true
+    }
+
+    if aperture_world_radius <= INNER_SKY_PORTAL_SEALED_RADIUS {
+        return false
+    }
+
+    let dz = camera_pos.z - world_center.z
+    let dz_near = camera_pos.z - (world_center.z + r)
+    if dz <= 1e-4 || dz_near <= 1e-4 {
+        return true
+    }
+
+    let t_center = camera_pos.z / dz
+    let hx = camera_pos.x + (world_center.x - camera_pos.x) * t_center
+    let hy = camera_pos.y + (world_center.y - camera_pos.y) * t_center
+    let h_dist = std.f32.hypot(hx, hy)
+
+    let r_ap = aperture_world_radius + PORTAL_CONE_MARGIN
+    if h_dist <= r_ap {
+        return true
+    }
+
+    // Exact Cauchy-Schwarz upper bound on perspective-projected sphere radius onto z = 0:
+    // |hit_xy(P) - H| <= r * (cam.z / (cam.z - (sz + r))) * (|S - cam| / (cam.z - sz))
+    let dx = world_center.x - camera_pos.x
+    let dy = world_center.y - camera_pos.y
+    let dist_cam = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let r_proj = r * (camera_pos.z / dz_near) * (dist_cam / dz)
+    (h_dist - r_proj) <= r_ap
+}
+
+/// Evaluates whether a single DrawBatch survives both 6-plane frustum and Entry Portal iris-cone culling.
+pub fn batch_is_visible(
+    frustum: FrustumPlanes,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    batch: DrawBatch,
+) -> bool {
+    if batch.stroke_count == 0u32 || batch.opacity <= 0.001 {
+        return false
+    }
+    // Sky domes surround the viewer and manage dual-threshold visibility explicitly
+    if batch.sky_portal_mode > 0.5 {
+        return true
+    }
+
+    let (world_center, world_radius) = transform_bounding_sphere(batch.model_matrix, batch.bounding_sphere)
+    if !sphere_in_frustum(frustum, world_center, world_radius) {
+        return false
+    }
+    sphere_passes_portal_cone_cull(
+        camera_pos,
+        aperture_world_radius,
+        world_center,
+        world_radius,
+        batch.flags,
+        batch.sky_portal_mode,
+    )
+}
+
+/// In-place zero-allocation compaction of `plan.batches[0..plan.batch_count]` removing batches
+/// outside the 6-plane camera frustum or outside the Entry Portal iris cone.
+@budget(max_heap_allocs: 0)
+pub fn cull_frame_plan_batches(
+    view_proj: math.Mat4,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    mut plan: FramePlan,
+) {
+    let count = if plan.batch_count > MAX_DRAW_BATCHES {
+        MAX_DRAW_BATCHES
+    } else {
+        plan.batch_count
+    }
+    if count == 0u32 {
+        return
+    }
+
+    let frustum = extract_frustum_planes(view_proj)
+    let write_idx: u32 = 0u32
+    for i in 0u32..count {
+        let b = plan.batches[i.to_u64()]
+        if batch_is_visible(frustum, camera_pos, aperture_world_radius, b) {
+            if write_idx != i {
+                plan.batches[write_idx.to_u64()] = b
+            }
+            write_idx += 1u32
+        }
+    }
+    plan.batch_count = write_idx
+}
