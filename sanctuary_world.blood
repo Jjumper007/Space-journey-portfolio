@@ -77,6 +77,7 @@ pub struct SanctuaryWorldState {
     pub awaken_age: [f32; 7] = [0.0; 7]
     pub pulse_boost: [f32; 7] = [0.0; 7]
     pub awakened_ever: [u32; 7] = [0u32; 7]
+    pub aya_arbiter: AyaArbiterState = AyaArbiterState.new()
 }
 
 @repr(C) @derive(Copy)
@@ -515,7 +516,7 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
         }
     }
 
-    // 2b. Python & AI Companion Robot Point Light Slot 3
+    // 2c. Python & AI Companion Robot Point Light Slot 3
     if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_PYTHON_AI)) != 0u32 {
         let py_idx = SANCTUARY_ID_PYTHON_AI.to_u64()
         write_companion_robot_point_light(
@@ -523,6 +524,19 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
             world.awaken[py_idx],
             world.pulse_boost[py_idx],
             cam_dists[py_idx],
+            mut plan,
+        )
+    }
+
+    // 2d. AYA Old-Code Arbiter Dynamic Point Light Slot 4 (Alarm Vermilion <-> Equilibrium Emerald <-> Gilt)
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_AYA)) != 0u32 {
+        let aya_idx = SANCTUARY_ID_AYA.to_u64()
+        write_aya_point_light_slot4(
+            sanctuaries[aya_idx],
+            world.aya_arbiter,
+            cam_dists[aya_idx],
+            world.awaken[aya_idx],
+            world.pulse_boost[aya_idx],
             mut plan,
         )
     }
@@ -581,6 +595,16 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
                         time_sec,
                         reduced_motion,
                     )
+                } else if sid == SANCTUARY_ID_AYA {
+                    compute_aya_layer_opacity(
+                        layer.blend_mode,
+                        layer.layer_role,
+                        awaken_val,
+                        pulse_val,
+                        world.aya_arbiter,
+                        time_sec,
+                        reduced_motion,
+                    )
                 } else {
                     compute_sanctuary_layer_opacity(
                         sid,
@@ -605,6 +629,14 @@ pub fn step_and_emit_sanctuary_worlds_with_robot(
                         desc,
                         layer.layer_role,
                         robot,
+                        time_sec,
+                        reduced_motion,
+                    )
+                } else if sid == SANCTUARY_ID_AYA {
+                    compute_aya_layer_model_matrix(
+                        desc,
+                        layer.layer_role,
+                        world.aya_arbiter,
                         time_sec,
                         reduced_motion,
                     )
