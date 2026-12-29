@@ -44,6 +44,7 @@ pub struct EngineState {
     pub editorial: EditorialState = EditorialState {}
     pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
     pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
+    pub aya_arbiter: AyaArbiterState = AyaArbiterState.new()
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
@@ -93,6 +94,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.editorial = EditorialState.new()
     engine.sanctuaries = [SanctuaryDesc {}; 7]
     engine.sanctuary_world = SanctuaryWorldState {}
+    engine.aya_arbiter = AyaArbiterState.new()
     init_one_thread_curve(mut engine.one_thread)
     init_portfolio_story(engine.one_thread, mut engine.story)
     init_glider_runtime(mut engine.glider)
@@ -513,6 +515,35 @@ priv fn step_frame(
     )
     let pose = flight_frame.camera_pose
 
+    // 1b. AYA Old-Code Arbiter 3D hover/click picking + rigid-body suspension kinematics
+    let aya_hovered_target: u32 = 0u32
+    if (engine.sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_AYA)) != 0u32
+        && !is_sealed_behind_entry_portal(pose.position.z, pose.threshold.aperture_world_radius)
+    {
+        let aya_spec = sanctuary_fan_spec(SANCTUARY_ID_AYA)
+        let aya_cam_dist = pose.position.sub(aya_spec.position).length()
+        aya_hovered_target = step_aya_pointer_interaction(
+            engine.sanctuaries[SANCTUARY_ID_AYA.to_u64()],
+            engine.aya_arbiter,
+            pose,
+            input,
+            aya_cam_dist,
+            mut engine.editorial,
+        )
+    }
+    let is_aya_act3 = flight_frame.active_sanctuary_id == SANCTUARY_ID_AYA
+        && flight_frame.active_act == 2u32
+    step_aya_arbiter(
+        mut engine.aya_arbiter,
+        engine.editorial.selected_option[SANCTUARY_ID_AYA.to_u64()],
+        is_aya_act3,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+        input.shot_preset_id,
+    )
+    engine.sanctuary_world.aya_arbiter = engine.aya_arbiter
+
     engine.last_time_sec = time_sec
     engine.frame_index += 1u32
 
@@ -577,7 +608,7 @@ priv fn step_frame(
     plan.batch_count = 0u32
     plan.dynamic_stroke_count = 0u32
     plan.pass_through_quad_count = 0u32
-    plan.hovered_target_id = 0u32
+    plan.hovered_target_id = aya_hovered_target
     plan.shot_ready = 0u32
     plan.audio_flags = 0u32
     plan.quality_tier = active_tier

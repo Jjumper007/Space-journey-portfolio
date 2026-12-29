@@ -1,0 +1,865 @@
+namespace painted_ignition
+
+// AYA Old-Code Arbiter Rigid-Body Suspension Kinematics, Dynamic Alarm <-> Equilibrium <-> Gilt
+// Point Light (Slot 4), and Allocation-Free 3D Pan / Review-Tier Monolith Picking.
+//
+// Strictly @repr(C) @derive(Copy) and @budget(max_heap_allocs: 0).
+
+pub const ACTION_POINTER_CLICK_3D: u32 = 10u32
+
+// Disjoint AYA 3D hover target IDs (20..27), composable with Sanctuary (1..7) and Robot (10) IDs
+pub const HOVER_TARGET_AYA_OLD_PAN: u32 = 20u32
+pub const HOVER_TARGET_AYA_NEW_PAN: u32 = 21u32
+pub const HOVER_TARGET_AYA_TIER_1: u32 = 22u32
+pub const HOVER_TARGET_AYA_TIER_2: u32 = 23u32
+pub const HOVER_TARGET_AYA_TIER_3: u32 = 24u32
+pub const HOVER_TARGET_AYA_TIER_4: u32 = 25u32
+pub const HOVER_TARGET_AYA_TIER_5: u32 = 26u32
+pub const HOVER_TARGET_AYA_TIER_6: u32 = 27u32
+
+// Canonical 4 audit cases (aligned with editorial.js AYA_CASES order)
+pub const AYA_CASE_2297: u32 = 0u32 // -14 deg, Tier 1, alarm 1.00
+pub const AYA_CASE_2283: u32 = 1u32 // -10 deg, Tiers 1 & 3, alarm 0.82
+pub const AYA_CASE_2234: u32 = 2u32 // -12 deg, Tiers 1 & 2, alarm 0.92
+pub const AYA_CASE_2129: u32 = 3u32 //   0 deg, Tiers 3 & 4, equilibrium 1.00
+
+pub const AYA_TILT_2297_RAD: f32 = -14.0 * DEG_TO_RAD
+pub const AYA_TILT_2283_RAD: f32 = -10.0 * DEG_TO_RAD
+pub const AYA_TILT_2234_RAD: f32 = -12.0 * DEG_TO_RAD
+pub const AYA_TILT_2129_RAD: f32 = 0.0
+
+// Rigid-body spring-damper parameters (reference-digest.md Section 5)
+pub const AYA_SPRING_K: f32 = 42.0
+pub const AYA_DAMPING_C: f32 = 10.8
+pub const AYA_CASE_IMPULSE: f32 = 0.26
+pub const AYA_SUBSTEP_MAX_DT: f32 = 0.025
+pub const AYA_BLEND_RATE: f32 = 6.8
+
+// Canonical fallback pivots when SanctuaryDesc.pivots is zeroed in unit tests
+pub const AYA_DEFAULT_BEAM_X: f32 = 0.0
+pub const AYA_DEFAULT_BEAM_Y: f32 = 5.2
+pub const AYA_DEFAULT_BEAM_Z: f32 = -0.4
+pub const AYA_DEFAULT_ARM_HALF_SPAN: f32 = 3.4
+pub const AYA_DEFAULT_PAN_DROP: f32 = 2.3
+pub const AYA_DEFAULT_SWEEP_CROWN_X: f32 = 0.0
+pub const AYA_DEFAULT_SWEEP_CROWN_Y: f32 = 7.6
+pub const AYA_DEFAULT_SWEEP_CROWN_Z: f32 = -0.4
+pub const AYA_DEFAULT_SIGNOFF_X: f32 = -1.6
+pub const AYA_DEFAULT_SIGNOFF_Y: f32 = 0.56
+pub const AYA_DEFAULT_SIGNOFF_Z: f32 = 8.5
+
+// Point Light Slot 4 (AYA Arbiter dynamic light)
+pub const AYA_LIGHT_SLOT_INDEX: u64 = 4u64
+pub const AYA_LIGHT_RANGE: f32 = 28.0
+pub const AYA_LIGHT_MAX_DIST: f32 = 78.0
+pub const AYA_LIGHT_FADE_SPAN: f32 = 28.0
+pub const AYA_COLOR_ALARM_HEX: u32 = 0xFF_6E48u32
+pub const AYA_COLOR_EQUILIBRIUM_HEX: u32 = 0x4C_E0B3u32
+pub const AYA_COLOR_GILT_HEX: u32 = 0xFF_D28Au32
+
+// 3D hitbox dimensions (AYA diorama-local space)
+priv const AYA_PAN_HIT_RADIUS: f32 = 1.35
+priv const AYA_PAN_HIT_HALF_HEIGHT: f32 = 1.30 // full height = 2.6
+priv const AYA_PAN_HIT_LOCAL_Y: f32 = 0.75
+priv const AYA_TIER_HIT_HALF_XZ: f32 = 0.65 // full width/depth = 1.3
+priv const AYA_TIER_BASE_Y: f32 = 1.45
+priv const AYA_TIER_MIN_HEIGHT: f32 = 2.2
+priv const AYA_PICK_MAX_CAM_DIST: f32 = 85.0
+priv const AYA_PICK_MAX_RAY_T: f32 = 120.0
+priv const AYA_TAU: f32 = 6.28318530718
+
+@repr(C) @derive(Copy)
+pub struct AyaCaseTarget {
+    pub tilt_rad: f32 = AYA_TILT_2297_RAD
+    pub alarm: f32 = 1.0
+    pub equilibrium: f32 = 0.0
+    pub sweep_rate: f32 = 3.6
+    pub sweep_surge: f32 = 1.0
+    pub tier_targets: [f32; 6] = [1.0, 0.08, 0.08, 0.08, 0.08, 0.08]
+}
+
+@repr(C) @derive(Copy)
+pub struct AyaPivots {
+    pub beam_pivot: math.Vec3 = math.Vec3.new(AYA_DEFAULT_BEAM_X, AYA_DEFAULT_BEAM_Y, AYA_DEFAULT_BEAM_Z)
+    pub arm_half_span: f32 = AYA_DEFAULT_ARM_HALF_SPAN
+    pub pan_drop: f32 = AYA_DEFAULT_PAN_DROP
+    pub sweep_crown_center: math.Vec3 = math.Vec3.new(AYA_DEFAULT_SWEEP_CROWN_X, AYA_DEFAULT_SWEEP_CROWN_Y, AYA_DEFAULT_SWEEP_CROWN_Z)
+    pub signoff_stone_anchor: math.Vec3 = math.Vec3.new(AYA_DEFAULT_SIGNOFF_X, AYA_DEFAULT_SIGNOFF_Y, AYA_DEFAULT_SIGNOFF_Z)
+    pub tier_anchors: [math.Vec3; 6] = [
+        math.Vec3.new(-4.4589, 6.71, -2.6014),
+        math.Vec3.new(-3.1091, 6.11, -3.8914),
+        math.Vec3.new(-1.2217, 5.56, -4.6297),
+        math.Vec3.new(1.2217, 5.01, -4.6297),
+        math.Vec3.new(3.1091, 4.51, -3.8914),
+        math.Vec3.new(4.4589, 4.01, -2.6014),
+    ]
+}
+
+@repr(C) @derive(Copy)
+pub struct AyaArbiterState {
+    pub active_case: u32 = AYA_CASE_2297
+    pub is_act3: u32 = 0u32
+    pub tilt_rad: f32 = AYA_TILT_2297_RAD
+    pub tilt_vel: f32 = 0.0
+    pub effective_tilt_rad: f32 = AYA_TILT_2297_RAD
+    pub alarm_blend: f32 = 1.0
+    pub equilibrium_blend: f32 = 0.0
+    pub signoff_glow: f32 = 0.28
+    pub sweep_phase: f32 = 0.0
+    pub sweep_pulse: f32 = 0.5
+    pub tier_opacities: [f32; 6] = [1.0, 0.08, 0.08, 0.08, 0.08, 0.08]
+}
+
+pub fn AyaArbiterState.new() -> AyaArbiterState {
+    AyaArbiterState {}
+}
+
+priv fn clamp_aya_case(case_idx: u32) -> u32 {
+    if case_idx >= AYA_CASE_COUNT {
+        AYA_CASE_COUNT - 1u32
+    } else {
+        case_idx
+    }
+}
+
+/// Returns the canonical target kinematics, alarm/equilibrium weights, sweep speed, and
+/// six-tier activation levels for each of AYA's four Junction 2026 audit cases (0..3).
+@budget(max_heap_allocs: 0)
+pub fn aya_case_target(case_idx: u32) -> AyaCaseTarget {
+    match clamp_aya_case(case_idx) {
+        AYA_CASE_2297 => AyaCaseTarget {
+            tilt_rad: AYA_TILT_2297_RAD,
+            alarm: 1.00,
+            equilibrium: 0.0,
+            sweep_rate: 3.6,
+            sweep_surge: 1.00,
+            tier_targets: [1.0, 0.08, 0.08, 0.08, 0.08, 0.08],
+        },
+        AYA_CASE_2283 => AyaCaseTarget {
+            tilt_rad: AYA_TILT_2283_RAD,
+            alarm: 0.82,
+            equilibrium: 0.0,
+            sweep_rate: 2.6,
+            sweep_surge: 0.78,
+            tier_targets: [1.0, 0.08, 0.94, 0.08, 0.08, 0.08],
+        },
+        AYA_CASE_2234 => AyaCaseTarget {
+            tilt_rad: AYA_TILT_2234_RAD,
+            alarm: 0.92,
+            equilibrium: 0.0,
+            sweep_rate: 3.1,
+            sweep_surge: 0.88,
+            tier_targets: [1.0, 0.96, 0.08, 0.08, 0.08, 0.08],
+        },
+        _ => AyaCaseTarget {
+            tilt_rad: AYA_TILT_2129_RAD,
+            alarm: 0.00,
+            equilibrium: 1.0,
+            sweep_rate: 1.4,
+            sweep_surge: 0.52,
+            tier_targets: [0.08, 0.08, 0.92, 0.92, 0.08, 0.08],
+        },
+    }
+}
+
+priv fn default_tier_anchor(idx: u64) -> math.Vec3 {
+    match idx {
+        0u64 => math.Vec3.new(-4.4589, 6.71, -2.6014),
+        1u64 => math.Vec3.new(-3.1091, 6.11, -3.8914),
+        2u64 => math.Vec3.new(-1.2217, 5.56, -4.6297),
+        3u64 => math.Vec3.new(1.2217, 5.01, -4.6297),
+        4u64 => math.Vec3.new(3.1091, 4.51, -3.8914),
+        _ => math.Vec3.new(4.4589, 4.01, -2.6014),
+    }
+}
+
+priv fn pivot_vec3_or_default(pivots: [f32; 64], base: u64, fallback: math.Vec3) -> math.Vec3 {
+    let x = pivots[base + 0u64]
+    let y = pivots[base + 1u64]
+    let z = pivots[base + 2u64]
+    if std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
+        && (x * x + y * y + z * z) > 1e-6
+    {
+        math.Vec3.new(x, y, z)
+    } else {
+        fallback
+    }
+}
+
+/// Reads baked AYA pivots from `SanctuaryDesc.pivots` with canonical defaults when zeroed.
+@budget(max_heap_allocs: 0)
+pub fn extract_aya_pivots(desc: SanctuaryDesc) -> AyaPivots {
+    let bp = pivot_vec3_or_default(
+        desc.pivots,
+        0u64,
+        math.Vec3.new(AYA_DEFAULT_BEAM_X, AYA_DEFAULT_BEAM_Y, AYA_DEFAULT_BEAM_Z),
+    )
+    let raw_span = desc.pivots[3u64]
+    let span = if std.f32.is_finite(raw_span) && raw_span > 0.01 {
+        raw_span
+    } else {
+        AYA_DEFAULT_ARM_HALF_SPAN
+    }
+    let raw_drop = desc.pivots[7u64]
+    let drop = if std.f32.is_finite(raw_drop) && raw_drop > 0.01 {
+        raw_drop
+    } else {
+        AYA_DEFAULT_PAN_DROP
+    }
+    let sc = pivot_vec3_or_default(
+        desc.pivots,
+        12u64,
+        math.Vec3.new(AYA_DEFAULT_SWEEP_CROWN_X, AYA_DEFAULT_SWEEP_CROWN_Y, AYA_DEFAULT_SWEEP_CROWN_Z),
+    )
+    let ss = pivot_vec3_or_default(
+        desc.pivots,
+        16u64,
+        math.Vec3.new(AYA_DEFAULT_SIGNOFF_X, AYA_DEFAULT_SIGNOFF_Y, AYA_DEFAULT_SIGNOFF_Z),
+    )
+
+    let tiers: [math.Vec3; 6] = [
+        pivot_vec3_or_default(desc.pivots, 20u64, default_tier_anchor(0u64)),
+        pivot_vec3_or_default(desc.pivots, 24u64, default_tier_anchor(1u64)),
+        pivot_vec3_or_default(desc.pivots, 28u64, default_tier_anchor(2u64)),
+        pivot_vec3_or_default(desc.pivots, 32u64, default_tier_anchor(3u64)),
+        pivot_vec3_or_default(desc.pivots, 36u64, default_tier_anchor(4u64)),
+        pivot_vec3_or_default(desc.pivots, 40u64, default_tier_anchor(5u64)),
+    ]
+
+    AyaPivots {
+        beam_pivot: bp,
+        arm_half_span: span,
+        pan_drop: drop,
+        sweep_crown_center: sc,
+        signoff_stone_anchor: ss,
+        tier_anchors: tiers,
+    }
+}
+
+/// Computes live gravity-suspended local positions of `(old_pan, new_pan)` in AYA diorama space.
+@budget(max_heap_allocs: 0)
+pub fn compute_aya_pan_local_positions(pivots: AyaPivots, theta: f32) -> (math.Vec3, math.Vec3) {
+    let (s, c) = std.f32.sin_cos(theta)
+    let dx = pivots.arm_half_span * c
+    let dy = pivots.arm_half_span * s
+    let bp = pivots.beam_pivot
+    let old_pan = math.Vec3.new(bp.x - dx, bp.y - dy - pivots.pan_drop, bp.z)
+    let new_pan = math.Vec3.new(bp.x + dx, bp.y + dy - pivots.pan_drop, bp.z)
+    (old_pan, new_pan)
+}
+
+/// Steps AYA's deterministic spring-damper rigid-body balance beam, case-transition impulse,
+/// exponential alarm/equilibrium/signoff/six-tier damping, and sweep-crown pulse with zero allocs.
+@budget(max_heap_allocs: 0)
+pub fn step_aya_arbiter(
+    mut state: AyaArbiterState,
+    target_case: u32,
+    is_act3: bool,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+) {
+    let next_case = clamp_aya_case(target_case)
+    let target = aya_case_target(next_case)
+    let target_signoff: f32 = if is_act3 { 1.0 } else { 0.28 }
+    state.is_act3 = if is_act3 { 1u32 } else { 0u32 }
+
+    if shot_preset_id != 0u32 {
+        state.active_case = next_case
+        state.tilt_rad = target.tilt_rad
+        state.tilt_vel = 0.0
+        state.effective_tilt_rad = target.tilt_rad
+        state.alarm_blend = target.alarm
+        state.equilibrium_blend = target.equilibrium
+        state.signoff_glow = target_signoff
+        state.sweep_pulse = 0.5
+        for i in 0u64..6u64 {
+            state.tier_opacities[i] = target.tier_targets[i]
+        }
+        return
+    }
+
+    // Apply physical angular velocity impulse on audit case transitions
+    if next_case != state.active_case {
+        let diff = target.tilt_rad - state.tilt_rad
+        let dir: f32 = if std.f32.abs(diff) > 1e-5 {
+            if diff > 0.0 { 1.0 } else { -1.0 }
+        } else if target.equilibrium > 0.5 {
+            1.0
+        } else {
+            -1.0
+        }
+        state.tilt_vel += dir * AYA_CASE_IMPULSE
+        state.active_case = next_case
+    }
+
+    let safe_dt = if std.f32.is_finite(dt_sec) { dt_sec } else { 0.0 }
+    let dt = std.f32.clamp(safe_dt, 0.0, 0.1)
+
+    // Sub-stepped semi-implicit Euler integration (sub_dt <= 0.025s for unconditional stability)
+    if dt > 0.0 {
+        let steps: u32 = if dt > 0.075 {
+            4u32
+        } else if dt > 0.05 {
+            3u32
+        } else if dt > AYA_SUBSTEP_MAX_DT {
+            2u32
+        } else {
+            1u32
+        }
+        let sub_dt = dt / steps.to_f32()
+        for _ in 0u32..steps {
+            let accel = (target.tilt_rad - state.tilt_rad) * AYA_SPRING_K
+                - state.tilt_vel * AYA_DAMPING_C
+            state.tilt_vel += accel * sub_dt
+            state.tilt_rad += state.tilt_vel * sub_dt
+        }
+
+        let alpha = 1.0 - std.f32.exp(-dt * AYA_BLEND_RATE)
+        state.alarm_blend = std.f32.lerp(state.alarm_blend, target.alarm, alpha)
+        state.equilibrium_blend = std.f32.lerp(state.equilibrium_blend, target.equilibrium, alpha)
+        state.signoff_glow = std.f32.lerp(state.signoff_glow, target_signoff, alpha)
+        for i in 0u64..6u64 {
+            state.tier_opacities[i] = std.f32.lerp(
+                state.tier_opacities[i],
+                target.tier_targets[i],
+                alpha,
+            )
+        }
+
+        if !reduced_motion {
+            state.sweep_phase += dt * target.sweep_rate
+            if state.sweep_phase >= AYA_TAU {
+                state.sweep_phase -= AYA_TAU * std.f32.floor(state.sweep_phase / AYA_TAU)
+            }
+        }
+    }
+
+    let safe_t = if std.f32.is_finite(time_sec) { time_sec } else { 0.0 }
+    let sway_amp: f32 = if target.equilibrium > 0.5 { 0.0028 } else { 0.01 }
+    let sway = if reduced_motion {
+        0.0
+    } else {
+        std.f32.sin(safe_t * 0.75) * sway_amp
+    }
+    state.effective_tilt_rad = state.tilt_rad + sway
+    state.sweep_pulse = if reduced_motion {
+        0.5
+    } else {
+        0.5 + 0.5 * std.f32.sin(state.sweep_phase)
+    }
+}
+
+/// Computes the articulated world-space model matrix for any AYA layer (`roles 0..2, 40..50`):
+/// - `ROLE_AYA_BEAM (41)`: pivots at `beamPivot`, rotates around local +Z by `effective_tilt_rad`
+/// - `ROLE_AYA_OLD_PAN (42)` & `ROLE_AYA_NEW_PAN (43)`: hang strictly vertically (`up == [0, 1, 0]`)
+///   from the moving beam ends with zero local tilt
+/// - `ROLE_AYA_SWEEP_STREAM (44)`: pulses vertically anchored to `sweepCrownCenter.y`
+/// - `ROLE_AYA_SIGNOFF_STONE (40)` & `ROLE_AYA_TIER_GLOW_1..6 (45..50)`: anchored in AYA diorama frame
+@budget(max_heap_allocs: 0)
+pub fn compute_aya_layer_model_matrix(
+    desc: SanctuaryDesc,
+    layer_role: u32,
+    state: AyaArbiterState,
+    _time_sec: f32,
+    _reduced_motion: bool,
+) -> [f32; 16] {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_AYA)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let base_rot = math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw)
+    let pivots = extract_aya_pivots(desc)
+    let theta = state.effective_tilt_rad
+
+    if layer_role == ROLE_AYA_BEAM {
+        let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, pivots.beam_pivot)
+        let tilt_rot = math.Quat.from_axis_angle(math.Vec3.Z, theta)
+        let world_rot = base_rot.mul(tilt_rot)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            world_rot,
+            world_pos,
+        ))
+    }
+
+    if layer_role == ROLE_AYA_OLD_PAN || layer_role == ROLE_AYA_NEW_PAN {
+        let (old_pan_local, new_pan_local) = compute_aya_pan_local_positions(pivots, theta)
+        let local_pos = if layer_role == ROLE_AYA_OLD_PAN { old_pan_local } else { new_pan_local }
+        let world_pos = local_to_world_point(base_pos, spec.diorama_yaw, local_pos)
+        // Strict vertical suspension under gravity: pure dioramaYaw around +Y, zero local X/Z tilt
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            base_rot,
+            world_pos,
+        ))
+    }
+
+    if layer_role == ROLE_AYA_SWEEP_STREAM {
+        let target = aya_case_target(state.active_case)
+        let crown_y = pivots.sweep_crown_center.y
+        let scale_y = 0.985 + state.sweep_pulse * (0.028 + target.sweep_surge * 0.022)
+        let pos_y = crown_y * (1.0 - scale_y)
+        let world_pos = math.Vec3.new(base_pos.x, base_pos.y + pos_y, base_pos.z)
+        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+            math.Vec3.new(1.0, scale_y, 1.0),
+            base_rot,
+            world_pos,
+        ))
+    }
+
+    // Default diorama frame (solid, water, glow, signoff_stone, tier_glow_1..6)
+    mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+        math.Vec3.ONE,
+        base_rot,
+        base_pos,
+    ))
+}
+
+/// Computes per-layer opacity for AYA, including exponentially damped six-tier monolith glows
+/// with active-tier shimmer, sweep-crown surge intensity, and Act 3 signoff glow accentuation.
+@budget(max_heap_allocs: 0)
+pub fn compute_aya_layer_opacity(
+    layer_blend: u32,
+    layer_role: u32,
+    awaken: f32,
+    pulse_boost: f32,
+    state: AyaArbiterState,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> f32 {
+    if layer_blend == BLEND_OPAQUE {
+        return 1.0
+    }
+
+    let pulse_lift = 1.0 + pulse_boost * 0.65
+    if layer_blend == BLEND_TRANSLUCENT {
+        return std.f32.clamp(0.36 + awaken * 0.54, 0.0, 1.0)
+    }
+
+    // BLEND_ADDITIVE
+    let add_opacity = std.f32.clamp((0.10 + awaken * 0.84) * pulse_lift, 0.0, 1.25)
+
+    if layer_role >= ROLE_AYA_TIER_GLOW_1 && layer_role <= ROLE_AYA_TIER_GLOW_6 {
+        let ti = (layer_role - ROLE_AYA_TIER_GLOW_1).to_u64()
+        let raw_level = state.tier_opacities[ti]
+        let shimmer: f32 = if !reduced_motion && raw_level > 0.5 {
+            1.0 + std.f32.sin(time_sec * 2.4 + ti.to_f32() * 0.85) * 0.06
+        } else {
+            1.0
+        }
+        let tier_level = raw_level * shimmer
+        return std.f32.clamp(add_opacity * (0.10 + tier_level * 1.12), 0.0, 1.35)
+    }
+
+    if layer_role == ROLE_AYA_SWEEP_STREAM {
+        let target = aya_case_target(state.active_case)
+        let surge_boost = 0.65 + 0.35 * state.sweep_pulse + target.sweep_surge * 0.25
+        return std.f32.clamp(add_opacity * surge_boost, 0.0, 1.35)
+    }
+
+    if layer_role == ROLE_GLOW {
+        // Subtle lift as Act 3 signoff stone accentuates
+        let signoff_lift = 0.88 + 0.24 * state.signoff_glow
+        return std.f32.clamp(add_opacity * signoff_lift, 0.0, 1.35)
+    }
+
+    add_opacity
+}
+
+/// Computes and writes AYA's dynamic Point Light (Slot 4) into `FramePlan`:
+/// blends smoothly in linear RGB between Equilibrium Emerald (#4ce0b3), Gilt Review (#ffd28a)
+/// in Act 3, and Alarm Vermilion (#ff6e48), while shifting light focus between the balance
+/// hub, the weighed-down new-code pan under alarm, and the signoff stone in Act 3.
+@budget(max_heap_allocs: 0)
+pub fn write_aya_point_light_slot4(
+    desc: SanctuaryDesc,
+    state: AyaArbiterState,
+    cam_dist: f32,
+    awaken: f32,
+    pulse_boost: f32,
+    mut plan: FramePlan,
+) {
+    if !std.f32.is_finite(cam_dist) || cam_dist >= AYA_LIGHT_MAX_DIST {
+        return
+    }
+    let falloff = std.f32.clamp((AYA_LIGHT_MAX_DIST - cam_dist) / AYA_LIGHT_FADE_SPAN, 0.0, 1.0)
+    if falloff <= 0.001 {
+        return
+    }
+
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_AYA)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let pivots = extract_aya_pivots(desc)
+    let (_, new_pan) = compute_aya_pan_local_positions(pivots, state.effective_tilt_rad)
+
+    let alarm = std.f32.clamp(state.alarm_blend, 0.0, 1.0)
+    let act3_blend = std.f32.clamp((state.signoff_glow - 0.28) / 0.72, 0.0, 1.0)
+    let gilt_mix = (1.0 - alarm) * (0.22 + act3_blend * 0.45)
+
+    let col_eq = hex_to_linear_rgb(AYA_COLOR_EQUILIBRIUM_HEX, 0.0)
+    let col_gilt = hex_to_linear_rgb(AYA_COLOR_GILT_HEX, 0.0)
+    let col_alarm = hex_to_linear_rgb(AYA_COLOR_ALARM_HEX, 0.0)
+    let col_lin = col_eq.lerp(col_gilt, gilt_mix).lerp(col_alarm, alarm)
+
+    let bp = pivots.beam_pivot
+    let ss = pivots.signoff_stone_anchor
+    let p_base = math.Vec3.new(bp.x, bp.y - 0.5, bp.z + 0.8)
+    let p_alarm = math.Vec3.new(new_pan.x, new_pan.y + 0.95, new_pan.z + 0.9)
+    let p_signoff = math.Vec3.new(ss.x, ss.y + 2.2, ss.z + 0.4)
+    let local_light = p_base.lerp(p_alarm, alarm * 0.9).lerp(p_signoff, act3_blend * 0.42)
+    let world_light = local_to_world_point(base_pos, spec.diorama_yaw, local_light)
+
+    let light_gain = 0.35 * alarm + 0.25 * state.equilibrium_blend + 0.30 * act3_blend + pulse_boost * 0.45
+    let awaken_scale = 0.35 + 0.65 * std.f32.clamp(awaken, 0.0, 1.0)
+    let intensity = (0.9 + light_gain * 1.45) * falloff * awaken_scale
+
+    let base = AYA_LIGHT_SLOT_INDEX * 4u64
+    plan.point_light_pos[base + 0u64] = world_light.x
+    plan.point_light_pos[base + 1u64] = world_light.y
+    plan.point_light_pos[base + 2u64] = world_light.z
+    plan.point_light_pos[base + 3u64] = 1.0 / (AYA_LIGHT_RANGE * AYA_LIGHT_RANGE)
+    plan.point_light_col[base + 0u64] = col_lin.x
+    plan.point_light_col[base + 1u64] = col_lin.y
+    plan.point_light_col[base + 2u64] = col_lin.z
+    plan.point_light_col[base + 3u64] = intensity
+}
+
+// ============================================================================
+// Allocation-Free 3D Raycast Hit-Testing (Pans + Six Review-Tier Monoliths)
+// ============================================================================
+
+/// Builds a world-space picking ray `(origin, unit_dir)` from camera pose and pointer NDC.
+@budget(max_heap_allocs: 0)
+pub fn compute_aya_pointer_ray(
+    pose: CameraPose,
+    ndc_x: f32,
+    ndc_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (math.Vec3, math.Vec3) {
+    let fwd = pose.forward.normalize_or_zero()
+    let up = pose.up.normalize_or_zero()
+    let right = fwd.cross(up).normalize_or_zero()
+    let ortho_up = right.cross(fwd).normalize_or_zero()
+
+    let vw = if std.f32.is_finite(viewport_width) && viewport_width > 1.0 {
+        viewport_width
+    } else {
+        1280.0
+    }
+    let vh = if std.f32.is_finite(viewport_height) && viewport_height > 1.0 {
+        viewport_height
+    } else {
+        720.0
+    }
+    let aspect = std.f32.clamp(vw / vh, 0.25, 8.0)
+    let nx = if std.f32.is_finite(ndc_x) { std.f32.clamp(ndc_x, -1.0, 1.0) } else { 0.0 }
+    let ny = if std.f32.is_finite(ndc_y) { std.f32.clamp(ndc_y, -1.0, 1.0) } else { 0.0 }
+
+    let tan_half_y = std.f32.tan(pose.fov_y_rad * 0.5)
+    let tan_half_x = tan_half_y * aspect
+    let raw_dir = fwd
+        .add(right.scale(nx * tan_half_x))
+        .add(ortho_up.scale(ny * tan_half_y))
+    let dir = if raw_dir.length_sq() > 1e-8 {
+        raw_dir.normalize_or_zero()
+    } else {
+        fwd
+    }
+    (pose.position, dir)
+}
+
+priv fn world_to_aya_local_ray(
+    base_pos: math.Vec3,
+    diorama_yaw: f32,
+    ray_origin: math.Vec3,
+    ray_dir: math.Vec3,
+) -> (math.Vec3, math.Vec3) {
+    let (s, c) = std.f32.sin_cos(diorama_yaw)
+    let dx = ray_origin.x - base_pos.x
+    let dy = ray_origin.y - base_pos.y
+    let dz = ray_origin.z - base_pos.z
+    let local_o = math.Vec3.new(dx * c - dz * s, dy, dx * s + dz * c)
+    let local_d = math.Vec3.new(
+        ray_dir.x * c - ray_dir.z * s,
+        ray_dir.y,
+        ray_dir.x * s + ray_dir.z * c,
+    )
+    (local_o, local_d)
+}
+
+/// Ray vs finite vertical cylinder centered at `center` with `radius` and `half_height`.
+/// Returns closest positive intersection distance `t`, or `-1.0` on miss.
+priv fn intersect_ray_vertical_cylinder(
+    ro: math.Vec3,
+    rd: math.Vec3,
+    center: math.Vec3,
+    radius: f32,
+    half_height: f32,
+) -> f32 {
+    let ox = ro.x - center.x
+    let oy = ro.y - center.y
+    let oz = ro.z - center.z
+    let r2 = radius * radius
+    let best_t: f32 = -1.0
+
+    // 1. Cylindrical side wall: (ox + t*rd.x)^2 + (oz + t*rd.z)^2 = r^2
+    let a = rd.x * rd.x + rd.z * rd.z
+    let b = 2.0 * (ox * rd.x + oz * rd.z)
+    let c = ox * ox + oz * oz - r2
+    if a > 1e-8 {
+        let disc = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let sq = std.f32.sqrt(disc)
+            let inv_2a = 0.5 / a
+            let t0 = (-b - sq) * inv_2a
+            if t0 > 0.0 {
+                let y0 = oy + t0 * rd.y
+                if std.f32.abs(y0) <= half_height {
+                    best_t = t0
+                }
+            }
+            let t1 = (-b + sq) * inv_2a
+            if t1 > 0.0 && (best_t < 0.0 || t1 < best_t) {
+                let y1 = oy + t1 * rd.y
+                if std.f32.abs(y1) <= half_height {
+                    best_t = t1
+                }
+            }
+        }
+    }
+
+    // 2. Top & bottom circular end caps: oy + t*rd.y = +/- half_height
+    if std.f32.abs(rd.y) > 1e-6 {
+        let t_top = (half_height - oy) / rd.y
+        if t_top > 0.0 && (best_t < 0.0 || t_top < best_t) {
+            let hx = ox + t_top * rd.x
+            let hz = oz + t_top * rd.z
+            if hx * hx + hz * hz <= r2 {
+                best_t = t_top
+            }
+        }
+        let t_bot = (-half_height - oy) / rd.y
+        if t_bot > 0.0 && (best_t < 0.0 || t_bot < best_t) {
+            let hx = ox + t_bot * rd.x
+            let hz = oz + t_bot * rd.z
+            if hx * hx + hz * hz <= r2 {
+                best_t = t_bot
+            }
+        }
+    }
+
+    best_t
+}
+
+/// Ray vs axis-aligned bounding box `[bmin, bmax]`. Returns nearest `t >= 0` or `-1.0` on miss.
+priv fn intersect_ray_aabb(
+    ro: math.Vec3,
+    rd: math.Vec3,
+    bmin: math.Vec3,
+    bmax: math.Vec3,
+) -> f32 {
+    let tmin: f32 = 0.0
+    let tmax: f32 = AYA_PICK_MAX_RAY_T
+
+    // X slab
+    if std.f32.abs(rd.x) < 1e-7 {
+        if ro.x < bmin.x || ro.x > bmax.x { return -1.0 }
+    } else {
+        let inv = 1.0 / rd.x
+        let t1 = (bmin.x - ro.x) * inv
+        let t2 = (bmax.x - ro.x) * inv
+        let lo = std.f32.min(t1, t2)
+        let hi = std.f32.max(t1, t2)
+        tmin = std.f32.max(tmin, lo)
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax { return -1.0 }
+    }
+
+    // Y slab
+    if std.f32.abs(rd.y) < 1e-7 {
+        if ro.y < bmin.y || ro.y > bmax.y { return -1.0 }
+    } else {
+        let inv = 1.0 / rd.y
+        let t1 = (bmin.y - ro.y) * inv
+        let t2 = (bmax.y - ro.y) * inv
+        let lo = std.f32.min(t1, t2)
+        let hi = std.f32.max(t1, t2)
+        tmin = std.f32.max(tmin, lo)
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax { return -1.0 }
+    }
+
+    // Z slab
+    if std.f32.abs(rd.z) < 1e-7 {
+        if ro.z < bmin.z || ro.z > bmax.z { return -1.0 }
+    } else {
+        let inv = 1.0 / rd.z
+        let t1 = (bmin.z - ro.z) * inv
+        let t2 = (bmax.z - ro.z) * inv
+        let lo = std.f32.min(t1, t2)
+        let hi = std.f32.max(t1, t2)
+        tmin = std.f32.max(tmin, lo)
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax { return -1.0 }
+    }
+
+    if tmax >= 0.0 { tmin } else { -1.0 }
+}
+
+/// Raycasts against AYA's live suspended `old_pan` (20), `new_pan` (21), and six review-tier
+/// monoliths `tier_1..6` (22..27). Returns `0` on miss or `20..27` for the closest hit.
+@budget(max_heap_allocs: 0)
+pub fn raycast_aya_arbiter(
+    desc: SanctuaryDesc,
+    state: AyaArbiterState,
+    ray_origin: math.Vec3,
+    ray_dir: math.Vec3,
+) -> u32 {
+    if !ray_origin.is_finite() || !ray_dir.is_finite() || ray_dir.length_sq() < 1e-8 {
+        return 0u32
+    }
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_AYA)
+    let go = math.Vec3.new(
+        desc.group_offset[0u64],
+        desc.group_offset[1u64],
+        desc.group_offset[2u64],
+    )
+    let base_pos = local_to_world_point(spec.position, spec.diorama_yaw, go)
+    let (local_o, local_d) = world_to_aya_local_ray(base_pos, spec.diorama_yaw, ray_origin, ray_dir)
+
+    let pivots = extract_aya_pivots(desc)
+    let (old_pan, new_pan) = compute_aya_pan_local_positions(pivots, state.effective_tilt_rad)
+
+    let best_target: u32 = 0u32
+    let best_t: f32 = AYA_PICK_MAX_RAY_T
+
+    // 1. Live Old-Code Pan cylinder hitbox (r = 1.35, h = 2.6 around local +0.75 Y)
+    let old_center = math.Vec3.new(old_pan.x, old_pan.y + AYA_PAN_HIT_LOCAL_Y, old_pan.z)
+    let t_old = intersect_ray_vertical_cylinder(
+        local_o,
+        local_d,
+        old_center,
+        AYA_PAN_HIT_RADIUS,
+        AYA_PAN_HIT_HALF_HEIGHT,
+    )
+    if t_old > 0.0 && t_old < best_t {
+        best_t = t_old
+        best_target = HOVER_TARGET_AYA_OLD_PAN
+    }
+
+    // 2. Live New-Code Pan cylinder hitbox (r = 1.35, h = 2.6 around local +0.75 Y)
+    let new_center = math.Vec3.new(new_pan.x, new_pan.y + AYA_PAN_HIT_LOCAL_Y, new_pan.z)
+    let t_new = intersect_ray_vertical_cylinder(
+        local_o,
+        local_d,
+        new_center,
+        AYA_PAN_HIT_RADIUS,
+        AYA_PAN_HIT_HALF_HEIGHT,
+    )
+    if t_new > 0.0 && t_new < best_t {
+        best_t = t_new
+        best_target = HOVER_TARGET_AYA_NEW_PAN
+    }
+
+    // 3. Six Review-Tier Monolith boxes (1.3 x max(2.2, topY - 1.45) x 1.3)
+    for ti in 0u32..6u32 {
+        let anchor = pivots.tier_anchors[ti.to_u64()]
+        let height = std.f32.max(AYA_TIER_MIN_HEIGHT, anchor.y - AYA_TIER_BASE_Y)
+        let bmin = math.Vec3.new(
+            anchor.x - AYA_TIER_HIT_HALF_XZ,
+            anchor.y - height,
+            anchor.z - AYA_TIER_HIT_HALF_XZ,
+        )
+        let bmax = math.Vec3.new(
+            anchor.x + AYA_TIER_HIT_HALF_XZ,
+            anchor.y,
+            anchor.z + AYA_TIER_HIT_HALF_XZ,
+        )
+        let t_tier = intersect_ray_aabb(local_o, local_d, bmin, bmax)
+        if t_tier > 0.0 && t_tier < best_t {
+            best_t = t_tier
+            best_target = HOVER_TARGET_AYA_TIER_1 + ti
+        }
+    }
+
+    best_target
+}
+
+/// Maps an AYA 3D pick target (`20..27`) + current case (`0..3`) to the next audit case (`0..3`):
+/// - `old_pan (20)`: toggles `2129 (3) <-> 2297 (0)`
+/// - `new_pan (21)`: cycles all 4 cases `(case + 1) % 4`
+/// - `tier_1 (22)`: cycles `2297 (0) -> 2283 (1) -> 2234 (2) -> 2297 (0)`
+/// - `tier_2 (23)`: selects `2234 (2)`
+/// - `tier_3 (24)`: selects `2283 (1)`
+/// - `tier_4..6 (25..27)`: selects `2129 (3)`
+@budget(max_heap_allocs: 0)
+pub fn route_aya_pick_to_case(target_id: u32, current_case: u32) -> u32 {
+    let cur = clamp_aya_case(current_case)
+    match target_id {
+        HOVER_TARGET_AYA_OLD_PAN => if cur == AYA_CASE_2129 { AYA_CASE_2297 } else { AYA_CASE_2129 },
+        HOVER_TARGET_AYA_NEW_PAN => (cur + 1u32) % AYA_CASE_COUNT,
+        HOVER_TARGET_AYA_TIER_1 => {
+            if cur == AYA_CASE_2297 {
+                AYA_CASE_2283
+            } else if cur == AYA_CASE_2283 {
+                AYA_CASE_2234
+            } else {
+                AYA_CASE_2297
+            }
+        }
+        HOVER_TARGET_AYA_TIER_2 => AYA_CASE_2234,
+        HOVER_TARGET_AYA_TIER_3 => AYA_CASE_2283,
+        HOVER_TARGET_AYA_TIER_4 => AYA_CASE_2129,
+        HOVER_TARGET_AYA_TIER_5 => AYA_CASE_2129,
+        HOVER_TARGET_AYA_TIER_6 => AYA_CASE_2129,
+        _ => cur,
+    }
+}
+
+/// Evaluates AYA 3D hover target (`20..27`, or `0`) and handles `ACTION_POINTER_CLICK_3D (10)`
+/// by updating `editorial.selected_option[SANCTUARY_ID_AYA]` in lockstep with 3D kinematics.
+@budget(max_heap_allocs: 0)
+pub fn step_aya_pointer_interaction(
+    desc: SanctuaryDesc,
+    state: AyaArbiterState,
+    pose: CameraPose,
+    input: FrameInput,
+    cam_dist: f32,
+    mut editorial: EditorialState,
+) -> u32 {
+    if !std.f32.is_finite(cam_dist) || cam_dist > AYA_PICK_MAX_CAM_DIST {
+        return 0u32
+    }
+    let is_click = input.action_code == ACTION_POINTER_CLICK_3D
+    let can_hover = input.pointer_active != 0u32 && input.is_dragging == 0u32
+    if !can_hover && !is_click {
+        return 0u32
+    }
+
+    let (ray_o, ray_d) = compute_aya_pointer_ray(
+        pose,
+        input.pointer_ndc_x,
+        input.pointer_ndc_y,
+        input.viewport_width,
+        input.viewport_height,
+    )
+    let hit_target = raycast_aya_arbiter(desc, state, ray_o, ray_d)
+
+    if is_click && hit_target >= HOVER_TARGET_AYA_OLD_PAN && hit_target <= HOVER_TARGET_AYA_TIER_6 {
+        let cur_case = editorial.selected_option[SANCTUARY_ID_AYA.to_u64()]
+        editorial.selected_option[SANCTUARY_ID_AYA.to_u64()] = route_aya_pick_to_case(hit_target, cur_case)
+    }
+
+    if can_hover { hit_target } else { 0u32 }
+}

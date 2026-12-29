@@ -77,6 +77,7 @@ pub struct SanctuaryWorldState {
     pub awaken_age: [f32; 7] = [0.0; 7]
     pub pulse_boost: [f32; 7] = [0.0; 7]
     pub awakened_ever: [u32; 7] = [0u32; 7]
+    pub aya_arbiter: AyaArbiterState = AyaArbiterState.new()
 }
 
 @repr(C) @derive(Copy)
@@ -516,6 +517,19 @@ pub fn step_and_emit_sanctuary_worlds(
         }
     }
 
+    // 2b. AYA Old-Code Arbiter Dynamic Point Light Slot 4 (Alarm Vermilion <-> Equilibrium Emerald <-> Gilt)
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_AYA)) != 0u32 {
+        let aya_idx = SANCTUARY_ID_AYA.to_u64()
+        write_aya_point_light_slot4(
+            sanctuaries[aya_idx],
+            world.aya_arbiter,
+            cam_dists[aya_idx],
+            world.awaken[aya_idx],
+            world.pulse_boost[aya_idx],
+            mut plan,
+        )
+    }
+
     // 3. Emit DrawBatches in blend order: BLEND_OPAQUE -> BLEND_TRANSLUCENT -> BLEND_ADDITIVE
     for pass_blend in 0u32..3u32 {
         for sid in 0u32..MAX_SANCTUARIES {
@@ -557,26 +571,48 @@ pub fn step_and_emit_sanctuary_worlds(
                     continue
                 }
 
-                let opacity = compute_sanctuary_layer_opacity(
-                    sid,
-                    layer.blend_mode,
-                    layer.layer_role,
-                    awaken_val,
-                    pulse_val,
-                    time_sec,
-                    reduced_motion,
-                )
+                let opacity = if sid == SANCTUARY_ID_AYA {
+                    compute_aya_layer_opacity(
+                        layer.blend_mode,
+                        layer.layer_role,
+                        awaken_val,
+                        pulse_val,
+                        world.aya_arbiter,
+                        time_sec,
+                        reduced_motion,
+                    )
+                } else {
+                    compute_sanctuary_layer_opacity(
+                        sid,
+                        layer.blend_mode,
+                        layer.layer_role,
+                        awaken_val,
+                        pulse_val,
+                        time_sec,
+                        reduced_motion,
+                    )
+                }
                 if opacity <= 0.002 {
                     continue
                 }
 
-                let model_cols = compute_sanctuary_layer_model_matrix(
-                    sid,
-                    desc,
-                    layer.layer_role,
-                    time_sec,
-                    reduced_motion,
-                )
+                let model_cols = if sid == SANCTUARY_ID_AYA {
+                    compute_aya_layer_model_matrix(
+                        desc,
+                        layer.layer_role,
+                        world.aya_arbiter,
+                        time_sec,
+                        reduced_motion,
+                    )
+                } else {
+                    compute_sanctuary_layer_model_matrix(
+                        sid,
+                        desc,
+                        layer.layer_role,
+                        time_sec,
+                        reduced_motion,
+                    )
+                }
 
                 // Strip high-bit packer metadata (LAYER_FLAG_LOD_ELIGIBLE) and apply runtime batch flags
                 let batch_flags: u32 = (layer.flags & 0x7u32)

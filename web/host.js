@@ -79,6 +79,7 @@ const BUFFER_PTRS_WORDS = 12
 const ACTION_NONE = 0
 const ACTION_TRIGGER_PULSE = 1
 const ACTION_STEP_STOP = 4
+const ACTION_POINTER_CLICK_3D = 10
 const GLIDER_DYNAMIC_MOTE_OFFSET = 84
 const RIBBON_VERT_STRIDE_BYTES = 36 // 9 floats: pos(3), tan(3), side, arc_l, arc_u
 
@@ -90,6 +91,7 @@ const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
 const PLAN_ACTIVE_SANCTUARY_WORD = 185
 const PLAN_ACTIVE_ACT_WORD = 186
 const PLAN_CLEAN_CANVAS_WORD = 187
+const PLAN_HOVERED_TARGET_WORD = 188
 const PLAN_ACTIVE_CASE_MODE_WORD = 189
 const PLAN_TIMELINE_PROGRESS_WORD = 192
 const PLAN_INTRO_DISMISS_WORD = 193
@@ -2858,6 +2860,9 @@ async function boot() {
   let activeMousePointerId = null
   let lastMouseX = 0
   let lastMouseY = 0
+  let pointerDownX = 0
+  let pointerDownY = 0
+  let lastHoveredTarget = 0
   const activeTouches = new Map()
   let touchSingleMode = 'scroll' // 'scroll' in Entry Corridor, 'look' in Open Exploration
   let twoFingerPrevY = null
@@ -3035,6 +3040,8 @@ async function boot() {
       activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY })
       canvas.setPointerCapture?.(e.pointerId)
       if (activeTouches.size === 1) {
+        pointerDownX = e.clientX
+        pointerDownY = e.clientY
         touchSingleMode = lastNavPhase === NAV_PHASE_ENTRY_CORRIDOR ? 'scroll' : 'look'
         isDragging = touchSingleMode === 'look' ? 1 : 0
         twoFingerPrevY = null
@@ -3050,6 +3057,8 @@ async function boot() {
     activeMousePointerId = e.pointerId
     lastMouseX = e.clientX
     lastMouseY = e.clientY
+    pointerDownX = e.clientX
+    pointerDownY = e.clientY
     isDragging = 1
     canvas.setPointerCapture?.(e.pointerId)
   })
@@ -3104,6 +3113,16 @@ async function boot() {
   })
 
   const endPointer = (e) => {
+    const isClickUp =
+      e.type === 'pointerup' &&
+      (e.pointerId === activeMousePointerId ||
+        (e.pointerType === 'touch' && activeTouches.size === 1 && activeTouches.has(e.pointerId)))
+    if (isClickUp && Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) < 6) {
+      pointerNdcX = (e.clientX / viewportW) * 2 - 1
+      pointerNdcY = -(e.clientY / viewportH) * 2 + 1
+      pointerActive = 1
+      enqueueAction(ACTION_POINTER_CLICK_3D, lastHoveredTarget)
+    }
     if (e.pointerType === 'touch' || activeTouches.has(e.pointerId)) {
       activeTouches.delete(e.pointerId)
       if (activeTouches.size >= 2) {
@@ -3247,6 +3266,12 @@ async function boot() {
     if (activeStyleId !== lastStyleId) {
       lastStyleId = activeStyleId
       canvas.dataset.style = STYLE_NAMES[activeStyleId] || 'impasto'
+    }
+    const hoveredTarget = pU32[PLAN_HOVERED_TARGET_WORD] >>> 0
+    if (hoveredTarget !== lastHoveredTarget) {
+      lastHoveredTarget = hoveredTarget
+      canvas.dataset.hoveredTarget = String(hoveredTarget)
+      canvas.style.cursor = hoveredTarget > 0 ? 'pointer' : ''
     }
     lastNavPhase = pU32[PLAN_NAV_PHASE_WORD] >>> 0
 
