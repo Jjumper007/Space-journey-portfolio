@@ -54,12 +54,19 @@ const NAV_PHASE_ENTRY_CORRIDOR = 0
 const INPUT_WORDS = 20
 const MANIFEST_WORDS = 32
 const BUFFER_PTRS_WORDS = 12
+const ACTION_NONE = 0
+const ACTION_TRIGGER_PULSE = 1
+const ACTION_STEP_STOP = 4
+const GLIDER_DYNAMIC_MOTE_OFFSET = 84
+const RIBBON_VERT_STRIDE_BYTES = 36 // 9 floats: pos(3), tan(3), side, arc_l, arc_u
+
 const PLAN_TOTAL_WORDS = 8416
 const PLAN_BATCH_COUNT_WORD = 180
 const PLAN_ACTIVE_STYLE_ID_WORD = 181
 const PLAN_NAV_PHASE_WORD = 182
 const PLAN_DYNAMIC_STROKE_COUNT_WORD = 183
 const PLAN_RAY_STEP_COUNT_WORD = 195
+const PLAN_THREAD_UNIFORMS_WORD = 204
 const PLAN_BATCHES_START_WORD = 224
 const DRAW_BATCH_WORDS = 32
 
@@ -734,6 +741,154 @@ void main() {
   float y = float((gl_VertexID & 2) << 1) - 1.0;
   vUv = vec2(x, y) * 0.5 + 0.5;
   gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`
+
+const ONE_THREAD_RIBBON_VERTEX = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 aTangent;
+layout(location = 2) in float aSideSign;
+layout(location = 3) in float aArcLength;
+layout(location = 4) in float aArcU;
+
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+uniform vec3 cameraPosition;
+
+uniform float uTime;
+uniform float uRadius;
+uniform float uMinPx;
+uniform vec3 uRayOrigin;
+uniform vec3 uRayDir;
+uniform float uCursorActive;
+uniform float uCursorEnergy;
+uniform float uHeadL;
+
+out vec3 vWorld;
+out float vSide;
+out float vArcL;
+out float vArcU;
+out float vPluck;
+
+void main() {
+  vec3 center = position;
+  vec3 tang = normalize(aTangent);
+
+  // Ringing-string cursor pluck perpendicular displacement
+  float pluckAmt = 0.0;
+  if (uCursorActive > 0.001) {
+    vec3 rel = center - uRayOrigin;
+    float along = max(0.0, dot(rel, uRayDir));
+    vec3 closest = uRayOrigin + uRayDir * along;
+    vec3 diff = center - closest;
+    float d = length(diff);
+    vec3 pushDir = d > 1e-4 ? (diff / d) : cross(tang, uRayDir);
+    pushDir = pushDir - tang * dot(pushDir, tang);
+    float pLen = length(pushDir);
+    if (pLen > 1e-4) {
+      pushDir /= pLen;
+      float env = exp(-d * d / (2.5 + along * 0.03)) * smoothstep(220.0, 0.0, along) * uCursorActive;
+      float ring = 0.18 + 0.65 * uCursorEnergy + sin(uTime * 28.0 - aArcLength * 0.85) * 0.28 * uCursorEnergy;
+      center += pushDir * (env * ring);
+      pluckAmt = clamp(env * (0.4 + 0.9 * uCursorEnergy), 0.0, 1.0);
+    }
+  }
+
+  vec3 toCamVec = cameraPosition - center;
+  float dist = max(0.001, length(toCamVec));
+  vec3 toCam = toCamVec / dist;
+
+  vec3 side = cross(tang, toCam);
+  float sLen = length(side);
+  if (sLen < 0.002) {
+    vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+    side = cross(tang, camUp);
+    sLen = max(0.001, length(side));
+  }
+  side /= sLen;
+
+  float headDist = (aArcLength - uHeadL) / 10.5;
+  float headWiden = exp(-headDist * headDist) * 0.04;
+  float halfW = max(uRadius + headWiden, dist * uMinPx);
+
+  vec3 worldPos = center + side * (aSideSign * halfW);
+
+  vWorld = worldPos;
+  vSide = aSideSign;
+  vArcL = aArcLength;
+  vArcU = aArcU;
+  vPluck = pluckAmt;
+
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+}
+`
+
+const ONE_THREAD_RIBBON_FRAGMENT = `#version 300 es
+precision highp float;
+
+uniform float uTime;
+uniform float uHeadL;
+uniform float uTotalLength;
+uniform vec3 uCameraPos;
+uniform float uPortalClipActive;
+uniform float uPortalApertureRadius;
+uniform float uFocusDim;
+uniform float uOpacity;
+uniform float uGoldBoost;
+
+in vec3 vWorld;
+in float vSide;
+in float vArcL;
+in float vArcU;
+in float vPluck;
+
+layout(location = 0) out vec4 gColor;
+layout(location = 1) out highp vec4 gAux;
+
+void main() {
+  // Entry Portal -Z dimensional aperture clip
+  float portalMask = 1.0;
+  if (vWorld.z < 0.0 && uPortalClipActive > 0.5 && uCameraPos.z > 0.25) {
+    if (uPortalApertureRadius <= 0.05) discard;
+    float tHit = uCameraPos.z / max(1e-4, uCameraPos.z - vWorld.z);
+    vec2 hitXY = mix(uCameraPos.xy, vWorld.xy, tHit);
+    float rHit = length(hitXY);
+    portalMask = 1.0 - smoothstep(uPortalApertureRadius * 0.90, uPortalApertureRadius * 1.02, rHit);
+    if (portalMask <= 0.002) discard;
+  }
+
+  float core = pow(max(0.0, 1.0 - abs(vSide)), 1.75);
+  float halo = pow(max(0.0, 1.0 - abs(vSide)), 0.75) * 0.22;
+
+  float train = pow(0.5 + 0.5 * sin(vArcL * 0.14 - uTime * 4.0), 28.0);
+  float fine = pow(0.5 + 0.5 * sin(vArcL * 1.15 - uTime * 9.5), 10.0) * 0.32;
+
+  float hd = (vArcL - uHeadL) / 9.5;
+  float head = exp(-hd * hd);
+
+  float wake = smoothstep(uHeadL + 18.0, uHeadL - 6.0, vArcL);
+  float presence = mix(0.48, 1.0, wake);
+
+  float nearFade = mix(0.28, 1.0, smoothstep(0.8, 6.5, distance(uCameraPos, vWorld)));
+  float endFade = smoothstep(1.0, 0.992, vArcU);
+
+  vec3 aheadCol = vec3(0.96, 0.55, 0.28);
+  vec3 wakeCol = vec3(1.22, 0.76, 0.36);
+  vec3 crestCol = vec3(1.88, 1.52, 1.12);
+  vec3 baseCol = mix(aheadCol, wakeCol, wake);
+  baseCol = mix(baseCol, vec3(1.42, 1.06, 0.44), clamp(uGoldBoost * 0.35, 0.0, 0.35));
+
+  float pulseBoost = train * 1.15 + fine + head * 1.35 + vPluck * 0.55;
+  vec3 col = mix(baseCol, crestCol, clamp(core * 0.45 + pulseBoost * 0.46, 0.0, 1.0));
+  col *= (0.86 + pulseBoost * 0.85);
+
+  float alpha = (core + halo) * presence * nearFade * endFade * portalMask * uFocusDim * uOpacity;
+  if (alpha <= 0.001) discard;
+
+  gColor = vec4(col * alpha, 0.0);
+  gAux = vec4(0.0);
 }
 `
 
@@ -1783,6 +1938,7 @@ async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
     dynamicStrokesPtr,
     manifest,
     staticSliceFirsts,
+    ribbonIndexCount: initMsg.ribbonIndexCount >>> 0,
     assets: {
       atlasU8: new Uint8Array(initMsg.atlasBuffer),
       gradU8: new Uint8Array(initMsg.gradBuffer),
@@ -1792,6 +1948,8 @@ async function bootWasmViaWorker(wasmUrl, qualityTier, initialStyleId) {
       stripLodVertsU8: new Uint8Array(initMsg.stripLodVertsBuffer),
       stripLodIndicesU8: new Uint8Array(initMsg.stripLodIndicesBuffer),
       strokesU8: new Uint8Array(initMsg.strokesBuffer),
+      ribbonVertsU8: new Uint8Array(initMsg.ribbonVertsBuffer),
+      ribbonIndicesU8: new Uint8Array(initMsg.ribbonIndicesBuffer),
     },
   }
 }
@@ -1832,6 +1990,8 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
   const stripLodIndicesBytes = exports.ignition_strip_lod_indices_bytes() >>> 0
   const dynamicStrokesBytes = exports.ignition_dynamic_strokes_bytes() >>> 0
   const maxStrokes = exports.ignition_max_strokes() >>> 0
+  const ribbonVertFloats = exports.ignition_thread_ribbon_vert_floats() >>> 0
+  const ribbonIndexCount = exports.ignition_thread_ribbon_index_count() >>> 0
 
   const isLow = qualityTier === QUALITY_TIER_LOW
   const atlasAllocBytes = isLow ? ATLAS_LOW_BYTE_LEN : ATLAS_BYTE_LEN
@@ -1857,6 +2017,8 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
   const stripLodIndicesPtr = alloc(Math.max(32, stripLodIndicesBytes)) // 12 * 2 = 24 bytes, 16-byte aligned
   const strokesPtr = alloc(maxStrokes * STROKE_STRIDE_BYTES)
   const dynamicStrokesPtr = alloc(dynamicStrokesBytes)
+  const ribbonVertsPtr = alloc(ribbonVertFloats * 4)
+  const ribbonIndicesPtr = alloc(ribbonIndexCount * 2)
 
   // Write v2 BufferPointers after all allocations (post any memory.grow)
   const ptrsView = mem.subU32(ptrsPtr, BUFFER_PTRS_WORDS)
@@ -1898,6 +2060,17 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
     throw new Error('ignition_init failed')
   }
 
+  const ribbonOk = exports.ignition_build_thread_ribbon(
+    enginePtr,
+    ribbonVertsPtr,
+    ribbonVertFloats,
+    ribbonIndicesPtr,
+    ribbonIndexCount
+  ) >>> 0
+  if (ribbonOk === 0) {
+    throw new Error('ignition_build_thread_ribbon failed')
+  }
+
   const manifest = parseManifestFromU32(mem.subU32(manifestPtr, MANIFEST_WORDS))
   const staticSliceFirsts = new Uint32Array(manifest.registeredBatchCount)
   for (let i = 0; i < manifest.registeredBatchCount; i++) {
@@ -1921,6 +2094,7 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
     dynamicStrokesPtr,
     manifest,
     staticSliceFirsts,
+    ribbonIndexCount,
     assets: {
       atlasU8: mem.subU8(manifest.atlasPtr, manifest.atlasByteLen),
       gradU8: mem.subU8(manifest.gradPtr, manifest.gradByteLen),
@@ -1936,6 +2110,8 @@ async function bootWasmSync(wasmUrl, qualityTier, initialStyleId) {
       ),
       stripLodIndicesU8: mem.subU8(manifest.stripLodIndicesPtr, manifest.stripLodIndexCount * 2),
       strokesU8: mem.subU8(manifest.strokesPtr, strokesByteLen),
+      ribbonVertsU8: mem.subU8(ribbonVertsPtr, ribbonVertFloats * 4),
+      ribbonIndicesU8: mem.subU8(ribbonIndicesPtr, ribbonIndexCount * 2),
     },
   }
 }
@@ -2034,6 +2210,26 @@ async function boot() {
     'uPortalCamZ',
     'uSkyPortalMode',
   ])
+  const pendingRibbonProg = startProgramLink(gl, ONE_THREAD_RIBBON_VERTEX, ONE_THREAD_RIBBON_FRAGMENT, [
+    'viewMatrix',
+    'projectionMatrix',
+    'cameraPosition',
+    'uTime',
+    'uRadius',
+    'uMinPx',
+    'uRayOrigin',
+    'uRayDir',
+    'uCursorActive',
+    'uCursorEnergy',
+    'uHeadL',
+    'uTotalLength',
+    'uCameraPos',
+    'uPortalClipActive',
+    'uPortalApertureRadius',
+    'uFocusDim',
+    'uOpacity',
+    'uGoldBoost',
+  ])
   const pendingExtractProg = startProgramLink(gl, FULLSCREEN_VERT, BLOOM_EXTRACT_FRAG, [
     'tColor',
     'tAux',
@@ -2082,6 +2278,7 @@ async function boot() {
 
   // Finalize linked programs (already compiled in background during Worker init)
   const strokeProg = finishProgramLink(gl, pendingStrokeProg)
+  const ribbonProg = finishProgramLink(gl, pendingRibbonProg)
   const extractProg = finishProgramLink(gl, pendingExtractProg)
   const blurProg = finishProgramLink(gl, pendingBlurProg)
   const rayProg = finishProgramLink(gl, pendingRayProg)
@@ -2120,6 +2317,7 @@ async function boot() {
     dynamicStrokesPtr,
     manifest,
     staticSliceFirsts,
+    ribbonIndexCount,
     assets,
     worker,
   } = bootData
@@ -2315,11 +2513,37 @@ async function boot() {
     return vao
   }
 
-  // Pre-create dedicated 6x2 & 2x1 VAOs for all registered static slices + dynamic slice at boot
+  // Pre-create dedicated 6x2 & 2x1 VAOs for all registered static slices + dynamic slices at boot
   for (let i = 0; i < staticSliceFirsts.length; i++) {
     registerSliceVaos(false, staticSliceFirsts[i] >>> 0)
   }
   registerSliceVaos(true, 0)
+  registerSliceVaos(true, GLIDER_DYNAMIC_MOTE_OFFSET)
+
+  // Dedicated static VBO/IBO/VAO for the 900-segment One Thread continuous luminous ribbon
+  const ribbonVbo = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, ribbonVbo)
+  gl.bufferData(gl.ARRAY_BUFFER, assets.ribbonVertsU8, gl.STATIC_DRAW)
+
+  const ribbonIbo = gl.createBuffer()
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ribbonIbo)
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, assets.ribbonIndicesU8, gl.STATIC_DRAW)
+
+  const ribbonVao = gl.createVertexArray()
+  gl.bindVertexArray(ribbonVao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, ribbonVbo)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ribbonIbo)
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, RIBBON_VERT_STRIDE_BYTES, 0)
+  gl.enableVertexAttribArray(1)
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, RIBBON_VERT_STRIDE_BYTES, 12)
+  gl.enableVertexAttribArray(2)
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, RIBBON_VERT_STRIDE_BYTES, 24)
+  gl.enableVertexAttribArray(3)
+  gl.vertexAttribPointer(3, 1, gl.FLOAT, false, RIBBON_VERT_STRIDE_BYTES, 28)
+  gl.enableVertexAttribArray(4)
+  gl.vertexAttribPointer(4, 1, gl.FLOAT, false, RIBBON_VERT_STRIDE_BYTES, 32)
+  gl.bindVertexArray(null)
 
   const fullscreenVao = gl.createVertexArray()
   gl.bindVertexArray(null)
@@ -2351,6 +2575,8 @@ async function boot() {
   let pendingDragX = 0
   let pendingDragY = 0
   let pendingKeyAction = KEY_ACTION_NONE
+  let pendingActionCode = ACTION_NONE
+  let pendingActionArg = 0
   let pointerNdcX = 0
   let pointerNdcY = 0
   let pointerActive = 0
@@ -2611,6 +2837,19 @@ async function boot() {
       case 'Digit5':
         pendingKeyAction = KEY_ACTION_STYLE_5
         break
+      case 'Space':
+        e.preventDefault()
+        pendingActionCode = ACTION_TRIGGER_PULSE
+        pendingActionArg = 0
+        break
+      case 'BracketLeft':
+        pendingActionCode = ACTION_STEP_STOP
+        pendingActionArg = 0
+        break
+      case 'BracketRight':
+        pendingActionCode = ACTION_STEP_STOP
+        pendingActionArg = 1
+        break
       case 'ArrowDown':
         if (!e.isTrusted) applyVirtualScrollDelta(0.12)
         break
@@ -2680,8 +2919,8 @@ async function boot() {
     inU32[12] = guardFlags
     inU32[13] = pendingKeyAction
     inU32[14] = activeTier
-    inU32[15] = 0
-    inU32[16] = 0
+    inU32[15] = pendingActionCode
+    inU32[16] = pendingActionArg
     inU32[17] = 0
     inU32[18] = 0
     inU32[19] = 0
@@ -2691,6 +2930,8 @@ async function boot() {
     pendingDragX = 0
     pendingDragY = 0
     pendingKeyAction = KEY_ACTION_NONE
+    pendingActionCode = ACTION_NONE
+    pendingActionArg = 0
 
     // Single WASM crossing per frame
     exports.ignition_frame(
@@ -2871,6 +3112,43 @@ async function boot() {
         0,
         strokeCount
       )
+    }
+
+    // Pass 0b: Continuous 900-segment luminous One Thread filament ribbon (additive MRT, gAux = 0)
+    const tu = PLAN_THREAD_UNIFORMS_WORD
+    const ribbonOpacity = pF32[tu + 11]
+    if (ribbonOpacity > 0.004) {
+      gl.useProgram(ribbonProg.prog)
+      const ru = ribbonProg.u
+      gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE)
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthMask(false)
+      gl.enable(gl.BLEND)
+      gl.blendEquation(gl.FUNC_ADD)
+      gl.blendFunc(gl.ONE, gl.ONE)
+
+      gl.uniformMatrix4fv(ru.viewMatrix, false, pF32, 0, 16)
+      gl.uniformMatrix4fv(ru.projectionMatrix, false, pF32, 16, 16)
+      gl.uniform3f(ru.cameraPosition, pF32[32], pF32[33], pF32[34])
+      gl.uniform1f(ru.uTime, pF32[36])
+      gl.uniform1f(ru.uPortalApertureRadius, pF32[38])
+      gl.uniform1f(ru.uGoldBoost, pF32[149])
+
+      gl.uniform3f(ru.uRayOrigin, pF32[tu + 0], pF32[tu + 1], pF32[tu + 2])
+      gl.uniform1f(ru.uCursorActive, pF32[tu + 3])
+      gl.uniform3f(ru.uRayDir, pF32[tu + 4], pF32[tu + 5], pF32[tu + 6])
+      gl.uniform1f(ru.uCursorEnergy, pF32[tu + 7])
+      gl.uniform1f(ru.uHeadL, pF32[tu + 8])
+      gl.uniform1f(ru.uTotalLength, pF32[tu + 9])
+      gl.uniform3f(ru.uCameraPos, pF32[32], pF32[33], pF32[34])
+      gl.uniform1f(ru.uFocusDim, pF32[tu + 10])
+      gl.uniform1f(ru.uOpacity, ribbonOpacity)
+      gl.uniform1f(ru.uPortalClipActive, pF32[tu + 12])
+      gl.uniform1f(ru.uRadius, pF32[tu + 13])
+      gl.uniform1f(ru.uMinPx, pF32[tu + 14])
+
+      gl.bindVertexArray(ribbonVao)
+      gl.drawElements(gl.TRIANGLES, ribbonIndexCount, gl.UNSIGNED_SHORT, 0)
     }
 
     // Resolve MSAA dual attachments into single-sample textures

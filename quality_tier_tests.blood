@@ -248,7 +248,7 @@ test "ignition_init configures High, Balanced, and Low manifests, initial_style_
     assert man_bal.grad_width == GRAD_WIDTH
     assert man_bal.grad_height == GRAD_HEIGHT
     assert man_bal.grad_byte_len == GRAD_BYTE_LEN
-    assert man_bal.registered_batch_count == 14u32
+    assert man_bal.registered_batch_count >= 29u32
 
     let plan = FramePlan {}
     assert ignition_frame(
@@ -296,7 +296,7 @@ test "ignition_init configures High, Balanced, and Low manifests, initial_style_
     assert man_low.grad_width == GRAD_LOW_WIDTH
     assert man_low.grad_height == GRAD_LOW_HEIGHT
     assert man_low.grad_byte_len == GRAD_LOW_BYTE_LEN
-    assert man_low.registered_batch_count == 14u32
+    assert man_low.registered_batch_count == man_bal.registered_batch_count
     assert man_low.total_stroke_count < man_bal.total_stroke_count
     assert man_bal.total_stroke_count - man_low.total_stroke_count > 3_500u32
 

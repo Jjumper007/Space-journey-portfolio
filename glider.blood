@@ -1,0 +1,1564 @@
+namespace painted_ignition
+
+// Painterly Explorer Glider: procedural Stroke Cloud hull, canopy glints, rear diffuser,
+// wingtip beacons, Entry Portal plasma slipstreams, harmonic pulse rings, aerodynamic
+// curvature banking, quadratic Bezier Sanctuary berthing, and zero-alloc dynamic wake trails & motes.
+
+pub const GLIDER_HULL_SCALE: f32 = 0.84
+pub const GLIDER_CENTER_TRAIL_STROKES: u32 = 36u32
+pub const GLIDER_TIP_TRAIL_STROKES: u32 = 24u32
+pub const GLIDER_TRAIL_TOTAL_STROKES: u32 = 84u32 // 36 + 24 + 24
+pub const GLIDER_MOTE_COUNT: u32 = 96u32
+pub const GLIDER_DYNAMIC_MOTE_OFFSET: u32 = 84u32 // starts right after trails
+
+pub const GLIDER_PULSE_MAX_RADIUS: f32 = 168.0
+pub const GLIDER_PULSE_SPEED: f32 = 64.0
+
+priv const GLIDER_PART_FUSELAGE: f32 = 1.0
+priv const GLIDER_PART_WING_RIGHT: f32 = 2.0
+priv const GLIDER_PART_WING_LEFT: f32 = 3.0
+priv const GLIDER_PART_CANOPY: f32 = 4.0
+priv const GLIDER_PART_DORSAL_FIN: f32 = 5.0
+priv const GLIDER_PART_DIFFUSER: f32 = 6.0
+priv const GLIDER_PART_SEAM: f32 = 7.0
+priv const GLIDER_PART_TRAIL: f32 = 8.0
+priv const GLIDER_PART_PORTAL_STREAM: f32 = 9.0
+priv const GLIDER_PART_PULSE_RING: f32 = 10.0
+
+@repr(C) @derive(Copy)
+pub struct GliderBatchSlots {
+    pub hull_solid: BatchSlice = BatchSlice {}
+    pub hull_glow: BatchSlice = BatchSlice {}
+    pub portal_streams: BatchSlice = BatchSlice {}
+    pub pulse_primary: BatchSlice = BatchSlice {}
+    pub pulse_echo: BatchSlice = BatchSlice {}
+    pub pulse_motes: BatchSlice = BatchSlice {}
+}
+
+@repr(C) @derive(Copy)
+pub struct GliderMoteSpec {
+    pub lx: f32 = 0.0
+    pub ly: f32 = 0.0
+    pub lz: f32 = 0.0
+    pub len_scale: f32 = 1.0
+    pub seed: f32 = 0.5
+}
+
+@repr(C) @derive(Copy)
+pub struct GliderRuntime {
+    pub position: math.Vec3 = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
+    pub quaternion: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub speed: f32 = 0.0
+    pub bank_angle: f32 = 0.0
+    pub pitch_angle: f32 = 0.0
+    pub pose_initialized: u32 = 0u32
+    pub trails_initialized: u32 = 0u32
+    pub last_ship_pos: math.Vec3 = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
+    pub dust_travel: f32 = 0.0
+    pub center_points: [math.Vec3; 37] = [math.Vec3.ZERO; 37]
+    pub left_points: [math.Vec3; 25] = [math.Vec3.ZERO; 25]
+    pub right_points: [math.Vec3; 25] = [math.Vec3.ZERO; 25]
+    pub motes: [GliderMoteSpec; 96] = [GliderMoteSpec {}; 96]
+    pub motes_initialized: u32 = 0u32
+    pub pulse_active: u32 = 0u32
+    pub pulse_origin: math.Vec3 = math.Vec3.ZERO
+    pub pulse_radius: f32 = 0.0
+    pub pulse_strength: f32 = 0.0
+}
+
+// ============================================================================
+// Pure Zero-Alloc Quaternion & Basis Helpers
+// ============================================================================
+
+priv fn glider_quat_normalize(q: math.Quat) -> math.Quat {
+    let l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !std.f32.is_finite(l2) || l2 < 1e-10 {
+        return math.Quat.IDENTITY
+    }
+    let inv = 1.0 / std.f32.sqrt(l2)
+    math.Quat.from_xyzw(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+}
+
+pub fn glider_quat_mul(a: math.Quat, b: math.Quat) -> math.Quat {
+    glider_quat_normalize(math.Quat.from_xyzw(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    ))
+}
+
+pub fn glider_quat_slerp(a_in: math.Quat, b_in: math.Quat, t_raw: f32) -> math.Quat {
+    let t = std.f32.clamp(t_raw, 0.0, 1.0)
+    let a = glider_quat_normalize(a_in)
+    let b = glider_quat_normalize(b_in)
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    if dot < 0.0 {
+        dot = -dot
+        b = math.Quat.from_xyzw(-b.x, -b.y, -b.z, -b.w)
+    }
+    if dot > 0.9995 {
+        return glider_quat_normalize(math.Quat.from_xyzw(
+            std.f32.lerp(a.x, b.x, t),
+            std.f32.lerp(a.y, b.y, t),
+            std.f32.lerp(a.z, b.z, t),
+            std.f32.lerp(a.w, b.w, t),
+        ))
+    }
+    let theta = std.f32.acos(std.f32.clamp(dot, -1.0, 1.0))
+    let sin_theta = std.f32.sin(theta)
+    let w0 = std.f32.sin((1.0 - t) * theta) / sin_theta
+    let w1 = std.f32.sin(t * theta) / sin_theta
+    glider_quat_normalize(math.Quat.from_xyzw(
+        a.x * w0 + b.x * w1,
+        a.y * w0 + b.y * w1,
+        a.z * w0 + b.z * w1,
+        a.w * w0 + b.w * w1,
+    ))
+}
+
+/// Builds a rotation quaternion from right-handed orthonormal columns (right=X, up=Y, back=Z).
+pub fn glider_quat_from_basis(right: math.Vec3, up: math.Vec3, back: math.Vec3) -> math.Quat {
+    let m00 = right.x
+    let m10 = right.y
+    let m20 = right.z
+    let m01 = up.x
+    let m11 = up.y
+    let m21 = up.z
+    let m02 = back.x
+    let m12 = back.y
+    let m22 = back.z
+    let trace = m00 + m11 + m22
+
+    if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        return glider_quat_normalize(math.Quat.from_xyzw(
+            (m21 - m12) / s,
+            (m02 - m20) / s,
+            (m10 - m01) / s,
+            0.25 * s,
+        ))
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(std.f32.max(1e-8, 1.0 + m00 - m11 - m22)) * 2.0
+        return glider_quat_normalize(math.Quat.from_xyzw(
+            0.25 * s,
+            (m01 + m10) / s,
+            (m02 + m20) / s,
+            (m21 - m12) / s,
+        ))
+    } else if m11 > m22 {
+        let s = std.f32.sqrt(std.f32.max(1e-8, 1.0 + m11 - m00 - m22)) * 2.0
+        return glider_quat_normalize(math.Quat.from_xyzw(
+            (m01 + m10) / s,
+            0.25 * s,
+            (m12 + m21) / s,
+            (m02 - m20) / s,
+        ))
+    } else {
+        let s = std.f32.sqrt(std.f32.max(1e-8, 1.0 + m22 - m00 - m11)) * 2.0
+        return glider_quat_normalize(math.Quat.from_xyzw(
+            (m02 + m20) / s,
+            (m12 + m21) / s,
+            0.25 * s,
+            (m10 - m01) / s,
+        ))
+    }
+}
+
+/// Aligns the Glider's local `-Z` nose toward `target` from `eye` using reference `up`.
+pub fn glider_look_at_quat(eye: math.Vec3, target: math.Vec3, up_ref: math.Vec3) -> math.Quat {
+    let fwd = target.sub(eye)
+    let f = if fwd.length_sq() > 1e-8 { fwd.normalize_or_zero() } else { math.Vec3.NEG_Z }
+    let back = f.neg()
+    let up_n = if up_ref.length_sq() > 1e-8 { up_ref.normalize_or_zero() } else { math.Vec3.Y }
+    let right_raw = up_n.cross(back)
+    let right = if right_raw.length_sq() > 1e-8 {
+        right_raw.normalize_or_zero()
+    } else {
+        math.Vec3.X
+    }
+    let ortho_up = back.cross(right).normalize_or_zero()
+    glider_quat_from_basis(right, ortho_up, back)
+}
+
+/// Computes the Glider's choreographed behind-camera Sanctuary berth pose (`computeGliderBerthPose`).
+@budget(max_heap_allocs: 0)
+pub fn compute_glider_berth_pose(
+    cam_pos: math.Vec3,
+    cam_target: math.Vec3,
+    text_zone_right: u32,
+    time_sec: f32,
+) -> (math.Vec3, math.Quat) {
+    let cam_fwd = cam_target.sub(cam_pos)
+    let fwd = if cam_fwd.length_sq() > 1e-8 { cam_fwd.normalize_or_zero() } else { math.Vec3.NEG_Z }
+    let right_raw = fwd.cross(math.Vec3.Y)
+    let right = if right_raw.length_sq() > 1e-8 { right_raw.normalize_or_zero() } else { math.Vec3.X }
+    let up = right.cross(fwd).normalize_or_zero()
+
+    let side: f32 = if text_zone_right == 0u32 { 1.0 } else { -1.0 }
+    let hover_bob = std.f32.sin(time_sec * 0.9) * 0.25
+    let pos = cam_pos
+        .sub(fwd.scale(11.5))
+        .add(right.scale(side * 5.2))
+        .add(up.scale(-2.6 + hover_bob))
+    let quat = glider_look_at_quat(pos, cam_target, math.Vec3.Y)
+    (pos, quat)
+}
+
+// ============================================================================
+// Procedural Glider Hull, Canopy, Wings, Portal Streams & Harmonic Pulse Builders
+// ============================================================================
+
+priv fn signed_pow(v: f32, exp: f32) -> f32 {
+    let a = std.f32.abs(v)
+    if a <= 1e-7 {
+        return 0.0
+    }
+    let p = std.f32.pow(a, exp)
+    if v < 0.0 { -p } else { p }
+}
+
+priv fn build_lofted_fuselage_mesh() -> TriMesh {
+    let axial_steps: u32 = 26u32
+    let radial_steps: u32 = 24u32
+    let z_start: f32 = -2.35
+    let z_end: f32 = 1.68
+
+    let vert_count: u64 = (axial_steps + 1u32).to_u64() * (radial_steps + 1u32).to_u64()
+    let positions = Vec.with_capacity<math.Vec3>(vert_count)
+    let indices = Vec.with_capacity<u32>(axial_steps.to_u64() * radial_steps.to_u64() * 6u64)
+
+    for i in 0u32..=axial_steps {
+        let u = i.to_f32() / axial_steps.to_f32()
+        let z = std.f32.lerp(z_start, z_end, u)
+        let nose_env = std.f32.pow(std.f32.sin(std.f32.min(1.0, u / 0.44) * (std.f32.PI * 0.5)), 0.72)
+        let tail_env = if u <= 0.44 {
+            1.0
+        } else {
+            0.42 + 0.58 * std.f32.cos(((u - 0.44) / 0.56) * (std.f32.PI * 0.5))
+        }
+        let rx = 0.012 + 0.68 * nose_env * tail_env
+
+        let top_arch = std.f32.pow(std.f32.sin(std.f32.min(1.0, u / 0.42) * (std.f32.PI * 0.5)), 0.78)
+            * (if u <= 0.42 { 1.0 } else { 0.36 + 0.64 * std.f32.cos(((u - 0.42) / 0.58) * (std.f32.PI * 0.5)) })
+        let ry_top = 0.012 + 0.36 * top_arch
+        let ry_bot = 0.012 + 0.21 * nose_env * tail_env
+        let y_center = 0.03 * std.f32.sin(u * std.f32.PI) - 0.02 * (1.0 - u)
+
+        for j in 0u32..=radial_steps {
+            let theta = (j.to_f32() / radial_steps.to_f32()) * std.f32.TAU
+            let (st, ct) = std.f32.sin_cos(theta)
+            let sx = signed_pow(ct, 0.88)
+            let sy = signed_pow(st, 0.92)
+            let ry = if st >= 0.0 { ry_top } else { ry_bot }
+            positions.push(math.Vec3.new(sx * rx, y_center + sy * ry, z))
+        }
+    }
+
+    let stride = radial_steps + 1u32
+    for i in 0u32..axial_steps {
+        for j in 0u32..radial_steps {
+            let a = i * stride + j
+            let b = (i + 1u32) * stride + j
+            let c = (i + 1u32) * stride + (j + 1u32)
+            let d = i * stride + (j + 1u32)
+            indices.push(a)
+            indices.push(c)
+            indices.push(b)
+            indices.push(a)
+            indices.push(d)
+            indices.push(c)
+        }
+    }
+
+    let mesh = TriMesh {
+        positions: positions,
+        normals: Vec.new<math.Vec3>(),
+        indices: indices,
+    }
+    recompute_vertex_normals(mut mesh)
+    mesh
+}
+
+priv fn build_sculpted_wing_mesh(side: f32) -> TriMesh {
+    let span_steps: u32 = 20u32
+    let chord_steps: u32 = 18u32
+    let vert_count: u64 = (span_steps + 1u32).to_u64() * (chord_steps + 1u32).to_u64()
+    let positions = Vec.with_capacity<math.Vec3>(vert_count)
+    let indices = Vec.with_capacity<u32>(span_steps.to_u64() * chord_steps.to_u64() * 6u64)
+
+    for i in 0u32..=span_steps {
+        let s = i.to_f32() / span_steps.to_f32()
+        let x = side * (0.36 + s * 2.24)
+        let z_lead = -0.96 + 1.56 * std.f32.pow(s, 1.38) + 0.14 * std.f32.sin(s * std.f32.PI)
+        let z_trail = 1.18 - 0.16 * std.f32.sin(s * std.f32.PI * 0.85) + 0.02 * s
+        let z_center = 0.5 * (z_lead + z_trail)
+        let half_chord = std.f32.max(0.018, 0.5 * (z_trail - z_lead))
+        let half_thick = 0.135 * std.f32.pow(std.f32.max(0.04, 1.0 - s * 0.86), 1.15)
+        let y_lift = -0.02 + 0.03 * s + 0.19 * std.f32.pow(s, 2.65)
+        let camber = 0.028 * (1.0 - s * 0.65)
+
+        for j in 0u32..=chord_steps {
+            let a = (j.to_f32() / chord_steps.to_f32()) * std.f32.TAU
+            let (sa, ca) = std.f32.sin_cos(a)
+            let chord_norm = 0.5 * (1.0 - ca)
+            let foil_shape = std.f32.pow(std.f32.max(0.0, std.f32.sin(chord_norm * std.f32.PI)), 0.72)
+            let z = z_center + ca * half_chord
+            let y_sign: f32 = if sa >= 0.0 { 1.0 } else { -0.78 }
+            let y = y_lift + y_sign * std.f32.abs(sa) * half_thick * (0.35 + 0.65 * foil_shape) + camber * foil_shape
+            positions.push(math.Vec3.new(x, y, z))
+        }
+    }
+
+    let stride = chord_steps + 1u32
+    for i in 0u32..span_steps {
+        for j in 0u32..chord_steps {
+            let a = i * stride + j
+            let b = (i + 1u32) * stride + j
+            let c = (i + 1u32) * stride + (j + 1u32)
+            let d = i * stride + (j + 1u32)
+            if side > 0.0 {
+                indices.push(a)
+                indices.push(b)
+                indices.push(c)
+                indices.push(a)
+                indices.push(c)
+                indices.push(d)
+            } else {
+                indices.push(a)
+                indices.push(c)
+                indices.push(b)
+                indices.push(a)
+                indices.push(d)
+                indices.push(c)
+            }
+        }
+    }
+
+    let mesh = TriMesh {
+        positions: positions,
+        normals: Vec.new<math.Vec3>(),
+        indices: indices,
+    }
+    recompute_vertex_normals(mut mesh)
+    mesh
+}
+
+priv fn build_canopy_dome_mesh() -> TriMesh {
+    let axial_steps: u32 = 16u32
+    let radial_steps: u32 = 18u32
+    let z_start: f32 = -1.36
+    let z_end: f32 = 0.34
+    let vert_count: u64 = (axial_steps + 1u32).to_u64() * (radial_steps + 1u32).to_u64()
+    let positions = Vec.with_capacity<math.Vec3>(vert_count)
+    let indices = Vec.with_capacity<u32>(axial_steps.to_u64() * radial_steps.to_u64() * 6u64)
+
+    for i in 0u32..=axial_steps {
+        let u = i.to_f32() / axial_steps.to_f32()
+        let z = std.f32.lerp(z_start, z_end, u)
+        let env = std.f32.max(0.0, std.f32.sin(u * std.f32.PI))
+        let rx = 0.012 + 0.37 * std.f32.pow(env, 0.72)
+        let ry = 0.01 + 0.21 * std.f32.pow(env, 0.68) * (1.0 - 0.14 * u)
+        let base_y = 0.24 + 0.07 * env
+
+        for j in 0u32..=radial_steps {
+            let phi = std.f32.lerp(-0.18, std.f32.PI + 0.18, j.to_f32() / radial_steps.to_f32())
+            let (sp, cp) = std.f32.sin_cos(phi)
+            positions.push(math.Vec3.new(cp * rx, base_y + sp * ry, z))
+        }
+    }
+
+    let stride = radial_steps + 1u32
+    for i in 0u32..axial_steps {
+        for j in 0u32..radial_steps {
+            let a = i * stride + j
+            let b = (i + 1u32) * stride + j
+            let c = (i + 1u32) * stride + (j + 1u32)
+            let d = i * stride + (j + 1u32)
+            indices.push(a)
+            indices.push(c)
+            indices.push(b)
+            indices.push(a)
+            indices.push(d)
+            indices.push(c)
+        }
+    }
+
+    let mesh = TriMesh {
+        positions: positions,
+        normals: Vec.new<math.Vec3>(),
+        indices: indices,
+    }
+    recompute_vertex_normals(mut mesh)
+    mesh
+}
+
+priv fn build_dorsal_fin_mesh() -> TriMesh {
+    // Sleek swept fin lofted across 8 span stations (y = 0.14..0.62) in YZ plane with thin X profile
+    let steps: u32 = 10u32
+    let ring: u32 = 8u32
+    let positions = Vec.with_capacity<math.Vec3>((steps + 1u32).to_u64() * (ring + 1u32).to_u64())
+    let indices = Vec.with_capacity<u32>(steps.to_u64() * ring.to_u64() * 6u64)
+
+    for i in 0u32..=steps {
+        let s = i.to_f32() / steps.to_f32()
+        let y = std.f32.lerp(0.14, 0.62, s)
+        let z_lead = std.f32.lerp(0.62, 1.56, std.f32.pow(s, 0.85))
+        let z_trail = std.f32.lerp(1.52, 1.72, s)
+        let z_c = 0.5 * (z_lead + z_trail)
+        let half_c = std.f32.max(0.03, 0.5 * (z_trail - z_lead))
+        let half_x = 0.032 * (1.0 - s * 0.55)
+
+        for j in 0u32..=ring {
+            let a = (j.to_f32() / ring.to_f32()) * std.f32.TAU
+            let (sa, ca) = std.f32.sin_cos(a)
+            positions.push(math.Vec3.new(sa * half_x, y, z_c + ca * half_c))
+        }
+    }
+
+    let stride = ring + 1u32
+    for i in 0u32..steps {
+        for j in 0u32..ring {
+            let a = i * stride + j
+            let b = (i + 1u32) * stride + j
+            let c = (i + 1u32) * stride + (j + 1u32)
+            let d = i * stride + (j + 1u32)
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+            indices.push(a)
+            indices.push(c)
+            indices.push(d)
+        }
+    }
+
+    let mesh = TriMesh {
+        positions: positions,
+        normals: Vec.new<math.Vec3>(),
+        indices: indices,
+    }
+    recompute_vertex_normals(mut mesh)
+    mesh
+}
+
+/// Area-weighted surface scatterer for Glider hull livery (mode 0=fuselage, 1=wing).
+priv fn scatter_glider_livery_mesh(
+    mut buf: StrokeBuffer,
+    mesh: TriMesh,
+    count: u32,
+    seed: u32,
+    livery_mode: u32,
+    part_id: f32,
+    len_min: f32,
+    len_max: f32,
+    under_scale: f32,
+    lift: f32,
+) {
+    let n_verts = mesh.positions.len()
+    let tri_count = mesh.indices.len() / 3u64
+    if n_verts < 3u64 || tri_count == 0u64 || count == 0u32 {
+        return
+    }
+
+    let cdf = Vec.with_capacity<f32>(tri_count)
+    let total_area: f32 = 0.0
+    for i in 0u64..tri_count {
+        let i0 = mesh.indices[i * 3u64].to_u64()
+        let i1 = mesh.indices[i * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[i * 3u64 + 2u64].to_u64()
+        let e1 = mesh.positions[i1].sub(mesh.positions[i0])
+        let e2 = mesh.positions[i2].sub(mesh.positions[i0])
+        total_area += e1.cross(e2).length() * 0.5
+        cdf.push(total_area)
+    }
+    if total_area <= 1e-8 {
+        return
+    }
+
+    let rng = SeededRng.new(seed)
+    let brushes: [u32; 3] = if livery_mode == 0u32 {
+        [BRUSH_FLAT, BRUSH_KNIFE, BRUSH_ROUND]
+    } else {
+        [BRUSH_FLAT, BRUSH_KNIFE, BRUSH_LINER]
+    }
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: false,
+        nofog: false,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_STANDARD,
+    }
+
+    for _ in 0u32..count {
+        let target = next_f32(mut rng) * total_area
+        let lo: u64 = 0u64
+        let hi: u64 = tri_count - 1u64
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            if cdf[mid] < target {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+
+        let i0 = mesh.indices[lo * 3u64].to_u64()
+        let i1 = mesh.indices[lo * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[lo * 3u64 + 2u64].to_u64()
+        let r1 = next_f32(mut rng)
+        let r2 = next_f32(mut rng)
+        if r1 + r2 > 1.0 {
+            r1 = 1.0 - r1
+            r2 = 1.0 - r2
+        }
+        let r0 = 1.0 - r1 - r2
+
+        let p = mesh.positions[i0].scale(r0)
+            .add(mesh.positions[i1].scale(r1))
+            .add(mesh.positions[i2].scale(r2))
+        let n = mesh.normals[i0].scale(r0)
+            .add(mesh.normals[i1].scale(r1))
+            .add(mesh.normals[i2].scale(r2))
+            .normalize_or_zero()
+        if n.length_sq() < 0.5 {
+            n = math.Vec3.Y
+        }
+
+        let ref_up = if std.f32.abs(n.y) < 0.92 { math.Vec3.Y } else { math.Vec3.X }
+        let tang = ref_up.cross(n).normalize_or_zero()
+        let r_col = next_f32(mut rng)
+
+        let hex_col: u32 = if livery_mode == 0u32 {
+            if p.z < -1.92 || p.z > 0.92 {
+                if r_col > 0.5 { 0x18_1D28u32 } else { 0x23_2A39u32 }
+            } else if n.y < -0.35 {
+                if r_col > 0.5 { 0x15_1923u32 } else { 0x1E_2432u32 }
+            } else if std.f32.abs(p.x) < 0.26 && n.y > 0.45 {
+                if r_col > 0.5 { 0x1A_202Cu32 } else { 0x26_2E3Eu32 }
+            } else {
+                if r_col > 0.45 { 0xF4_F1EAu32 } else { 0xE6_E1D8u32 }
+            }
+        } else {
+            let abs_x = std.f32.abs(p.x)
+            if abs_x < 0.78 || abs_x > 2.34 || p.z > 0.72 {
+                if r_col > 0.5 { 0x17_1C27u32 } else { 0x24_2B3Au32 }
+            } else {
+                if r_col > 0.45 { 0xF5_F2EBu32 } else { 0xEA_E5DCu32 }
+            }
+        }
+
+        let len = range(mut rng, len_min, len_max)
+        let wid = len * 0.42 * range(mut rng, 0.85, 1.15)
+        let b_idx = (next_f32(mut rng) * 3.0).to_u64()
+        let brush = brushes[if b_idx >= 3u64 { 2u64 } else { b_idx }]
+        let s_seed = next_f32(mut rng)
+
+        let spec = StrokeSpec {
+            pos: p,
+            part_id: part_id,
+            dir: tang,
+            len: len,
+            normal: n,
+            wid: wid,
+            color: hex_to_linear_rgb(hex_col, 0.0),
+            emit: 0.0,
+            seed: s_seed,
+            brush: brush,
+            flags: flags,
+            delay: stroke_front_at(p, s_seed, math.Vec3.new(0.0, 0.0, -0.4), 3.6),
+            ao: range(mut rng, 0.78, 1.08),
+            bend: range(mut rng, -0.08, 0.08),
+            lift: lift,
+            sun_vis: 1.0,
+        }
+
+        let do_under = next_f32(mut rng) < 0.55
+        let do_top = next_f32(mut rng) < 0.22
+        add_layered_stroke(mut buf, spec, LayeredStrokeOptions {
+            under: do_under,
+            top: do_top,
+            under_scale: under_scale,
+            top_scale: 0.48,
+            under_brush: BRUSH_FLAT,
+            top_brush: BRUSH_DAB,
+            override_under_brush: true,
+        })
+    }
+}
+
+priv fn build_pulse_ring_buffer(
+    count: u32,
+    inner_r: f32,
+    outer_r: f32,
+    width_scale: f32,
+    seed: u32,
+    is_echo: bool,
+) -> StrokeBuffer {
+    let buf = StrokeBuffer.with_capacity(count)
+    let rng = SeededRng.new(seed)
+    for i in 0u32..count {
+        let ang = (i.to_f32() / count.to_f32()) * std.f32.TAU + (next_f32(mut rng) - 0.5) * 0.08
+        let r = inner_r + next_f32(mut rng) * (outer_r - inner_r)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let arc_len = ((std.f32.TAU * r) / count.to_f32()) * 1.48
+        let brush = if is_echo {
+            if (i & 1u32) == 0u32 { BRUSH_DRY_ROUND } else { BRUSH_WASH }
+        } else {
+            let m = i % 3u32
+            if m == 0u32 { BRUSH_LINER } else if m == 1u32 { BRUSH_DRY_ROUND } else { BRUSH_WASH }
+        }
+        let hex_c = if i % 3u32 == 0u32 { 0xFF_F0D8u32 } else { 0xCC_E4F5u32 }
+        let body = if i % 4u32 == 0u32 { STROKE_BODY_GOLD_LEAF } else { STROKE_BODY_WATER }
+        add_stroke(mut buf, StrokeSpec {
+            pos: math.Vec3.new(ca * r, (next_f32(mut rng) - 0.5) * 0.03, sa * r),
+            part_id: GLIDER_PART_PULSE_RING,
+            dir: math.Vec3.new(-sa, 0.0, ca),
+            len: arc_len,
+            normal: math.Vec3.Y,
+            wid: width_scale * (0.78 + next_f32(mut rng) * 0.44),
+            color: hex_to_linear_rgb(hex_c, 0.0),
+            emit: 1.35,
+            seed: next_f32(mut rng),
+            brush: brush,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_SURFACE,
+                unlit: true,
+                nofog: false,
+                motion: STROKE_MOTION_SWIRL,
+                body: body,
+            },
+            delay: 0.01,
+            bend: 0.14,
+            sway: 0.25,
+        })
+    }
+    buf
+}
+
+/// Initializes the deterministic 96-mote local box specs inside GliderRuntime.
+pub fn init_glider_runtime(mut rt: GliderRuntime) {
+    rt.position = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
+    rt.quaternion = math.Quat.IDENTITY
+    rt.velocity = math.Vec3.ZERO
+    rt.speed = 0.0
+    rt.bank_angle = 0.0
+    rt.pitch_angle = 0.0
+    rt.pose_initialized = 0u32
+    rt.trails_initialized = 0u32
+    rt.last_ship_pos = rt.position
+    rt.dust_travel = 0.0
+    rt.pulse_active = 0u32
+    rt.pulse_origin = math.Vec3.ZERO
+    rt.pulse_radius = 0.0
+    rt.pulse_strength = 0.0
+
+    let rng = SeededRng.new(8499u32)
+    for i in 0u64..GLIDER_MOTE_COUNT.to_u64() {
+        let lx = (next_f32(mut rng) - 0.5) * 38.0
+        let ly = (next_f32(mut rng) - 0.5) * 22.0
+        let lz = (next_f32(mut rng) - 0.5) * 44.0 - 4.0
+        if std.f32.hypot(lx, ly) < 3.6 {
+            lx += if lx >= 0.0 { 3.8 } else { -3.8 }
+        }
+        rt.motes[i] = GliderMoteSpec {
+            lx: lx,
+            ly: ly,
+            lz: lz,
+            len_scale: 0.55 + next_f32(mut rng) * 0.75,
+            seed: next_f32(mut rng),
+        }
+    }
+    rt.motes_initialized = 1u32
+}
+
+/// Builds and packs all 6 static Glider Stroke Cloud slices into the static stroke slab.
+pub fn pack_glider_into_slab(
+    mut dst_strokes: [f32],
+    start_cursor: u32,
+) -> (GliderBatchSlots, u32) {
+    let seed: u32 = 8401u32
+    let rng = SeededRng.new(seed)
+
+    // 1. Hull Solid
+    let hull_solid = StrokeBuffer.with_capacity(2800u32)
+    let fuselage = build_lofted_fuselage_mesh()
+    scatter_glider_livery_mesh(
+        mut hull_solid, fuselage, 460u32, seed + 11u32, 0u32,
+        GLIDER_PART_FUSELAGE, 0.22, 0.46, 1.52, 0.008,
+    )
+
+    let right_wing = build_sculpted_wing_mesh(1.0)
+    scatter_glider_livery_mesh(
+        mut hull_solid, right_wing, 340u32, seed + 41u32, 1u32,
+        GLIDER_PART_WING_RIGHT, 0.20, 0.44, 1.48, 0.007,
+    )
+    let left_wing = build_sculpted_wing_mesh(-1.0)
+    scatter_glider_livery_mesh(
+        mut hull_solid, left_wing, 340u32, seed + 73u32, 1u32,
+        GLIDER_PART_WING_LEFT, 0.20, 0.44, 1.48, 0.007,
+    )
+
+    let canopy = build_canopy_dome_mesh()
+    let canopy_pal: [u32; 4] = [0x0A_0F18u32, 0x11_1926u32, 0x16_2332u32, 0x0D_141Fu32]
+    scatter_surface_strokes(mut hull_solid, canopy, canopy_pal, SurfaceScatterOptions {
+        count: 145u32,
+        seed: seed + 109u32,
+        brushes: [BRUSH_FLAT, BRUSH_ROUND, BRUSH_FLAT, BRUSH_ROUND],
+        brush_count: 2u32,
+        under_brush: BRUSH_FLAT,
+        len_min: 0.16,
+        len_max: 0.30,
+        width_ratio: 0.44,
+        facing: STROKE_FACING_SURFACE,
+        flow_mode: FLOW_CONTOUR,
+        under_pass: true,
+        top_pass: false,
+        under_scale: 1.42,
+        lift: 0.008,
+        part_id: GLIDER_PART_CANOPY,
+    })
+
+    let fin = build_dorsal_fin_mesh()
+    let fin_pal: [u32; 3] = [0x18_1D28u32, 0x22_2938u32, 0x2D_3648u32]
+    scatter_surface_strokes(mut hull_solid, fin, fin_pal, SurfaceScatterOptions {
+        count: 72u32,
+        seed: seed + 163u32,
+        brushes: [BRUSH_KNIFE, BRUSH_FLAT, BRUSH_KNIFE, BRUSH_FLAT],
+        brush_count: 2u32,
+        len_min: 0.14,
+        len_max: 0.28,
+        width_ratio: 0.44,
+        facing: STROKE_FACING_SURFACE,
+        flow_mode: FLOW_UP,
+        under_pass: true,
+        top_pass: false,
+        under_scale: 1.40,
+        lift: 0.006,
+        part_id: GLIDER_PART_DORSAL_FIN,
+    })
+
+    // Titanium-gold wing seam inlays (2 * 22 liner strokes)
+    let seam_pal: [u32; 2] = [0xDE_D7CBu32, 0xF2_DEC2u32]
+    for s_idx in 0u32..2u32 {
+        let side: f32 = if s_idx == 0u32 { 1.0 } else { -1.0 }
+        let seam_pts = Vec.with_capacity<math.Vec3>(13u64)
+        for i in 0u32..=12u32 {
+            let s = i.to_f32() / 12.0
+            let x = side * (0.48 + s * 1.92)
+            let z = -0.68 + 1.42 * std.f32.pow(s, 1.32) + 0.10 * std.f32.sin(s * std.f32.PI)
+            let y = 0.105 - 0.03 * s + 0.16 * std.f32.pow(s, 2.55)
+            seam_pts.push(math.Vec3.new(x, y, z))
+        }
+        scatter_curve_strokes(mut hull_solid, seam_pts.slice(0u64, seam_pts.len()), seam_pal, CurveScatterOptions {
+            count: 22u32,
+            seed: seed + (if s_idx == 0u32 { 191u32 } else { 211u32 }),
+            brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+            brush_count: 1u32,
+            length_scale: 1.55,
+            width: 0.032,
+            jitter_radius: 0.004,
+            facing: STROKE_FACING_RIBBON,
+            emit: 0.18,
+            unlit: false,
+            motion: STROKE_MOTION_NONE,
+            body: STROKE_BODY_GOLD_LEAF,
+            bend_amp: 0.03,
+            sway: 0.0,
+        })
+    }
+
+    // 2. Hull Glow (canopy glints + rear diffuser + wingtip beacons)
+    let hull_glow = StrokeBuffer.with_capacity(64u32)
+    let glint_left: [math.Vec3; 3] = [
+        math.Vec3.new(-0.18, 0.33, -1.04),
+        math.Vec3.new(-0.24, 0.44, -0.58),
+        math.Vec3.new(-0.16, 0.38, -0.06),
+    ]
+    let glint_left_pal: [u32; 2] = [0x58_C8C4u32, 0xB8_F2EEu32]
+    scatter_curve_strokes(mut hull_glow, glint_left, glint_left_pal, CurveScatterOptions {
+        count: 10u32,
+        seed: seed + 127u32,
+        brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+        brush_count: 1u32,
+        length_scale: 1.6,
+        width: 0.036,
+        jitter_radius: 0.004,
+        facing: STROKE_FACING_RIBBON,
+        emit: 0.85,
+        unlit: true,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_STANDARD,
+        bend_amp: 0.02,
+        sway: 0.0,
+    })
+
+    let glint_right: [math.Vec3; 3] = [
+        math.Vec3.new(0.18, 0.34, -0.96),
+        math.Vec3.new(0.24, 0.42, -0.48),
+        math.Vec3.new(0.16, 0.36, 0.02),
+    ]
+    let glint_right_pal: [u32; 2] = [0xFF_AA5Cu32, 0xFF_E2B8u32]
+    scatter_curve_strokes(mut hull_glow, glint_right, glint_right_pal, CurveScatterOptions {
+        count: 10u32,
+        seed: seed + 139u32,
+        brushes: [BRUSH_LINER, BRUSH_LINER, BRUSH_LINER, BRUSH_LINER],
+        brush_count: 1u32,
+        length_scale: 1.6,
+        width: 0.036,
+        jitter_radius: 0.004,
+        facing: STROKE_FACING_RIBBON,
+        emit: 0.92,
+        unlit: true,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_GOLD_LEAF,
+        bend_amp: 0.02,
+        sway: 0.0,
+    })
+
+    // Rear diffuser bar (16 strokes at [0, 0.02, 1.71])
+    for i in 0u32..16u32 {
+        let frac = i.to_f32() / 15.0 - 0.5
+        let x = frac * 0.36
+        let center_boost = 1.0 - std.f32.abs(frac) * 1.4
+        let hex_c = if std.f32.abs(frac) < 0.25 { 0xFF_E7BCu32 } else { 0xFF_9440u32 }
+        add_stroke(mut hull_glow, StrokeSpec {
+            pos: math.Vec3.new(x, 0.02, 1.71),
+            part_id: GLIDER_PART_DIFFUSER,
+            dir: math.Vec3.X,
+            len: 0.12 + center_boost * 0.06,
+            normal: math.Vec3.Z,
+            wid: 0.075 + center_boost * 0.035,
+            color: hex_to_linear_rgb(hex_c, 0.0),
+            emit: 1.55,
+            seed: next_f32(mut rng),
+            brush: if (i & 1u32) == 0u32 { BRUSH_DAB } else { BRUSH_ROUND },
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                body: STROKE_BODY_GOLD_LEAF,
+            },
+            delay: 0.01,
+        })
+    }
+
+    // Wingtip beacons at [+-2.56, 0.21, 0.96]
+    for s_idx in 0u32..2u32 {
+        let side: f32 = if s_idx == 0u32 { 1.0 } else { -1.0 }
+        add_stroke(mut hull_glow, StrokeSpec {
+            pos: math.Vec3.new(side * 2.56, 0.21, 0.96),
+            part_id: GLIDER_PART_DIFFUSER,
+            dir: math.Vec3.X,
+            len: 0.14,
+            normal: math.Vec3.Z,
+            wid: 0.14,
+            color: hex_to_linear_rgb(0xC8_F5FFu32, 0.0),
+            emit: 1.85,
+            seed: next_f32(mut rng),
+            brush: BRUSH_DOT,
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+            },
+            delay: 0.01,
+        })
+    }
+
+    // 3. Entry Portal Crossing 6-Stream Plasma Ribbons (6 * 42 = 252 additive strokes)
+    let portal_streams = StrokeBuffer.with_capacity(280u32)
+    let plasma_pal: [u32; 4] = [0xFF_DA8Au32, 0xFF_7A28u32, 0xE6_2E10u32, 0xA8_1408u32]
+    let stream_specs: [[math.Vec3; 5]; 6] = [
+        [
+            math.Vec3.new(-0.44, 0.24, -0.45), math.Vec3.new(-0.86, 0.22, 1.15),
+            math.Vec3.new(-1.24, -0.14, 3.65), math.Vec3.new(-2.08, 0.04, 6.20),
+            math.Vec3.new(-2.42, -0.36, 9.00),
+        ],
+        [
+            math.Vec3.new(0.44, 0.24, -0.45), math.Vec3.new(0.86, 0.22, 1.15),
+            math.Vec3.new(1.24, -0.14, 3.65), math.Vec3.new(2.08, 0.04, 6.20),
+            math.Vec3.new(2.42, -0.36, 9.00),
+        ],
+        [
+            math.Vec3.new(-2.52, 0.21, 0.94), math.Vec3.new(-2.96, 0.26, 2.75),
+            math.Vec3.new(-3.48, -0.06, 5.10), math.Vec3.new(-4.24, 0.14, 7.20),
+            math.Vec3.new(-4.85, -0.22, 9.40),
+        ],
+        [
+            math.Vec3.new(2.52, 0.21, 0.94), math.Vec3.new(2.96, 0.26, 2.75),
+            math.Vec3.new(3.48, -0.06, 5.10), math.Vec3.new(4.24, 0.14, 7.20),
+            math.Vec3.new(4.85, -0.22, 9.40),
+        ],
+        [
+            math.Vec3.new(-1.44, 0.11, 0.56), math.Vec3.new(-1.66, -0.04, 2.30),
+            math.Vec3.new(-2.28, 0.12, 4.60), math.Vec3.new(-2.74, -0.18, 6.80),
+            math.Vec3.new(-3.35, -0.32, 8.60),
+        ],
+        [
+            math.Vec3.new(1.44, 0.11, 0.56), math.Vec3.new(1.66, -0.04, 2.30),
+            math.Vec3.new(2.28, 0.12, 4.60), math.Vec3.new(2.74, -0.18, 6.80),
+            math.Vec3.new(3.35, -0.32, 8.60),
+        ],
+    ]
+    for i in 0u64..6u64 {
+        scatter_curve_strokes(mut portal_streams, stream_specs[i], plasma_pal, CurveScatterOptions {
+            count: 42u32,
+            seed: seed + 510u32 + i.to_u32() * 29u32,
+            brushes: [BRUSH_LINER, BRUSH_DRY_FLAT, BRUSH_LINER, BRUSH_DRY_FLAT],
+            brush_count: 2u32,
+            length_scale: 1.78,
+            width: if i < 2u64 { 0.28 } else { 0.22 },
+            jitter_radius: 0.08,
+            facing: STROKE_FACING_RIBBON,
+            emit: 1.55,
+            unlit: true,
+            motion: STROKE_MOTION_PULSE,
+            body: STROKE_BODY_GOLD_LEAF,
+            bend_amp: 0.18,
+            sway: 0.95,
+        })
+    }
+
+    // 4. Harmonic Pulse Ripple Rings & Komorebi Dabs
+    let pulse_primary = build_pulse_ring_buffer(72u32, 0.88, 1.0, 0.095, seed + 701u32, false)
+    let pulse_echo = build_pulse_ring_buffer(52u32, 0.62, 0.72, 0.068, seed + 733u32, true)
+    let pulse_motes = StrokeBuffer.with_capacity(64u32)
+    for i in 0u32..64u32 {
+        let ang = (i.to_f32() / 64.0) * std.f32.TAU + (next_f32(mut rng) - 0.5) * 0.2
+        let rad = 0.56 + next_f32(mut rng) * 0.44
+        let y = (next_f32(mut rng) - 0.5) * 0.3
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let hex_c = if (i & 1u32) == 0u32 { 0xFF_F0D4u32 } else { 0xC6_E4FAu32 }
+        add_stroke(mut pulse_motes, StrokeSpec {
+            pos: math.Vec3.new(ca * rad, y, sa * rad),
+            part_id: GLIDER_PART_PULSE_RING,
+            dir: math.Vec3.X,
+            len: 0.045 + next_f32(mut rng) * 0.04,
+            normal: math.Vec3.Z,
+            wid: 0.045 + next_f32(mut rng) * 0.04,
+            color: hex_to_linear_rgb(hex_c, 0.0),
+            emit: 1.45,
+            seed: next_f32(mut rng),
+            brush: if i % 3u32 == 0u32 { BRUSH_DAB } else { BRUSH_DOT },
+            flags: StrokeFlags {
+                facing: STROKE_FACING_BILLBOARD,
+                unlit: true,
+                motion: STROKE_MOTION_SWIRL,
+            },
+            delay: 0.01,
+            sway: 0.35 + next_f32(mut rng) * 0.3,
+        })
+    }
+
+    let c = start_cursor
+    let n0 = copy_into_slab(hull_solid, mut dst_strokes, c)
+    let bs0 = bounding_sphere(hull_solid)
+    let s0 = BatchSlice { first_stroke: c, stroke_count: n0, bounding_sphere: [bs0.center.x, bs0.center.y, bs0.center.z, bs0.radius] }
+    c += n0
+
+    let n1 = copy_into_slab(hull_glow, mut dst_strokes, c)
+    let bs1 = bounding_sphere(hull_glow)
+    let s1 = BatchSlice { first_stroke: c, stroke_count: n1, bounding_sphere: [bs1.center.x, bs1.center.y, bs1.center.z, bs1.radius] }
+    c += n1
+
+    let n2 = copy_into_slab(portal_streams, mut dst_strokes, c)
+    let bs2 = bounding_sphere(portal_streams)
+    let s2 = BatchSlice { first_stroke: c, stroke_count: n2, bounding_sphere: [bs2.center.x, bs2.center.y, bs2.center.z, bs2.radius] }
+    c += n2
+
+    let n3 = copy_into_slab(pulse_primary, mut dst_strokes, c)
+    let s3 = BatchSlice { first_stroke: c, stroke_count: n3, bounding_sphere: [0.0, 0.0, 0.0, 1.35] }
+    c += n3
+
+    let n4 = copy_into_slab(pulse_echo, mut dst_strokes, c)
+    let s4 = BatchSlice { first_stroke: c, stroke_count: n4, bounding_sphere: [0.0, 0.0, 0.0, 1.0] }
+    c += n4
+
+    let n5 = copy_into_slab(pulse_motes, mut dst_strokes, c)
+    let s5 = BatchSlice { first_stroke: c, stroke_count: n5, bounding_sphere: [0.0, 0.0, 0.0, 1.35] }
+    c += n5
+
+    (
+        GliderBatchSlots {
+            hull_solid: s0,
+            hull_glow: s1,
+            portal_streams: s2,
+            pulse_primary: s3,
+            pulse_echo: s4,
+            pulse_motes: s5,
+        },
+        c,
+    )
+}
+
+// ============================================================================
+// Zero-Alloc Dynamic Stroke Writer & Per-Frame Glider Simulation
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn write_dynamic_stroke(
+    mut dst: [f32],
+    stroke_idx: u32,
+    pos: math.Vec3,
+    part_id: f32,
+    dir: math.Vec3,
+    len: f32,
+    normal: math.Vec3,
+    wid: f32,
+    color: math.Vec3,
+    emit: f32,
+    seed: f32,
+    brush: u32,
+    flags_bits: u32,
+    bend: f32,
+    sway: f32,
+) {
+    let base: u64 = stroke_idx.to_u64() * STROKE_FLOATS.to_u64()
+    if base + STROKE_FLOATS.to_u64() > dst.len() {
+        return
+    }
+    dst[base + 0u64] = pos.x
+    dst[base + 1u64] = pos.y
+    dst[base + 2u64] = pos.z
+    dst[base + 3u64] = part_id
+    dst[base + 4u64] = dir.x
+    dst[base + 5u64] = dir.y
+    dst[base + 6u64] = dir.z
+    dst[base + 7u64] = std.f32.max(0.01, len)
+    dst[base + 8u64] = normal.x
+    dst[base + 9u64] = normal.y
+    dst[base + 10u64] = normal.z
+    dst[base + 11u64] = std.f32.max(0.005, wid)
+    dst[base + 12u64] = std.f32.max(0.0, color.x)
+    dst[base + 13u64] = std.f32.max(0.0, color.y)
+    dst[base + 14u64] = std.f32.max(0.0, color.z)
+    dst[base + 15u64] = emit
+    dst[base + 16u64] = seed
+    dst[base + 17u64] = brush.to_f32()
+    dst[base + 18u64] = 0.0 // pressure
+    dst[base + 19u64] = flags_bits.to_f32()
+    dst[base + 20u64] = 0.01 // delay
+    dst[base + 21u64] = 0.18 // grow
+    dst[base + 22u64] = 1.0 // ao
+    dst[base + 23u64] = 1.0 // layer_pass
+    dst[base + 24u64] = bend
+    dst[base + 25u64] = 0.0 // lift
+    dst[base + 26u64] = sway
+    dst[base + 27u64] = 0.0 // aux
+    dst[base + 28u64] = 0.0
+    dst[base + 29u64] = 0.0
+    dst[base + 30u64] = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_glider_batch(
+    mut plan: FramePlan,
+    first_stroke: u32,
+    stroke_count: u32,
+    blend_mode: u32,
+    flags: u32,
+    model_cols: [f32; 16],
+    opacity: f32,
+    bs: [f32; 4],
+) {
+    if stroke_count == 0u32 || opacity <= 0.004 || plan.batch_count >= MAX_DRAW_BATCHES {
+        return
+    }
+    let idx = plan.batch_count.to_u64()
+    plan.batches[idx] = DrawBatch {
+        first_stroke: first_stroke,
+        stroke_count: stroke_count,
+        blend_mode: blend_mode,
+        flags: flags,
+        model_matrix: model_cols,
+        opacity: opacity,
+        awaken: 1.0,
+        awaken_age: 10.0,
+        iris_radius: 0.0,
+        retract_radius: 0.0,
+        reveal_head: 2.0,
+        sky_portal_mode: 0.0,
+        sky_palette_tint: 0.0,
+        bounding_sphere: bs,
+    }
+    plan.batch_count += 1u32
+}
+
+/// Steps Glider aerodynamics, quadratic Bezier berthing, harmonic pulse expansion,
+/// dynamic wake trails + motes (zero-alloc into `dynamic_strokes`), point light slot 7,
+/// and emits all Glider DrawBatches into `FramePlan`.
+@budget(max_heap_allocs: 0)
+pub fn step_glider_and_emit(
+    mut rt: GliderRuntime,
+    slots: GliderBatchSlots,
+    flight: UnifiedFlightState,
+    frame: UnifiedFlightFrame,
+    input: FrameInput,
+    time_sec: f32,
+    dt_sec: f32,
+    mut dynamic_strokes: [f32],
+    mut plan: FramePlan,
+) {
+    let dt = std.f32.clamp(dt_sec, 0.0, 0.05)
+    let reduced_motion = (input.guard_flags & GUARD_REDUCED_MOTION) != 0u32
+    let fly_blend = frame.fly_blend
+    let focus_blend = 1.0 - fly_blend
+    let berth_atten = std.f32.clamp(1.0 - focus_blend * 0.85, 0.0, 1.0)
+
+    // 1. Harmonic Pulse trigger & expansion
+    if input.action_code == ACTION_TRIGGER_PULSE {
+        rt.pulse_active = 1u32
+        rt.pulse_origin = rt.position
+        rt.pulse_radius = 0.5
+        rt.pulse_strength = 1.0
+    }
+    if rt.pulse_active != 0u32 {
+        rt.pulse_radius += dt * GLIDER_PULSE_SPEED
+        rt.pulse_strength = std.f32.max(0.0, 1.0 - rt.pulse_radius / GLIDER_PULSE_MAX_RADIUS)
+        if rt.pulse_radius >= GLIDER_PULSE_MAX_RADIUS || rt.pulse_strength <= 0.001 {
+            rt.pulse_active = 0u32
+            rt.pulse_strength = 0.0
+        }
+    }
+
+    // 2. Glider position & attitude: quadratic Bezier berth <-> rider with -2.6u dive control point
+    let rider_quat = glider_look_at_quat(frame.rider_pos, frame.rider_pos.add(frame.rider_fwd), frame.rider_up)
+    let (berth_pos, berth_quat) = compute_glider_berth_pose(
+        frame.story_cam_pos,
+        frame.story_cam_look,
+        frame.text_zone_right,
+        if reduced_motion { 0.0 } else { time_sec },
+    )
+
+    let prev_pos = rt.position
+    let e = fly_blend
+    let inv_e = 1.0 - e
+    let ctrl = berth_pos.lerp(frame.rider_pos, 0.42).sub(math.Vec3.new(0.0, 2.6, 0.0))
+
+    // At t == 0 (Entry Corridor start, fly_blend == 0 and no active sanctuary), keep Glider resting at ENTRY_START
+    let is_intro_rest = flight.timeline_progress < 0.0005 && frame.active_sanctuary_id == SANCTUARY_NONE
+    if is_intro_rest {
+        rt.position = math.Vec3.new(ENTRY_START_X, ENTRY_START_Y, ENTRY_START_Z)
+        rt.quaternion = math.Quat.IDENTITY
+    } else {
+        rt.position = berth_pos.scale(inv_e * inv_e)
+            .add(ctrl.scale(2.0 * inv_e * e))
+            .add(frame.rider_pos.scale(e * e))
+        rt.quaternion = glider_quat_slerp(berth_quat, rider_quat, fly_blend)
+    }
+
+    if rt.pose_initialized != 0u32 && dt > 1e-5 {
+        rt.velocity = rt.position.sub(prev_pos).scale(1.0 / dt)
+        rt.speed = std.f32.min(120.0, rt.velocity.length())
+    } else {
+        rt.velocity = math.Vec3.ZERO
+        rt.speed = 0.0
+    }
+    rt.pose_initialized = 1u32
+
+    // 3. Curvature banking & subtle idle wave
+    let idle_wave = if reduced_motion { 0.0 } else { 0.35 + 0.65 * fly_blend }
+    let target_bank = std.f32.clamp(
+        -frame.curvature_lateral * 11.0 - frame.lat_vel * 0.08 - flight.ptr_smooth_x * 0.26,
+        -0.52,
+        0.52,
+    ) * fly_blend + std.f32.sin(time_sec * 1.15) * 0.016 * idle_wave
+    let target_pitch = std.f32.clamp(
+        frame.curvature_vertical * 6.0 + frame.vert_vel * 0.04 + flight.ptr_smooth_y * 0.14,
+        -0.24,
+        0.24,
+    ) * fly_blend + std.f32.cos(time_sec * 0.9) * 0.008 * idle_wave
+
+    if reduced_motion {
+        rt.bank_angle = target_bank
+        rt.pitch_angle = target_pitch
+    } else {
+        let att_alpha = 1.0 - std.f32.exp(-7.5 * dt)
+        rt.bank_angle = std.f32.lerp(rt.bank_angle, target_bank, att_alpha)
+        rt.pitch_angle = std.f32.lerp(rt.pitch_angle, target_pitch, att_alpha)
+    }
+
+    let bank_quat = math.Quat.from_euler(math.EulerRot.Xyz, rt.pitch_angle, 0.0, rt.bank_angle)
+    let total_quat = glider_quat_mul(rt.quaternion, bank_quat)
+    let hull_model = mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
+        math.Vec3.splat(GLIDER_HULL_SCALE),
+        total_quat,
+        rt.position,
+    ))
+
+    // 4. Nearest Sanctuary accent color for wake trails & harmonic pulse light
+    let nearest_sid: u32 = SANCTUARY_ID_ORIGINS
+    let nearest_dist_sq: f32 = 1e20
+    for sid in 0u32..MAX_SANCTUARIES {
+        let sp = sanctuary_fan_spec(sid).position
+        let d2 = sp.sub(rt.position).length_sq()
+        if d2 < nearest_dist_sq {
+            nearest_dist_sq = d2
+            nearest_sid = sid
+        }
+    }
+    let nearest_dist = std.f32.sqrt(nearest_dist_sq)
+    let nearest_pal = sanctuary_palette(nearest_sid)
+    let env_prox = std.f32.clamp(1.0 - nearest_dist / 86.0, 0.0, 1.0)
+    let col_tail = hex_to_linear_rgb(0xFF_9A62u32, 0.0).lerp(nearest_pal.accent, env_prox * 0.82)
+
+    let portal_stream_int = std.f32.clamp(flight.portal_wing_stream_intensity, 0.0, 1.0)
+    let speed_norm = std.f32.clamp(rt.speed / 30.0, 0.0, 1.4)
+    let scroll_boost = std.f32.clamp(std.f32.abs(flight.timeline_velocity) * 5.2, 0.0, 1.0)
+    let boost_factor = std.f32.max(scroll_boost * 0.72, portal_stream_int * 0.88)
+    let glide_intensity = 0.7 + speed_norm * 0.35 + boost_factor * 0.45 + portal_stream_int * 0.35
+
+    // 5. Emit static Glider hull solid, hull glow, and Entry Portal crossing plasma streams
+    emit_glider_batch(
+        mut plan,
+        slots.hull_solid.first_stroke,
+        slots.hull_solid.stroke_count,
+        BLEND_OPAQUE,
+        BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DEPTH_WRITE,
+        hull_model,
+        1.0,
+        slots.hull_solid.bounding_sphere,
+    )
+    emit_glider_batch(
+        mut plan,
+        slots.hull_glow.first_stroke,
+        slots.hull_glow.stroke_count,
+        BLEND_ADDITIVE,
+        BATCH_FLAG_DEPTH_TEST,
+        hull_model,
+        std.f32.min(1.35, 0.72 + boost_factor * 0.35 + portal_stream_int * 0.35),
+        slots.hull_glow.bounding_sphere,
+    )
+    if portal_stream_int > 0.004 {
+        emit_glider_batch(
+            mut plan,
+            slots.portal_streams.first_stroke,
+            slots.portal_streams.stroke_count,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST,
+            hull_model,
+            portal_stream_int * 0.96,
+            slots.portal_streams.bounding_sphere,
+        )
+    }
+
+    // 6. Dynamic World-Space Wake Trails (84 strokes -> dynamic_strokes[0..84])
+    let right_axis = rt.quaternion.mul_vec3(math.Vec3.X).normalize_or_zero()
+    let up_axis = rt.quaternion.mul_vec3(math.Vec3.Y).normalize_or_zero()
+    let tail_axis = rt.quaternion.mul_vec3(math.Vec3.Z).normalize_or_zero()
+    let ribbon_right = total_quat.mul_vec3(math.Vec3.X).normalize_or_zero()
+    let ribbon_up = total_quat.mul_vec3(math.Vec3.Y).normalize_or_zero()
+
+    let center_world = rt.position.add(total_quat.mul_vec3(math.Vec3.new(0.0, 0.02 * GLIDER_HULL_SCALE, 1.7 * GLIDER_HULL_SCALE)))
+    let left_world = rt.position.add(total_quat.mul_vec3(math.Vec3.new(-2.54 * GLIDER_HULL_SCALE, 0.21 * GLIDER_HULL_SCALE, 0.96 * GLIDER_HULL_SCALE)))
+    let right_world = rt.position.add(total_quat.mul_vec3(math.Vec3.new(2.54 * GLIDER_HULL_SCALE, 0.21 * GLIDER_HULL_SCALE, 0.96 * GLIDER_HULL_SCALE)))
+
+    let jump_dist = rt.last_ship_pos.sub(rt.position).length()
+    if rt.trails_initialized == 0u32 || jump_dist > 9.0 {
+        let flight_len = std.f32.clamp(4.8 + rt.speed * 0.44 + boost_factor * 4.8, 4.8, 13.5)
+        let center_len = std.f32.lerp(2.2, flight_len, fly_blend)
+        let tip_len = std.f32.min(3.4, center_len * 0.36)
+        let bank_curve = -rt.bank_angle * 3.2
+
+        for i in 0u64..=GLIDER_CENTER_TRAIL_STROKES.to_u64() {
+            let frac = i.to_f32() / GLIDER_CENTER_TRAIL_STROKES.to_f32()
+            let off = frac * center_len
+            let sway = bank_curve * frac * frac * 0.65 + std.f32.sin(frac * 3.4 - time_sec * 1.2) * 0.18 * frac
+            let lift = std.f32.cos(frac * 2.4 - time_sec * 0.95) * 0.08 * frac - 0.14 * frac * frac
+            rt.center_points[i] = center_world
+                .add(tail_axis.scale(off))
+                .add(ribbon_right.scale(sway))
+                .add(ribbon_up.scale(lift))
+        }
+        for i in 0u64..=GLIDER_TIP_TRAIL_STROKES.to_u64() {
+            let frac = i.to_f32() / GLIDER_TIP_TRAIL_STROKES.to_f32()
+            let off = frac * tip_len
+            let vx_in = 0.22 * frac * frac
+            let vx_lift = 0.11 * frac * frac
+            let arc_d = bank_curve * frac * frac * 0.42
+            rt.left_points[i] = left_world
+                .add(tail_axis.scale(off))
+                .add(ribbon_right.scale(vx_in + arc_d))
+                .add(ribbon_up.scale(vx_lift))
+            rt.right_points[i] = right_world
+                .add(tail_axis.scale(off))
+                .add(ribbon_right.scale(-vx_in + arc_d))
+                .add(ribbon_up.scale(vx_lift))
+        }
+        rt.trails_initialized = 1u32
+    } else {
+        let follow_rate = std.f32.min(1.0, dt * 26.0)
+        let tip_follow = std.f32.min(1.0, dt * 36.0)
+        let drift_push = dt * (4.0 + speed_norm * 2.8 + boost_factor * 2.4)
+
+        let ci = GLIDER_CENTER_TRAIL_STROKES.to_u64()
+        while ci > 0u64 {
+            let push = drift_push * (ci.to_f32() / GLIDER_CENTER_TRAIL_STROKES.to_f32())
+            rt.center_points[ci] = rt.center_points[ci].lerp(rt.center_points[ci - 1u64], follow_rate)
+                .add(tail_axis.scale(push))
+            ci -= 1u64
+        }
+        rt.center_points[0u64] = center_world
+
+        let ti = GLIDER_TIP_TRAIL_STROKES.to_u64()
+        while ti > 0u64 {
+            let push = drift_push * 0.38 * (ti.to_f32() / GLIDER_TIP_TRAIL_STROKES.to_f32())
+            rt.left_points[ti] = rt.left_points[ti].lerp(rt.left_points[ti - 1u64], tip_follow)
+                .add(tail_axis.scale(push))
+            rt.right_points[ti] = rt.right_points[ti].lerp(rt.right_points[ti - 1u64], tip_follow)
+                .add(tail_axis.scale(push))
+            ti -= 1u64
+        }
+        rt.left_points[0u64] = left_world
+        rt.right_points[0u64] = right_world
+    }
+    rt.last_ship_pos = rt.position
+
+    let dyn_written: u32 = 0u32
+    let trail_opacity = std.f32.min(1.0, 0.62 * glide_intensity + portal_stream_int * 0.38) * berth_atten
+    let identity = mat4_to_cols_array(math.Mat4.IDENTITY)
+
+    if trail_opacity > 0.004 && dynamic_strokes.len() >= GLIDER_TRAIL_TOTAL_STROKES.to_u64() * STROKE_FLOATS.to_u64() {
+        let col_core = hex_to_linear_rgb(0xFF_EBBFu32, 0.0)
+        let col_mid = hex_to_linear_rgb(0xFF_9448u32, 0.0)
+        let col_p_hot = hex_to_linear_rgb(0xFF_E0A0u32, 0.0)
+        let col_p_mid = hex_to_linear_rgb(0xFF_5E1Cu32, 0.0)
+        let col_p_tail = hex_to_linear_rgb(0xC8_1C0Cu32, 0.0)
+        let col_tip = hex_to_linear_rgb(0xD2_E4F5u32, 0.0)
+
+        let center_w = (0.34 + speed_norm * 0.10 + boost_factor * 0.18) * GLIDER_HULL_SCALE
+        let tip_w = (0.068 + speed_norm * 0.02 + boost_factor * 0.032) * GLIDER_HULL_SCALE
+
+        let ribbon_gold_flags = pack_stroke_flags(StrokeFlags {
+            facing: STROKE_FACING_RIBBON,
+            unlit: true,
+            motion: STROKE_MOTION_SWIRL,
+            body: STROKE_BODY_GOLD_LEAF,
+        })
+        let ribbon_std_flags = pack_stroke_flags(StrokeFlags {
+            facing: STROKE_FACING_RIBBON,
+            unlit: true,
+            motion: STROKE_MOTION_SWIRL,
+            body: STROKE_BODY_STANDARD,
+        })
+
+        // Center plume (0..36)
+        for i in 0u32..GLIDER_CENTER_TRAIL_STROKES {
+            let p0 = rt.center_points[i.to_u64()]
+            let p1 = rt.center_points[i.to_u64() + 1u64]
+            let frac = (i.to_f32() + 0.5) / GLIDER_CENTER_TRAIL_STROKES.to_f32()
+            let seg = p1.sub(p0)
+            let seg_len = std.f32.max(0.05, seg.length())
+            let seg_dir = if seg.length_sq() > 1e-8 { seg.scale(1.0 / seg_len) } else { tail_axis }
+            let env = std.f32.sin(std.f32.min(1.0, frac * 3.2) * (std.f32.PI * 0.5)) * std.f32.pow(1.0 - frac, 0.85)
+            let wid = std.f32.max(0.012, center_w * env)
+            let col = if portal_stream_int > 0.02 {
+                let base = if frac < 0.25 { col_p_hot } else { col_p_mid }
+                base.lerp(col_p_tail, std.f32.smoothstep(0.2, 0.92, frac))
+            } else {
+                let base = if frac < 0.22 { col_core } else { col_mid }
+                base.lerp(col_tail, std.f32.smoothstep(0.25, 0.92, frac))
+            }
+            let brush = if i % 3u32 == 0u32 { BRUSH_DRY_FLAT } else { BRUSH_ROUND }
+            let f_bits = if frac < 0.35 { ribbon_gold_flags } else { ribbon_std_flags }
+            write_dynamic_stroke(
+                mut dynamic_strokes,
+                i,
+                p0.add(p1).scale(0.5),
+                GLIDER_PART_TRAIL,
+                seg_dir,
+                seg_len * 1.65,
+                math.Vec3.Y,
+                wid,
+                col,
+                1.35 * (1.0 - frac * 0.65) * glide_intensity,
+                std.f32.fract(i.to_f32() * 0.618034),
+                brush,
+                f_bits,
+                0.0,
+                0.35,
+            )
+        }
+
+        // Left wingtip (36..60) & Right wingtip (60..84)
+        for i in 0u32..GLIDER_TIP_TRAIL_STROKES {
+            let frac = (i.to_f32() + 0.5) / GLIDER_TIP_TRAIL_STROKES.to_f32()
+            let env = std.f32.sin(std.f32.min(1.0, frac * 3.2) * (std.f32.PI * 0.5)) * std.f32.pow(1.0 - frac, 0.85)
+            let wid = std.f32.max(0.012, tip_w * env)
+            let col = col_tip.lerp(col_tail, 0.35 + frac * 0.45)
+            if portal_stream_int > 0.05 {
+                col = col.lerp(col_p_mid, portal_stream_int * 0.82)
+            }
+            let emit = 0.72 * (1.0 - frac * 0.65) * glide_intensity
+
+            // Left
+            let lp0 = rt.left_points[i.to_u64()]
+            let lp1 = rt.left_points[i.to_u64() + 1u64]
+            let lseg = lp1.sub(lp0)
+            let llen = std.f32.max(0.05, lseg.length())
+            let ldir = if lseg.length_sq() > 1e-8 { lseg.scale(1.0 / llen) } else { tail_axis }
+            write_dynamic_stroke(
+                mut dynamic_strokes,
+                GLIDER_CENTER_TRAIL_STROKES + i,
+                lp0.add(lp1).scale(0.5),
+                GLIDER_PART_TRAIL,
+                ldir,
+                llen * 1.65,
+                math.Vec3.Y,
+                wid,
+                col,
+                emit,
+                std.f32.fract((i + 41u32).to_f32() * 0.618034),
+                BRUSH_LINER,
+                ribbon_std_flags,
+                0.0,
+                0.35,
+            )
+
+            // Right
+            let rp0 = rt.right_points[i.to_u64()]
+            let rp1 = rt.right_points[i.to_u64() + 1u64]
+            let rseg = rp1.sub(rp0)
+            let rlen = std.f32.max(0.05, rseg.length())
+            let rdir = if rseg.length_sq() > 1e-8 { rseg.scale(1.0 / rlen) } else { tail_axis }
+            write_dynamic_stroke(
+                mut dynamic_strokes,
+                GLIDER_CENTER_TRAIL_STROKES + GLIDER_TIP_TRAIL_STROKES + i,
+                rp0.add(rp1).scale(0.5),
+                GLIDER_PART_TRAIL,
+                rdir,
+                rlen * 1.65,
+                math.Vec3.Y,
+                wid,
+                col,
+                emit,
+                std.f32.fract((i + 79u32).to_f32() * 0.618034),
+                BRUSH_LINER,
+                ribbon_std_flags,
+                0.0,
+                0.35,
+            )
+        }
+
+        dyn_written = GLIDER_TRAIL_TOTAL_STROKES
+        emit_glider_batch(
+            mut plan,
+            0u32,
+            GLIDER_TRAIL_TOTAL_STROKES,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DYNAMIC_SLICE,
+            identity,
+            trail_opacity,
+            [rt.position.x, rt.position.y, rt.position.z, 26.0],
+        )
+    }
+
+    // 7. Dynamic Ambient Flight Motes (96 strokes -> dynamic_strokes[84..180])
+    let eff_speed = std.f32.max(rt.speed, std.f32.abs(flight.timeline_velocity) * 18.0)
+    let streak_factor = std.f32.clamp((eff_speed - 1.2) / 16.0, 0.0, 1.35)
+    let mote_vis = std.f32.smoothstep(0.8, 5.2, eff_speed) * fly_blend * berth_atten
+    rt.dust_travel = std.f32.rem_euclid(rt.dust_travel + dt * (1.1 + eff_speed * 0.68), 44.0)
+
+    let total_with_motes = GLIDER_DYNAMIC_MOTE_OFFSET + GLIDER_MOTE_COUNT
+    if mote_vis > 0.01
+        && rt.motes_initialized != 0u32
+        && dynamic_strokes.len() >= total_with_motes.to_u64() * STROKE_FLOATS.to_u64()
+    {
+        let mote_flags = pack_stroke_flags(StrokeFlags {
+            facing: STROKE_FACING_RIBBON,
+            unlit: true,
+        })
+        let warm_mote = hex_to_linear_rgb(0xFF_E4BDu32, 0.0)
+        let cool_mote = hex_to_linear_rgb(0xD6_E4F2u32, 0.0)
+
+        for i in 0u32..GLIDER_MOTE_COUNT {
+            let m = rt.motes[i.to_u64()]
+            let lz = m.lz + rt.dust_travel
+            if lz > 18.0 {
+                lz -= 44.0
+            }
+            let mp = rt.position
+                .add(right_axis.scale(m.lx))
+                .add(up_axis.scale(m.ly))
+                .add(tail_axis.scale(lz))
+            let m_len = (0.18 + streak_factor * 1.15 + boost_factor * 0.75) * m.len_scale
+            let m_col = if i % 3u32 == 0u32 { warm_mote } else { cool_mote }
+            let m_brush = if (i & 1u32) == 0u32 { BRUSH_LINER } else { BRUSH_DOT }
+
+            write_dynamic_stroke(
+                mut dynamic_strokes,
+                GLIDER_DYNAMIC_MOTE_OFFSET + i,
+                mp,
+                0.0,
+                tail_axis,
+                m_len,
+                math.Vec3.Y,
+                0.065,
+                m_col,
+                0.95,
+                m.seed,
+                m_brush,
+                mote_flags,
+                0.0,
+                0.0,
+            )
+        }
+        dyn_written = total_with_motes
+        emit_glider_batch(
+            mut plan,
+            GLIDER_DYNAMIC_MOTE_OFFSET,
+            GLIDER_MOTE_COUNT,
+            BLEND_ADDITIVE,
+            BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_DYNAMIC_SLICE,
+            identity,
+            mote_vis * 0.58 * berth_atten,
+            [rt.position.x, rt.position.y, rt.position.z, 48.0],
+        )
+    }
+
+    plan.dynamic_stroke_count = if dyn_written > MAX_DYNAMIC_STROKES {
+        MAX_DYNAMIC_STROKES
+    } else {
+        dyn_written
+    }
+
+    // 8. Harmonic Pulse Ripple Rings + Komorebi Dabs
+    let pulse_visible = rt.pulse_active != 0u32 && rt.pulse_strength > 0.005 && rt.pulse_radius > 0.05
+    if pulse_visible {
+        let r = std.f32.max(0.4, rt.pulse_radius)
+        let q_p = math.Quat.from_euler(math.EulerRot.Xyz, -0.18, 0.04 + time_sec * 0.09, 0.0)
+        let q_e = math.Quat.from_euler(math.EulerRot.Xyz, -0.18, 0.04 - time_sec * 0.13, 0.0)
+        let q_m = math.Quat.from_euler(math.EulerRot.Xyz, -0.18, 0.04 + time_sec * 0.06, 0.0)
+
+        let m_p = mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(math.Vec3.splat(r), q_p, rt.pulse_origin))
+        let m_e = mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(math.Vec3.splat(r * 0.76), q_e, rt.pulse_origin))
+        let m_m = mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(math.Vec3.splat(r), q_m, rt.pulse_origin))
+
+        emit_glider_batch(mut plan, slots.pulse_primary.first_stroke, slots.pulse_primary.stroke_count, BLEND_ADDITIVE, BATCH_FLAG_DEPTH_TEST, m_p, rt.pulse_strength * 0.85, slots.pulse_primary.bounding_sphere)
+        emit_glider_batch(mut plan, slots.pulse_echo.first_stroke, slots.pulse_echo.stroke_count, BLEND_ADDITIVE, BATCH_FLAG_DEPTH_TEST, m_e, rt.pulse_strength * 0.52, slots.pulse_echo.bounding_sphere)
+        emit_glider_batch(mut plan, slots.pulse_motes.first_stroke, slots.pulse_motes.stroke_count, BLEND_ADDITIVE, BATCH_FLAG_DEPTH_TEST, m_m, rt.pulse_strength * 0.75, slots.pulse_motes.bounding_sphere)
+    }
+
+    // 9. Point Light Slot #7 (Harmonic Pulse light or Glider tail thruster; yields near Tech without active pulse)
+    let near_tech = nearest_sid == SANCTUARY_ID_TECH && nearest_dist_sq < 48.0 * 48.0
+    if pulse_visible {
+        let pulse_col = hex_to_linear_rgb(0xD8_E6F5u32, 0.0).lerp(nearest_pal.accent, 0.45)
+        plan.point_light_pos[28u64] = rt.pulse_origin.x
+        plan.point_light_pos[29u64] = rt.pulse_origin.y
+        plan.point_light_pos[30u64] = rt.pulse_origin.z
+        plan.point_light_pos[31u64] = 1.0 / (28.0 * 28.0)
+        plan.point_light_col[28u64] = pulse_col.x
+        plan.point_light_col[29u64] = pulse_col.y
+        plan.point_light_col[30u64] = pulse_col.z
+        plan.point_light_col[31u64] = rt.pulse_strength * 1.4
+    } else if !near_tech {
+        let surge = portal_stream_int > 0.12
+        plan.point_light_pos[28u64] = rt.position.x + tail_axis.x * 1.8
+        plan.point_light_pos[29u64] = rt.position.y + 0.15
+        plan.point_light_pos[30u64] = rt.position.z + tail_axis.z * 1.8
+        plan.point_light_pos[31u64] = 1.0 / (12.0 * 12.0)
+        plan.point_light_col[28u64] = 1.0
+        plan.point_light_col[29u64] = if surge { 0.38 } else { 0.72 }
+        plan.point_light_col[30u64] = if surge { 0.14 } else { 0.42 }
+        plan.point_light_col[31u64] = 0.55 + boost_factor * 0.75 + portal_stream_int * 1.15
+    }
+}

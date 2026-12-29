@@ -51,6 +51,8 @@ async function handleInit(msg) {
   const stripLodVertsBytes = exports.ignition_strip_lod_verts_bytes() >>> 0
   const stripLodIndicesBytes = exports.ignition_strip_lod_indices_bytes() >>> 0
   const maxStrokes = exports.ignition_max_strokes() >>> 0
+  const ribbonVertFloats = exports.ignition_thread_ribbon_vert_floats() >>> 0
+  const ribbonIndexCount = exports.ignition_thread_ribbon_index_count() >>> 0
 
   const isLow = qualityTier === QUALITY_TIER_LOW
   const atlasAllocBytes = isLow ? ATLAS_LOW_BYTE_LEN : ATLAS_BYTE_LEN
@@ -73,6 +75,8 @@ async function handleInit(msg) {
   const stripLodVertsPtr = alloc(stripLodVertsBytes)
   const stripLodIndicesPtr = alloc(Math.max(32, stripLodIndicesBytes))
   const strokesPtr = alloc(maxStrokes * STROKE_STRIDE_BYTES)
+  const ribbonVertsPtr = alloc(ribbonVertFloats * 4)
+  const ribbonIndicesPtr = alloc(ribbonIndexCount * 2)
 
   const ptrsView = new Uint32Array(memory.buffer, ptrsPtr, BUFFER_PTRS_WORDS)
   ptrsView[0] = atlasPtr
@@ -114,6 +118,17 @@ async function handleInit(msg) {
     throw new Error('Worker ignition_init failed')
   }
 
+  const ribbonOk = exports.ignition_build_thread_ribbon(
+    enginePtr,
+    ribbonVertsPtr,
+    ribbonVertFloats,
+    ribbonIndicesPtr,
+    ribbonIndexCount
+  ) >>> 0
+  if (ribbonOk === 0) {
+    throw new Error('Worker ignition_build_thread_ribbon failed')
+  }
+
   const mU32 = new Uint32Array(memory.buffer, manifestPtr, MANIFEST_WORDS)
   const magic = mU32[0] >>> 0
   const version = mU32[1] >>> 0
@@ -148,6 +163,8 @@ async function handleInit(msg) {
   const stripLodVertsBuffer = copyWasmSlice(memory, stripLodVertsPtr, stripLodVertsByteLen)
   const stripLodIndicesBuffer = copyWasmSlice(memory, stripLodIndicesPtr, stripLodIndicesByteLen)
   const strokesBuffer = copyWasmSlice(memory, strokesPtr, strokesByteLen)
+  const ribbonVertsBuffer = copyWasmSlice(memory, ribbonVertsPtr, ribbonVertFloats * 4)
+  const ribbonIndicesBuffer = copyWasmSlice(memory, ribbonIndicesPtr, ribbonIndexCount * 2)
   const staticSliceFirstsBuffer = staticSliceFirsts.buffer
 
   const transferList = [
@@ -161,6 +178,8 @@ async function handleInit(msg) {
     stripLodVertsBuffer,
     stripLodIndicesBuffer,
     strokesBuffer,
+    ribbonVertsBuffer,
+    ribbonIndicesBuffer,
     staticSliceFirstsBuffer,
   ]
 
@@ -169,6 +188,7 @@ async function handleInit(msg) {
     wasmModule,
     wasmBytes: null,
     engineBytes,
+    ribbonIndexCount,
     manifestBuffer,
     engineBuffer,
     atlasBuffer,
@@ -179,6 +199,8 @@ async function handleInit(msg) {
     stripLodVertsBuffer,
     stripLodIndicesBuffer,
     strokesBuffer,
+    ribbonVertsBuffer,
+    ribbonIndicesBuffer,
     staticSliceFirstsBuffer,
   }
 

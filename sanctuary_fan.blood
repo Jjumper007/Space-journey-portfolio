@@ -1,0 +1,930 @@
+namespace painted_ignition
+
+// Forward -Z Sanctuary Fan topology, canonical PISB1 sanctuary ID <-> One Thread tour stop
+// mapping, 3-act asymmetric camera choreography, all 8 Sanctuary Palettes with damped
+// spatial + focus atmospheric blending, and 7 low-luminance painterly Silhouette Cushions.
+
+// Canonical PISB1 sanctuary IDs (must stay aligned with scripts/pack-sanctuaries.mjs & abi_types.blood)
+pub const SANCTUARY_ID_ORIGINS: u32 = 0u32
+pub const SANCTUARY_ID_TECH: u32 = 1u32
+pub const SANCTUARY_ID_PYTHON_AI: u32 = 2u32
+pub const SANCTUARY_ID_AYA: u32 = 3u32
+pub const SANCTUARY_ID_DATAHELPER: u32 = 4u32
+pub const SANCTUARY_ID_VALENHACK: u32 = 5u32
+pub const SANCTUARY_ID_DATA_SCIENCE: u32 = 6u32
+pub const SANCTUARY_NONE: u32 = 0xFFFF_FFFFu32
+
+// Palette indices: 0..6 = canonical sanctuary IDs, 7 = entry-portal
+pub const PALETTE_ID_ENTRY_PORTAL: u32 = 7u32
+pub const PALETTE_COUNT: u32 = 8u32
+
+// Tour stop indices along One Thread:
+//   0 = entry-portal, 1 = origins, 2 = tech, 3 = python-ai, 4 = aya,
+//   5 = data-science, 6 = valenhack, 7 = datahelper
+pub const TOUR_STOP_COUNT: u32 = 8u32
+pub const TOUR_STOP_ENTRY_PORTAL: u32 = 0u32
+pub const TOUR_STOP_ORIGINS: u32 = 1u32
+pub const TOUR_STOP_TECH: u32 = 2u32
+pub const TOUR_STOP_PYTHON_AI: u32 = 3u32
+pub const TOUR_STOP_AYA: u32 = 4u32
+pub const TOUR_STOP_DATA_SCIENCE: u32 = 5u32
+pub const TOUR_STOP_VALENHACK: u32 = 6u32
+pub const TOUR_STOP_DATAHELPER: u32 = 7u32
+
+// Entry Portal world landmarks
+pub const ENTRY_START_X: f32 = 0.0
+pub const ENTRY_START_Y: f32 = 1.4
+pub const ENTRY_START_Z: f32 = 36.0
+pub const INTRO_CAMERA_X: f32 = 0.0
+pub const INTRO_CAMERA_Y: f32 = 2.2
+pub const INTRO_CAMERA_Z: f32 = 46.0
+pub const INTRO_TARGET_X: f32 = 0.0
+pub const INTRO_TARGET_Y: f32 = 0.4
+pub const INTRO_TARGET_Z: f32 = 0.0
+
+// Silhouette Cushion constants (ADR-0002)
+pub const CUSHION_STROKE_COUNT: u32 = 60u32
+pub const CUSHION_TARGET_LUMA_MIN: f32 = 0.08
+pub const CUSHION_TARGET_LUMA_MAX: f32 = 0.16
+pub const CUSHION_DEFAULT_OPACITY: f32 = 0.46
+pub const CUSHION_FOCUS_OPACITY_LIFT: f32 = 1.2
+pub const CUSHION_MAX_EFFECTIVE_OPACITY: f32 = 0.72
+
+priv const CUSHION_GOLDEN_ANGLE: f32 = 2.39996323
+priv const ATMOSPHERE_DAMP_RATE: f32 = 4.5
+priv const CUSHION_OPACITY_DAMP_RATE: f32 = 6.0
+
+@repr(C) @derive(Copy)
+pub struct SanctuaryFanSpec {
+    pub sanctuary_id: u32 = 0u32
+    pub tour_stop: u32 = 1u32
+    pub is_project: u32 = 0u32
+    pub reserved0: u32 = 0u32
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 6.4
+    pub bounding_radius: f32 = 12.0
+    pub interact_radius: f32 = 40.0
+    pub lateral_bow_rad: f32 = 0.0
+    pub diorama_yaw: f32 = 0.0
+    pub approach_dir: math.Vec3 = math.Vec3.Z
+    pub arrival_position: math.Vec3 = math.Vec3.ZERO
+}
+
+@repr(C) @derive(Copy)
+pub struct SanctuaryActPose {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub target: math.Vec3 = math.Vec3.ZERO
+    pub fov_deg: f32 = 44.0
+    pub text_zone_right: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct SanctuaryPalette {
+    pub sun_dir: math.Vec3 = math.Vec3.new(-0.42, 0.56, 0.71)
+    pub sun_color: math.Vec3 = math.Vec3.ONE
+    pub sky_color: math.Vec3 = math.Vec3.ZERO
+    pub ground_color: math.Vec3 = math.Vec3.ZERO
+    pub fog_color: math.Vec3 = math.Vec3.ZERO
+    pub fog_density: f32 = 0.002
+    pub fog_height: f32 = 46.0
+    pub canvas_ground: math.Vec3 = math.Vec3.ZERO
+    pub under_dark: math.Vec3 = math.Vec3.ZERO
+    pub under_light: math.Vec3 = math.Vec3.ZERO
+    pub accent: math.Vec3 = math.Vec3.ONE
+    pub secondary: math.Vec3 = math.Vec3.ONE
+    pub ray_color: math.Vec3 = math.Vec3.ONE
+    pub canvas_ground_hex: u32 = 0x14_0C0Fu32
+    pub fog_color_hex: u32 = 0x19_0C10u32
+    pub sky_color_hex: u32 = 0x26_141Au32
+}
+
+@repr(C) @derive(Copy)
+pub struct AtmosphereState {
+    pub initialized: u32 = 0u32
+    pub sun_dir: math.Vec3 = math.Vec3.new(-0.4212445, 0.5616593, 0.7121038)
+    pub sun_color: math.Vec3 = math.Vec3.ONE
+    pub sky_color: math.Vec3 = math.Vec3.ZERO
+    pub ground_color: math.Vec3 = math.Vec3.ZERO
+    pub fog_color: math.Vec3 = math.Vec3.ZERO
+    pub fog_density: f32 = 0.0024
+    pub fog_height: f32 = 42.0
+    pub canvas_ground: math.Vec3 = math.Vec3.ZERO
+    pub under_dark: math.Vec3 = math.Vec3.ZERO
+    pub under_light: math.Vec3 = math.Vec3.ZERO
+    pub ray_color: math.Vec3 = math.Vec3.ONE
+    pub cushion_opacities: [f32; 7] = [0.46; 7]
+}
+
+@repr(C) @derive(Copy)
+pub struct SilhouetteCushionSlots {
+    pub slices: [BatchSlice; 7] = [BatchSlice {}; 7]
+}
+
+/// Maps One Thread tour stop index (0..7) to canonical PISB1 sanctuary ID (0..6) or SANCTUARY_NONE.
+pub fn tour_stop_to_sanctuary_id(stop_idx: u32) -> u32 {
+    match stop_idx {
+        TOUR_STOP_ORIGINS => SANCTUARY_ID_ORIGINS,
+        TOUR_STOP_TECH => SANCTUARY_ID_TECH,
+        TOUR_STOP_PYTHON_AI => SANCTUARY_ID_PYTHON_AI,
+        TOUR_STOP_AYA => SANCTUARY_ID_AYA,
+        TOUR_STOP_DATA_SCIENCE => SANCTUARY_ID_DATA_SCIENCE,
+        TOUR_STOP_VALENHACK => SANCTUARY_ID_VALENHACK,
+        TOUR_STOP_DATAHELPER => SANCTUARY_ID_DATAHELPER,
+        _ => SANCTUARY_NONE,
+    }
+}
+
+/// Maps canonical PISB1 sanctuary ID (0..6) to its One Thread tour stop index (1..7).
+pub fn sanctuary_id_to_tour_stop(sanctuary_id: u32) -> u32 {
+    match sanctuary_id {
+        SANCTUARY_ID_ORIGINS => TOUR_STOP_ORIGINS,
+        SANCTUARY_ID_TECH => TOUR_STOP_TECH,
+        SANCTUARY_ID_PYTHON_AI => TOUR_STOP_PYTHON_AI,
+        SANCTUARY_ID_AYA => TOUR_STOP_AYA,
+        SANCTUARY_ID_DATAHELPER => TOUR_STOP_DATAHELPER,
+        SANCTUARY_ID_VALENHACK => TOUR_STOP_VALENHACK,
+        SANCTUARY_ID_DATA_SCIENCE => TOUR_STOP_DATA_SCIENCE,
+        _ => TOUR_STOP_ENTRY_PORTAL,
+    }
+}
+
+/// Returns true when camera is on the +Z Entry Corridor side and the Entry Portal iris is sealed.
+pub fn is_sealed_behind_entry_portal(camera_z: f32, aperture_world_radius: f32) -> bool {
+    camera_z > 0.25 && aperture_world_radius <= 0.08
+}
+
+/// Transforms a Sanctuary-local point (+Z toward approach origin) into world coordinates.
+pub fn local_to_world_point(center: math.Vec3, diorama_yaw: f32, local_pt: math.Vec3) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(diorama_yaw)
+    math.Vec3.new(
+        center.x + local_pt.x * c + local_pt.z * s,
+        center.y + local_pt.y,
+        center.z - local_pt.x * s + local_pt.z * c,
+    )
+}
+
+priv fn build_fan_spec(
+    sanctuary_id: u32,
+    tour_stop: u32,
+    is_project: u32,
+    pos: math.Vec3,
+    radius: f32,
+    bounding_radius: f32,
+    interact_radius: f32,
+    lateral_bow_rad: f32,
+) -> SanctuaryFanSpec {
+    let approach_origin = if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        math.Vec3.ZERO
+    } else {
+        math.Vec3.new(0.0, 0.0, -56.0)
+    }
+    let dx = approach_origin.x - pos.x
+    let dz = approach_origin.z - pos.z
+    let horiz = std.f32.hypot(dx, dz)
+    let approach_dir = if horiz < 1e-6 {
+        math.Vec3.Z
+    } else {
+        math.Vec3.new(dx / horiz, 0.0, dz / horiz)
+    }
+    let diorama_yaw = std.f32.atan2(approach_dir.x, approach_dir.z)
+    let arrival = if sanctuary_id == SANCTUARY_ID_ORIGINS {
+        math.Vec3.new(0.0, 1.2, -20.5)
+    } else {
+        let standoff = radius + 17.5
+        math.Vec3.new(
+            pos.x + approach_dir.x * standoff,
+            pos.y + 2.2,
+            pos.z + approach_dir.z * standoff,
+        )
+    }
+
+    SanctuaryFanSpec {
+        sanctuary_id: sanctuary_id,
+        tour_stop: tour_stop,
+        is_project: is_project,
+        reserved0: 0u32,
+        position: pos,
+        radius: radius,
+        bounding_radius: bounding_radius,
+        interact_radius: interact_radius,
+        lateral_bow_rad: lateral_bow_rad,
+        diorama_yaw: diorama_yaw,
+        approach_dir: approach_dir,
+        arrival_position: arrival,
+    }
+}
+
+/// Exact Sanctuary Fan layout spec by canonical PISB1 sanctuary ID (0..6).
+pub fn sanctuary_fan_spec(sanctuary_id: u32) -> SanctuaryFanSpec {
+    match sanctuary_id {
+        SANCTUARY_ID_ORIGINS => build_fan_spec(
+            SANCTUARY_ID_ORIGINS, TOUR_STOP_ORIGINS, 0u32,
+            math.Vec3.new(0.0, 0.0, -56.0), 6.4, 12.0, 40.0, 0.0,
+        ),
+        SANCTUARY_ID_TECH => build_fan_spec(
+            SANCTUARY_ID_TECH, TOUR_STOP_TECH, 0u32,
+            math.Vec3.new(245.0, -14.0, -243.0), 7.0, 12.0, 36.0, 0.050,
+        ),
+        SANCTUARY_ID_PYTHON_AI => build_fan_spec(
+            SANCTUARY_ID_PYTHON_AI, TOUR_STOP_PYTHON_AI, 0u32,
+            math.Vec3.new(163.0, 20.0, -320.0), 6.6, 11.5, 36.0, 0.032,
+        ),
+        SANCTUARY_ID_AYA => build_fan_spec(
+            SANCTUARY_ID_AYA, TOUR_STOP_AYA, 1u32,
+            math.Vec3.new(57.0, -16.0, -363.0), 8.2, 12.5, 40.0, 0.012,
+        ),
+        SANCTUARY_ID_DATAHELPER => build_fan_spec(
+            SANCTUARY_ID_DATAHELPER, TOUR_STOP_DATAHELPER, 1u32,
+            math.Vec3.new(-245.0, 18.0, -243.0), 8.5, 12.5, 42.0, -0.050,
+        ),
+        SANCTUARY_ID_VALENHACK => build_fan_spec(
+            SANCTUARY_ID_VALENHACK, TOUR_STOP_VALENHACK, 1u32,
+            math.Vec3.new(-163.0, -15.0, -320.0), 8.5, 12.5, 42.0, -0.032,
+        ),
+        SANCTUARY_ID_DATA_SCIENCE => build_fan_spec(
+            SANCTUARY_ID_DATA_SCIENCE, TOUR_STOP_DATA_SCIENCE, 0u32,
+            math.Vec3.new(-57.0, 16.0, -363.0), 7.4, 12.5, 38.0, -0.012,
+        ),
+        _ => build_fan_spec(
+            SANCTUARY_ID_ORIGINS, TOUR_STOP_ORIGINS, 0u32,
+            math.Vec3.new(0.0, 0.0, -56.0), 6.4, 12.0, 40.0, 0.0,
+        ),
+    }
+}
+
+/// Exact 3-act local camera composition for canonical sanctuary_id (0..6) and act_index (0..2),
+/// transformed into world space with optional living hover sway when `time_sec > 0.0`.
+pub fn compute_sanctuary_act_camera_pose(
+    sanctuary_id: u32,
+    act_index: u32,
+    time_sec: f32,
+) -> SanctuaryActPose {
+    let act: u32 = if act_index > 2u32 { 2u32 } else { act_index }
+    let spec = sanctuary_fan_spec(sanctuary_id)
+
+    let local_cam = math.Vec3.new(-4.2, 4.8, 34.5)
+    let local_target = math.Vec3.new(-5.8, -0.4, 0.0)
+    let fov_deg: f32 = 45.0
+    let text_zone_right: u32 = 0u32
+
+    match sanctuary_id {
+        SANCTUARY_ID_ORIGINS => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.2, 4.8, 34.5)
+                local_target = math.Vec3.new(-5.8, -0.4, 0.0)
+                fov_deg = 45.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(8.6, 6.2, 26.8)
+                local_target = math.Vec3.new(5.4, -0.8, -0.6)
+                fov_deg = 43.0
+                text_zone_right = 1u32
+            } else {
+                local_cam = math.Vec3.new(-10.4, 7.6, 25.2)
+                local_target = math.Vec3.new(-5.2, -0.5, -1.2)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            }
+        }
+        SANCTUARY_ID_TECH => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.4, 4.6, 29.2)
+                local_target = math.Vec3.new(-5.2, 1.4, 0.0)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(9.8, 5.8, 24.6)
+                local_target = math.Vec3.new(5.0, 1.6, -0.5)
+                fov_deg = 42.0
+                text_zone_right = 1u32
+            } else {
+                local_cam = math.Vec3.new(-9.2, 8.8, 23.4)
+                local_target = math.Vec3.new(-4.8, 1.2, -0.4)
+                fov_deg = 43.0
+                text_zone_right = 0u32
+            }
+        }
+        SANCTUARY_ID_PYTHON_AI => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.8, 4.6, 27.6)
+                local_target = math.Vec3.new(-5.2, 0.8, 0.0)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(9.4, 5.2, 22.8)
+                local_target = math.Vec3.new(4.8, 1.1, -0.4)
+                fov_deg = 42.0
+                text_zone_right = 1u32
+            } else {
+                local_cam = math.Vec3.new(-3.2, 2.3, 13.4)
+                local_target = math.Vec3.new(-3.1, 1.65, 0.0)
+                fov_deg = 40.0
+                text_zone_right = 0u32
+            }
+        }
+        SANCTUARY_ID_AYA => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-6.4, 7.2, 34.8)
+                local_target = math.Vec3.new(-7.2, 1.4, -0.4)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(-3.4, 7.2, 19.6)
+                local_target = math.Vec3.new(-4.8, 4.1, -1.2)
+                fov_deg = 42.0
+                text_zone_right = 0u32
+            } else {
+                local_cam = math.Vec3.new(4.2, 3.8, 21.4)
+                local_target = math.Vec3.new(3.8, 1.8, 4.4)
+                fov_deg = 42.0
+                text_zone_right = 1u32
+            }
+        }
+        SANCTUARY_ID_DATAHELPER => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.2, 5.4, 37.8)
+                local_target = math.Vec3.new(-1.2, 1.4, -2.0)
+                fov_deg = 46.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(-2.8, 2.8, 31.2)
+                local_target = math.Vec3.new(0.4, 1.5, -1.6)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            } else {
+                local_cam = math.Vec3.new(4.6, 8.6, 31.8)
+                local_target = math.Vec3.new(1.8, 4.4, -8.5)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            }
+        }
+        SANCTUARY_ID_VALENHACK => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.4, 5.4, 37.2)
+                local_target = math.Vec3.new(0.8, 1.8, -4.5)
+                fov_deg = 46.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(-1.5, 2.6, 30.8)
+                local_target = math.Vec3.new(2.6, 1.8, -5.5)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            } else {
+                local_cam = math.Vec3.new(4.8, 9.6, 30.2)
+                local_target = math.Vec3.new(3.4, 7.2, -13.0)
+                fov_deg = 44.0
+                text_zone_right = 0u32
+            }
+        }
+        SANCTUARY_ID_DATA_SCIENCE => {
+            if act == 0u32 {
+                local_cam = math.Vec3.new(-4.2, 8.2, 33.4)
+                local_target = math.Vec3.new(-5.8, 1.2, 0.0)
+                fov_deg = 45.0
+                text_zone_right = 0u32
+            } else if act == 1u32 {
+                local_cam = math.Vec3.new(10.8, 7.8, 27.6)
+                local_target = math.Vec3.new(5.8, 1.5, -0.6)
+                fov_deg = 43.0
+                text_zone_right = 1u32
+            } else {
+                local_cam = math.Vec3.new(-9.8, 11.4, 25.4)
+                local_target = math.Vec3.new(-5.4, 1.4, -0.8)
+                fov_deg = 43.0
+                text_zone_right = 0u32
+            }
+        }
+        _ => {}
+    }
+
+    if time_sec > 0.0 {
+        let amp_scale: f32 = if sanctuary_id == SANCTUARY_ID_PYTHON_AI && act == 2u32 {
+            0.35
+        } else if sanctuary_id == SANCTUARY_ID_AYA && (act == 1u32 || act == 2u32) {
+            0.45
+        } else {
+            1.0
+        }
+        let sway_angle = std.f32.sin(time_sec * 0.16) * 0.025 * amp_scale
+        let (sa, ca) = std.f32.sin_cos(sway_angle)
+        let rx = local_cam.x * ca + local_cam.z * sa
+        let rz = -local_cam.x * sa + local_cam.z * ca
+        let ry = local_cam.y + std.f32.sin(time_sec * 0.22) * 0.4 * amp_scale
+        local_cam = math.Vec3.new(rx, ry, rz)
+    }
+
+    SanctuaryActPose {
+        position: local_to_world_point(spec.position, spec.diorama_yaw, local_cam),
+        target: local_to_world_point(spec.position, spec.diorama_yaw, local_target),
+        fov_deg: fov_deg,
+        text_zone_right: text_zone_right,
+    }
+}
+
+priv fn make_palette(
+    sun_dir: math.Vec3,
+    sun_hex: u32,
+    sky_hex: u32,
+    ground_hex: u32,
+    fog_hex: u32,
+    fog_density: f32,
+    fog_height: f32,
+    canvas_hex: u32,
+    under_dark_hex: u32,
+    under_light_hex: u32,
+    accent_hex: u32,
+    secondary_hex: u32,
+    ray_hex: u32,
+) -> SanctuaryPalette {
+    SanctuaryPalette {
+        sun_dir: sun_dir.normalize_or_zero(),
+        sun_color: hex_to_linear_rgb(sun_hex, 0.0),
+        sky_color: hex_to_linear_rgb(sky_hex, 0.0),
+        ground_color: hex_to_linear_rgb(ground_hex, 0.0),
+        fog_color: hex_to_linear_rgb(fog_hex, 0.0),
+        fog_density: fog_density,
+        fog_height: fog_height,
+        canvas_ground: hex_to_linear_rgb(canvas_hex, 0.0),
+        under_dark: hex_to_linear_rgb(under_dark_hex, 0.0),
+        under_light: hex_to_linear_rgb(under_light_hex, 0.0),
+        accent: hex_to_linear_rgb(accent_hex, 0.0),
+        secondary: hex_to_linear_rgb(secondary_hex, 0.0),
+        ray_color: hex_to_linear_rgb(ray_hex, 0.0),
+        canvas_ground_hex: canvas_hex,
+        fog_color_hex: fog_hex,
+        sky_color_hex: sky_hex,
+    }
+}
+
+/// Returns the canonical Sanctuary Palette preset for ID 0..6 or PALETTE_ID_ENTRY_PORTAL (7).
+pub fn sanctuary_palette(palette_id: u32) -> SanctuaryPalette {
+    match palette_id {
+        SANCTUARY_ID_ORIGINS => make_palette(
+            math.Vec3.new(-0.48, 0.62, -0.62),
+            0xFF_BF76u32, 0x20_2B44u32, 0x1B_1714u32, 0x19_1D2Bu32,
+            0.0019, 48.0,
+            0x16_1822u32, 0x20_1E1Cu32, 0x66_5B4Eu32,
+            0xFF_B067u32, 0xFF_E3B8u32, 0xFF_AE62u32,
+        ),
+        SANCTUARY_ID_TECH => make_palette(
+            math.Vec3.new(0.52, 0.54, -0.66),
+            0xFF_B16Bu32, 0x18_3742u32, 0x1C_1816u32, 0x13_262Eu32,
+            0.0021, 44.0,
+            0x12_2026u32, 0x19_2224u32, 0x5A_6868u32,
+            0x3C_C8B4u32, 0xE8_7E3Cu32, 0xF0_9448u32,
+        ),
+        SANCTUARY_ID_PYTHON_AI => make_palette(
+            math.Vec3.new(0.46, 0.64, -0.61),
+            0x9E_D6FFu32, 0x18_2B46u32, 0x16_1A24u32, 0x13_2033u32,
+            0.0019, 48.0,
+            0x12_1B28u32, 0x1B_2029u32, 0x5D_6775u32,
+            0x5A_B8E8u32, 0xF5_E6D3u32, 0x76_C4F0u32,
+        ),
+        SANCTUARY_ID_AYA => make_palette(
+            math.Vec3.new(-0.42, 0.62, -0.66),
+            0xB8_E8FFu32, 0x16_243Du32, 0x10_1622u32, 0x15_1929u32,
+            0.0018, 48.0,
+            0x11_1624u32, 0x16_1C28u32, 0x58_687Cu32,
+            0x4C_E0B3u32, 0xFF_D28Au32, 0x76_DEC6u32,
+        ),
+        SANCTUARY_ID_DATAHELPER => make_palette(
+            math.Vec3.new(0.38, 0.66, -0.65),
+            0xFF_BD7Cu32, 0x26_202Bu32, 0x19_1513u32, 0x1F_1715u32,
+            0.0017, 52.0,
+            0x1A_1412u32, 0x22_1D1Au32, 0x6C_5F54u32,
+            0xFF_884Du32, 0xFF_EAD0u32, 0xFF_A463u32,
+        ),
+        SANCTUARY_ID_VALENHACK => make_palette(
+            math.Vec3.new(-0.36, 0.68, -0.64),
+            0xFF_9C6Eu32, 0x26_1A26u32, 0x17_1514u32, 0x1F_1419u32,
+            0.0017, 52.0,
+            0x19_1216u32, 0x21_1B1Cu32, 0x68_5958u32,
+            0xFF_5E3Au32, 0xFF_D6BAu32, 0xFF_7D52u32,
+        ),
+        SANCTUARY_ID_DATA_SCIENCE => make_palette(
+            math.Vec3.new(-0.58, 0.56, -0.59),
+            0xFF_D49Eu32, 0x1B_354Au32, 0x16_1F24u32, 0x13_2430u32,
+            0.0019, 44.0,
+            0x11_1C24u32, 0x19_222Au32, 0x6B_757Du32,
+            0x56_CFE1u32, 0xEE_7B44u32, 0xFF_C88Au32,
+        ),
+        _ => make_palette(
+            math.Vec3.new(-0.42, 0.56, 0.71),
+            0xFF_9658u32, 0x26_141Au32, 0x12_0A0Du32, 0x19_0C10u32,
+            0.0024, 42.0,
+            0x14_0C0Fu32, 0x1B_1416u32, 0x4D_3A36u32,
+            0xFF_4A24u32, 0xFF_B870u32, 0xFF_6E36u32,
+        ),
+    }
+}
+
+/// Computes target blended Sanctuary Palette atmosphere from camera position and optional focused sanctuary.
+/// Zero heap allocations; never mutates global Paint Style.
+@budget(max_heap_allocs: 0)
+pub fn sample_target_atmosphere(
+    camera_pos: math.Vec3,
+    focused_sanctuary_id: u32,
+) -> SanctuaryPalette {
+    if focused_sanctuary_id < MAX_SANCTUARIES {
+        return sanctuary_palette(focused_sanctuary_id)
+    }
+
+    let weights: [f32; 8] = [0.0; 8]
+    let total_w: f32 = 0.0
+
+    for sid in 0u32..MAX_SANCTUARIES {
+        let spec = sanctuary_fan_spec(sid)
+        let d = camera_pos.sub(spec.position).length()
+        let ratio = d / 64.0
+        let w = 1.0 / (1.0 + std.f32.pow(ratio, 2.2))
+        weights[sid.to_u64()] = w
+        total_w += w
+    }
+
+    if camera_pos.z > -6.0 {
+        let z_gate = std.f32.clamp((camera_pos.z + 6.0) / 22.0, 0.0, 1.0)
+        let dist_origin = camera_pos.length()
+        let w_ep = z_gate * (0.45 + 1.8 * std.f32.max(0.0, 1.0 - dist_origin / 90.0))
+        weights[PALETTE_ID_ENTRY_PORTAL.to_u64()] = w_ep
+        total_w += w_ep
+    }
+
+    if total_w <= 1e-6 {
+        return sanctuary_palette(SANCTUARY_ID_ORIGINS)
+    }
+    let inv_w = 1.0 / total_w
+
+    let sun_dir = math.Vec3.ZERO
+    let sun_col = math.Vec3.ZERO
+    let sky_col = math.Vec3.ZERO
+    let gnd_col = math.Vec3.ZERO
+    let fog_col = math.Vec3.ZERO
+    let fog_dens: f32 = 0.0
+    let fog_h: f32 = 0.0
+    let canvas_gnd = math.Vec3.ZERO
+    let under_dark = math.Vec3.ZERO
+    let under_light = math.Vec3.ZERO
+    let accent = math.Vec3.ZERO
+    let secondary = math.Vec3.ZERO
+    let ray_col = math.Vec3.ZERO
+
+    for pid in 0u32..PALETTE_COUNT {
+        let w = weights[pid.to_u64()] * inv_w
+        if w <= 1e-6 {
+            continue
+        }
+        let pal = sanctuary_palette(pid)
+        sun_dir = sun_dir.add(pal.sun_dir.scale(w))
+        sun_col = sun_col.add(pal.sun_color.scale(w))
+        sky_col = sky_col.add(pal.sky_color.scale(w))
+        gnd_col = gnd_col.add(pal.ground_color.scale(w))
+        fog_col = fog_col.add(pal.fog_color.scale(w))
+        fog_dens += pal.fog_density * w
+        fog_h += pal.fog_height * w
+        canvas_gnd = canvas_gnd.add(pal.canvas_ground.scale(w))
+        under_dark = under_dark.add(pal.under_dark.scale(w))
+        under_light = under_light.add(pal.under_light.scale(w))
+        accent = accent.add(pal.accent.scale(w))
+        secondary = secondary.add(pal.secondary.scale(w))
+        ray_col = ray_col.add(pal.ray_color.scale(w))
+    }
+
+    SanctuaryPalette {
+        sun_dir: sun_dir.normalize_or_zero(),
+        sun_color: sun_col,
+        sky_color: sky_col,
+        ground_color: gnd_col,
+        fog_color: fog_col,
+        fog_density: fog_dens,
+        fog_height: fog_h,
+        canvas_ground: canvas_gnd,
+        under_dark: under_dark,
+        under_light: under_light,
+        accent: accent,
+        secondary: secondary,
+        ray_color: ray_col,
+        canvas_ground_hex: 0u32,
+        fog_color_hex: 0u32,
+        sky_color_hex: 0u32,
+    }
+}
+
+/// Exponentially damps atmospheric lighting/fog/canvas across all 8 Sanctuary Palettes
+/// (`k = 1 - exp(-dt * 4.5)`) and writes lighting/fog/underpainting fields into `FramePlan`.
+/// Returns `(sun_dir, ray_color, canvas_ground)` for light-shaft projection and composite canvas tint.
+@budget(max_heap_allocs: 0)
+pub fn step_sanctuary_atmosphere(
+    mut state: AtmosphereState,
+    camera_pos: math.Vec3,
+    focused_sanctuary_id: u32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    mut plan: FramePlan,
+) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let target = sample_target_atmosphere(camera_pos, focused_sanctuary_id)
+    let clamped_dt = std.f32.clamp(dt_sec, 0.0, 0.1)
+
+    if state.initialized == 0u32 || reduced_motion {
+        state.sun_dir = target.sun_dir
+        state.sun_color = target.sun_color
+        state.sky_color = target.sky_color
+        state.ground_color = target.ground_color
+        state.fog_color = target.fog_color
+        state.fog_density = target.fog_density
+        state.fog_height = target.fog_height
+        state.canvas_ground = target.canvas_ground
+        state.under_dark = target.under_dark
+        state.under_light = target.under_light
+        state.ray_color = target.ray_color
+        state.initialized = 1u32
+    } else if clamped_dt > 0.0 {
+        let k = 1.0 - std.f32.exp(-clamped_dt * ATMOSPHERE_DAMP_RATE)
+        state.sun_dir = state.sun_dir.lerp(target.sun_dir, k).normalize_or_zero()
+        state.sun_color = state.sun_color.lerp(target.sun_color, k)
+        state.sky_color = state.sky_color.lerp(target.sky_color, k)
+        state.ground_color = state.ground_color.lerp(target.ground_color, k)
+        state.fog_color = state.fog_color.lerp(target.fog_color, k)
+        state.fog_density = std.f32.lerp(state.fog_density, target.fog_density, k)
+        state.fog_height = std.f32.lerp(state.fog_height, target.fog_height, k)
+        state.canvas_ground = state.canvas_ground.lerp(target.canvas_ground, k)
+        state.under_dark = state.under_dark.lerp(target.under_dark, k)
+        state.under_light = state.under_light.lerp(target.under_light, k)
+        state.ray_color = state.ray_color.lerp(target.ray_color, k)
+    }
+
+    plan.sun_dir_pad = [state.sun_dir.x, state.sun_dir.y, state.sun_dir.z, plan.sun_dir_pad[3u64]]
+    plan.sun_color_pad = [state.sun_color.x, state.sun_color.y, state.sun_color.z, 0.0]
+    plan.sky_color_pad = [state.sky_color.x, state.sky_color.y, state.sky_color.z, 1.0]
+    plan.ground_color_pad = [state.ground_color.x, state.ground_color.y, state.ground_color.z, 0.0]
+    plan.fog_color_density = [state.fog_color.x, state.fog_color.y, state.fog_color.z, state.fog_density]
+    plan.under_dark_fog_h = [state.under_dark.x, state.under_dark.y, state.under_dark.z, state.fog_height]
+    plan.under_light_pad = [state.under_light.x, state.under_light.y, state.under_light.z, 0.0]
+    plan.post_fx_extra[1u64] = 0.0
+    plan.post_fx_extra[2u64] = 0.0
+    plan.post_fx_extra[3u64] = 0.0
+
+    (state.sun_dir, state.ray_color, state.canvas_ground)
+}
+
+/// Derives the calm, low-luminance nocturnal Silhouette Cushion sRGB color for `sanctuary_id`,
+/// returning `(linear_rgb, srgb_luminance)` strictly inside [0.08, 0.16] sRGB luminance.
+pub fn derive_cushion_tone(
+    sanctuary_id: u32,
+    target_luminance: f32,
+    cool_bias: f32,
+) -> (math.Vec3, f32) {
+    let pal = sanctuary_palette(sanctuary_id)
+
+    let sr = linear_channel_to_srgb(pal.canvas_ground.x) * 0.52
+        + linear_channel_to_srgb(pal.fog_color.x) * 0.30
+        + linear_channel_to_srgb(pal.sky_color.x) * 0.18
+    let sg = linear_channel_to_srgb(pal.canvas_ground.y) * 0.52
+        + linear_channel_to_srgb(pal.fog_color.y) * 0.30
+        + linear_channel_to_srgb(pal.sky_color.y) * 0.18
+    let sb = linear_channel_to_srgb(pal.canvas_ground.z) * 0.52
+        + linear_channel_to_srgb(pal.fog_color.z) * 0.30
+        + linear_channel_to_srgb(pal.sky_color.z) * 0.18
+
+    let base_luma = std.f32.max(0.005, 0.2126 * sr + 0.7152 * sg + 0.0722 * sb)
+    let desat: f32 = 0.42
+    let r = std.f32.max(0.004, (sr * (1.0 - desat) + base_luma * desat) * (1.0 - cool_bias * 0.08))
+    let g = std.f32.max(0.004, (sg * (1.0 - desat) + base_luma * desat) * (1.0 + cool_bias * 0.02))
+    let b = std.f32.max(0.004, (sb * (1.0 - desat) + base_luma * desat) * (1.0 + cool_bias * 0.10))
+
+    let cur_luma = std.f32.max(0.004, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    let clamped_target = std.f32.clamp(target_luminance, CUSHION_TARGET_LUMA_MIN, CUSHION_TARGET_LUMA_MAX)
+    let scale = clamped_target / cur_luma
+
+    let fr = std.f32.clamp(r * scale, 4.0 / 255.0, 96.0 / 255.0)
+    let fg = std.f32.clamp(g * scale, 4.0 / 255.0, 96.0 / 255.0)
+    let fb = std.f32.clamp(b * scale, 6.0 / 255.0, 112.0 / 255.0)
+    let final_luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb
+
+    let lin = math.Vec3.new(
+        srgb_channel_to_linear(fr),
+        srgb_channel_to_linear(fg),
+        srgb_channel_to_linear(fb),
+    )
+    (lin, final_luma)
+}
+
+/// Builds the 60-stroke translucent painterly Silhouette Cushion strictly behind `sanctuary_id`
+/// in Sanctuary-local coordinates (rotated by diorama_yaw and translated to sanctuary position at draw time).
+pub fn build_sanctuary_cushion_cloud(sanctuary_id: u32) -> StrokeBuffer {
+    let spec = sanctuary_fan_spec(sanctuary_id)
+    let br = spec.bounding_radius
+    let back_offset = -(br * 1.18 + 3.2)
+    let bowl_depth = br * 0.34
+    let radius_x = br * 1.68
+    let radius_y = br * 1.32
+    let center_y: f32 = 0.9
+
+    let seed: u32 = 9101u32 + sanctuary_id * 131u32
+    let rng = SeededRng.new(seed)
+    let buf = StrokeBuffer.with_capacity(CUSHION_STROKE_COUNT)
+
+    // Three concentric golden-angle layers: core (16) -> mid (24) -> rim (20) = 60 strokes
+    let layer_counts: [u32; 3] = [16u32, 24u32, 20u32]
+    let layer_r_min: [f32; 3] = [0.04, 0.36, 0.68]
+    let layer_r_max: [f32; 3] = [0.44, 0.76, 1.00]
+    let layer_z_bias: [f32; 3] = [0.0, -0.9, -1.8]
+    let layer_luma_lo: [f32; 3] = [0.088, 0.102, 0.116]
+    let layer_luma_hi: [f32; 3] = [0.118, 0.136, 0.154]
+    let layer_scale: [f32; 3] = [1.18, 0.96, 0.68]
+
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: true,
+        motion: STROKE_MOTION_NONE,
+        body: STROKE_BODY_STANDARD,
+        pop: false,
+        solid: false,
+        axial: false,
+        dome: true,
+        portal_clip: true,
+    }
+
+    let global_idx: u32 = 0u32
+    for li in 0u64..3u64 {
+        let count = layer_counts[li]
+        let r_min = layer_r_min[li]
+        let r_max = layer_r_max[li]
+        let z_bias = layer_z_bias[li]
+        let luma_lo = layer_luma_lo[li]
+        let luma_hi = layer_luma_hi[li]
+        let scale_mul = layer_scale[li]
+
+        for i in 0u32..count {
+            let frac = (i.to_f32() + 0.5) / count.to_f32()
+            let jitter_r = (next_f32(mut rng) - 0.5) * 0.14
+            let r_norm = std.f32.clamp(
+                r_min + (r_max - r_min) * std.f32.sqrt(frac) + jitter_r,
+                0.02,
+                1.0,
+            )
+            let angle = global_idx.to_f32() * CUSHION_GOLDEN_ANGLE + (next_f32(mut rng) - 0.5) * 0.42
+            let (sa, ca) = std.f32.sin_cos(angle)
+
+            let lx = ca * r_norm * radius_x
+            let ly = center_y + sa * r_norm * radius_y
+            let lz = back_offset + z_bias - bowl_depth * r_norm * r_norm - next_f32(mut rng) * 1.1
+
+            let tx = -sa * radius_x
+            let ty = ca * radius_y
+            let t_len = std.f32.max(1e-4, std.f32.hypot(tx, ty))
+            let ux = tx / t_len
+            let uy = ty / t_len
+            let tilt = (next_f32(mut rng) - 0.5) * 0.34
+            let (st, ct) = std.f32.sin_cos(tilt)
+            let dir_x = ux * ct - uy * st
+            let dir_y = ux * st + uy * ct
+            let dir_z = -0.06 * r_norm
+
+            let nx = -ca * r_norm * 0.24
+            let ny = -sa * r_norm * 0.20
+            let nz: f32 = 1.0
+
+            let radial_falloff = 1.0 - 0.48 * r_norm * r_norm
+            let base_len = br * (0.64 + next_f32(mut rng) * 0.32) * scale_mul * radial_falloff
+            let base_wid = br * (0.34 + next_f32(mut rng) * 0.16) * scale_mul * radial_falloff
+
+            let target_luma = luma_lo + (luma_hi - luma_lo) * next_f32(mut rng)
+            let cool_bias = (next_f32(mut rng) - 0.5) * 0.7
+            let (col_lin, _) = derive_cushion_tone(sanctuary_id, target_luma, cool_bias)
+
+            // Soft brushes >= 12 (BRUSH_WASH=14, BRUSH_FAN=12) so Palette Knife never turns them hard
+            let brush = if li == 2u64 && (i & 1u32) == 1u32 { BRUSH_FAN } else { BRUSH_WASH }
+            let bend = (next_f32(mut rng) - 0.5) * 0.24
+            let stroke_seed = next_f32(mut rng)
+
+            add_stroke(mut buf, StrokeSpec {
+                pos: math.Vec3.new(lx, ly, lz),
+                part_id: sanctuary_id.to_f32(),
+                dir: math.Vec3.new(dir_x, dir_y, dir_z),
+                len: base_len,
+                normal: math.Vec3.new(nx, ny, nz),
+                wid: base_wid,
+                color: col_lin,
+                emit: 0.0,
+                seed: stroke_seed,
+                brush: brush,
+                pressure: 0.0,
+                flags: flags,
+                delay: 0.01,
+                grow: 0.05,
+                ao: 1.0,
+                layer_pass: li.to_f32(),
+                bend: bend,
+                lift: 0.0,
+                sway: 0.0,
+                aux: angle,
+                kappa_along: 0.0,
+                kappa_across: 0.0,
+                sun_vis: 1.0,
+            })
+
+            global_idx += 1u32
+        }
+    }
+
+    buf
+}
+
+/// Packs all 7 Sanctuary Silhouette Cushions sequentially into the static stroke slab.
+pub fn pack_silhouette_cushions_into_slab(
+    mut dst_strokes: [f32],
+    start_cursor: u32,
+) -> (SilhouetteCushionSlots, u32) {
+    let slots = SilhouetteCushionSlots {}
+    let cursor = start_cursor
+    for sid in 0u32..MAX_SANCTUARIES {
+        let buf = build_sanctuary_cushion_cloud(sid)
+        let copied = copy_into_slab(buf, mut dst_strokes, cursor)
+        let bs = bounding_sphere(buf)
+        slots.slices[sid.to_u64()] = BatchSlice {
+            first_stroke: cursor,
+            stroke_count: copied,
+            bounding_sphere: [bs.center.x, bs.center.y, bs.center.z, bs.radius],
+        }
+        cursor += copied
+    }
+    (slots, cursor)
+}
+
+/// Computes effective cushion opacity across Paint Styles with modest focus lift (clamped <= 0.72).
+pub fn compute_effective_cushion_opacity(wash_amt: f32, is_focused: bool) -> f32 {
+    let safe_wash = std.f32.clamp(wash_amt, 0.0, 1.0)
+    let wash_scaled = CUSHION_DEFAULT_OPACITY * (1.0 - safe_wash * 0.22)
+    let lifted = if is_focused { wash_scaled * CUSHION_FOCUS_OPACITY_LIFT } else { wash_scaled }
+    std.f32.clamp(lifted, 0.0, CUSHION_MAX_EFFECTIVE_OPACITY)
+}
+
+/// Emits translucent, portal-clipped Silhouette Cushion DrawBatches behind all 7 Sanctuaries.
+@budget(max_heap_allocs: 0)
+pub fn write_silhouette_cushion_batches(
+    slots: SilhouetteCushionSlots,
+    mut atmos: AtmosphereState,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    focused_sanctuary_id: u32,
+    wash_amt: f32,
+    dt_sec: f32,
+    mut plan: FramePlan,
+) {
+    if is_sealed_behind_entry_portal(camera_pos.z, aperture_world_radius) {
+        return
+    }
+    let clamped_dt = std.f32.clamp(dt_sec, 0.0, 0.1)
+    let alpha = if clamped_dt > 0.0 {
+        1.0 - std.f32.exp(-clamped_dt * CUSHION_OPACITY_DAMP_RATE)
+    } else {
+        1.0
+    }
+    let flags: u32 = BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP
+
+    for sid in 0u32..MAX_SANCTUARIES {
+        if plan.batch_count >= MAX_DRAW_BATCHES {
+            return
+        }
+        let slice = slots.slices[sid.to_u64()]
+        if slice.stroke_count == 0u32 {
+            continue
+        }
+        let is_focused = sid == focused_sanctuary_id
+        let target_op = compute_effective_cushion_opacity(wash_amt, is_focused)
+        let cur_op = atmos.cushion_opacities[sid.to_u64()]
+        let next_op = std.f32.clamp(std.f32.lerp(cur_op, target_op, alpha), 0.0, CUSHION_MAX_EFFECTIVE_OPACITY)
+        atmos.cushion_opacities[sid.to_u64()] = next_op
+
+        if next_op <= 0.005 {
+            continue
+        }
+
+        let spec = sanctuary_fan_spec(sid)
+        let model = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw),
+            spec.position,
+        )
+
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: slice.first_stroke,
+            stroke_count: slice.stroke_count,
+            blend_mode: BLEND_TRANSLUCENT,
+            flags: flags,
+            model_matrix: mat4_to_cols_array(model),
+            opacity: next_op,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: slice.bounding_sphere,
+        }
+        plan.batch_count += 1u32
+    }
+}
