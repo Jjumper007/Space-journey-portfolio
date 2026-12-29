@@ -12,7 +12,7 @@ namespace painted_ignition
 // - Strictly zero JS imports and @budget(max_heap_allocs: 0) on ignition_frame.
 
 priv const CORRIDOR_OPACITY_CULL_EPS: f32 = 0.005
-priv const REGISTERED_BATCH_COUNT: u32 = 29u32
+priv const REGISTERED_BATCH_COUNT: u32 = 31u32
 
 @repr(C) @derive(Copy)
 pub struct EngineState {
@@ -23,6 +23,7 @@ pub struct EngineState {
     pub thread_sheath_slots: OneThreadSheathSlots = OneThreadSheathSlots {}
     pub glider_slots: GliderBatchSlots = GliderBatchSlots {}
     pub cushion_slots: SilhouetteCushionSlots = SilhouetteCushionSlots {}
+    pub robot_ripple_slots: CompanionRobotRippleSlots = CompanionRobotRippleSlots {}
     pub static_slice_firsts: [u32; 32] = [0u32; 32]
     pub registered_batch_count: u32 = 0u32
     pub total_stroke_count: u32 = 0u32
@@ -44,6 +45,7 @@ pub struct EngineState {
     pub editorial: EditorialState = EditorialState {}
     pub sanctuaries: [SanctuaryDesc; 7] = [SanctuaryDesc {}; 7]
     pub sanctuary_world: SanctuaryWorldState = SanctuaryWorldState {}
+    pub companion_robot: CompanionRobotState = CompanionRobotState {}
 }
 
 priv fn safe_f32(x: f32, fallback: f32) -> f32 {
@@ -75,6 +77,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.thread_sheath_slots = OneThreadSheathSlots {}
     engine.glider_slots = GliderBatchSlots {}
     engine.cushion_slots = SilhouetteCushionSlots {}
+    engine.robot_ripple_slots = CompanionRobotRippleSlots {}
     engine.static_slice_firsts = [0u32; 32]
     engine.registered_batch_count = 0u32
     engine.total_stroke_count = 0u32
@@ -93,6 +96,7 @@ priv fn reset_engine_state(mut engine: EngineState) {
     engine.editorial = EditorialState.new()
     engine.sanctuaries = [SanctuaryDesc {}; 7]
     engine.sanctuary_world = SanctuaryWorldState {}
+    engine.companion_robot = CompanionRobotState.neutral()
     init_one_thread_curve(mut engine.one_thread)
     init_portfolio_story(engine.one_thread, mut engine.story)
     init_glider_runtime(mut engine.glider)
@@ -356,8 +360,9 @@ pub fn ignition_init(
     let (thread_sheath_slots, c5) = pack_one_thread_sheath_into_slab(engine.one_thread, mut strokes, c4)
     let (glider_slots, c6) = pack_glider_into_slab(mut strokes, c5)
     let (cushion_slots, c7) = pack_silhouette_cushions_into_slab(mut strokes, c6)
+    let (robot_ripple_slots, c8) = pack_companion_robot_ripples_into_slab(mut strokes, c7)
 
-    if c7.to_u64() > capacity_strokes || c7 > MAX_STROKES || c7 <= c6 {
+    if c8.to_u64() > capacity_strokes || c8 > MAX_STROKES || c8 <= c7 {
         zero_manifest_error(mut manifest)
         return 0u32
     }
@@ -369,6 +374,7 @@ pub fn ignition_init(
     engine.thread_sheath_slots = thread_sheath_slots
     engine.glider_slots = glider_slots
     engine.cushion_slots = cushion_slots
+    engine.robot_ripple_slots = robot_ripple_slots
 
     engine.static_slice_firsts[0u64] = sky_slots.exterior_solid.first_stroke
     engine.static_slice_firsts[1u64] = sky_slots.exterior_additive.first_stroke
@@ -395,9 +401,11 @@ pub fn ignition_init(
     for sid in 0u64..7u64 {
         engine.static_slice_firsts[22u64 + sid] = cushion_slots.slices[sid].first_stroke
     }
+    engine.static_slice_firsts[29u64] = robot_ripple_slots.robot_under_ripple.first_stroke
+    engine.static_slice_firsts[30u64] = robot_ripple_slots.python_pool_ripple.first_stroke
 
     engine.registered_batch_count = REGISTERED_BATCH_COUNT
-    engine.total_stroke_count = c7
+    engine.total_stroke_count = c8
     engine.quality_tier = quality_tier
     engine.initial_style_id = initial_style_id
     engine.paint_style = PaintStyleRuntime.with_style(initial_style_id)
@@ -513,6 +521,55 @@ priv fn step_frame(
     )
     let pose = flight_frame.camera_pose
 
+    // 1b. Sync Companion Robot Q&A reactions, evaluate 3D raycast hover & click picking,
+    //     and step articulated Companion Robot gaze tracking & reaction choreography
+    let py_desc = engine.sanctuaries[SANCTUARY_ID_PYTHON_AI.to_u64()]
+    sync_companion_robot_editorial_reaction(
+        mut engine.companion_robot,
+        engine.editorial.robot_reaction_count,
+        time_sec,
+    )
+    let (robot_hit_center, robot_hit_radius) = compute_companion_robot_hitbox(
+        engine.companion_robot,
+        py_desc,
+        time_sec,
+        reduced_motion,
+    )
+    let pick = pick_scene_target(
+        input,
+        engine.editorial.intro_dismissed,
+        pose.position,
+        pose.forward,
+        flight_frame.camera_right,
+        pose.up,
+        pose.fov_y_rad,
+        pose.threshold.aperture_world_radius,
+        flight_frame.active_sanctuary_id,
+        engine.sanctuary_loaded_mask,
+        robot_hit_center,
+        robot_hit_radius,
+    )
+    if input.action_code == ACTION_POINTER_CLICK_3D && pick.target_id != HOVER_TARGET_NONE {
+        apply_3d_pick_click(
+            pick.target_id,
+            flight_frame.active_sanctuary_id,
+            time_sec,
+            mut engine.flight,
+            mut engine.companion_robot,
+            mut engine.editorial,
+        )
+    }
+    step_companion_robot(
+        mut engine.companion_robot,
+        py_desc,
+        pose.position,
+        engine.glider.position,
+        flight_frame.active_sanctuary_id,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+    )
+
     engine.last_time_sec = time_sec
     engine.frame_index += 1u32
 
@@ -577,7 +634,7 @@ priv fn step_frame(
     plan.batch_count = 0u32
     plan.dynamic_stroke_count = 0u32
     plan.pass_through_quad_count = 0u32
-    plan.hovered_target_id = 0u32
+    plan.hovered_target_id = pick.target_id
     plan.shot_ready = 0u32
     plan.audio_flags = 0u32
     plan.quality_tier = active_tier
@@ -633,11 +690,12 @@ priv fn step_frame(
             mut plan,
         )
 
-        step_and_emit_sanctuary_worlds(
+        step_and_emit_sanctuary_worlds_with_robot(
             mut engine.sanctuary_world,
             engine.sanctuaries,
             engine.sanctuary_loaded_mask,
             engine.glider,
+            engine.companion_robot,
             pose.position,
             pose.threshold.aperture_world_radius,
             flight_frame.active_sanctuary_id,
@@ -646,6 +704,17 @@ priv fn step_frame(
             dt_sec,
             reduced_motion,
             input.shot_preset_id,
+            mut plan,
+        )
+
+        emit_companion_robot_ripple_batches(
+            engine.companion_robot,
+            engine.robot_ripple_slots,
+            py_desc,
+            engine.sanctuary_loaded_mask,
+            pose.position,
+            pose.threshold.aperture_world_radius,
+            time_sec,
             mut plan,
         )
 

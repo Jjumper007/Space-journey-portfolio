@@ -245,44 +245,19 @@ pub fn compute_sanctuary_layer_model_matrix(
         return compute_tech_layer_model_matrix(desc, layer_role, time_sec, reduced_motion)
     }
 
-    // 2. Python & AI Companion Robot neutral sub-layer assembly (roles 31..39):
-    //    placed at [163, 20 + robotRootY, -320] with robotScale = 1.48 facing approach direction.
+    // 2. Python & AI Companion Robot articulated sub-layer assembly (roles 31..39):
+    //    delegates to companion_robot.blood with neutral upright pose when invoked standalone.
     if sanctuary_id == SANCTUARY_ID_PYTHON_AI
         && layer_role >= ROLE_ROBOT_HEAD_SOLID
         && layer_role <= ROLE_ROBOT_HOVER_WAVE_2
     {
-        let robot_scale = if desc.pivots[0u64] > 0.01 { desc.pivots[0u64] } else { 1.48 }
-        let robot_root_y = if std.f32.abs(desc.pivots[1u64]) > 1e-4 { desc.pivots[1u64] } else { 0.95 }
-        let robot_world_pos = math.Vec3.new(
-            spec.position.x,
-            spec.position.y + robot_root_y,
-            spec.position.z,
+        return compute_companion_robot_layer_model_matrix(
+            desc,
+            layer_role,
+            CompanionRobotState.neutral(),
+            time_sec,
+            reduced_motion,
         )
-
-        let local_part = if layer_role == ROLE_ROBOT_HEAD_SOLID || layer_role == ROLE_ROBOT_HEAD_GLOW {
-            math.Vec3.new(0.0, 1.62, 0.0)
-        } else if layer_role == ROLE_ROBOT_LEFT_ARM {
-            math.Vec3.new(-1.36, 0.12, 0.08)
-        } else if layer_role == ROLE_ROBOT_RIGHT_ARM {
-            math.Vec3.new(1.36, 0.12, 0.08)
-        } else if layer_role >= ROLE_ROBOT_HOVER_WAVE_0 && layer_role <= ROLE_ROBOT_HOVER_WAVE_2 {
-            let wi = (layer_role - ROLE_ROBOT_HOVER_WAVE_0).to_f32()
-            math.Vec3.new(0.0, -1.48 - wi * 0.28, 0.0)
-        } else {
-            // Torso solid / glow at chassis local origin
-            math.Vec3.ZERO
-        }
-
-        let part_world_pos = local_to_world_point(
-            robot_world_pos,
-            spec.diorama_yaw,
-            local_part.scale(robot_scale),
-        )
-        return mat4_to_cols_array(math.Mat4.from_scale_rotation_translation(
-            math.Vec3.splat(robot_scale),
-            base_rot,
-            part_world_pos,
-        ))
     }
 
     // 3. AYA neutral scale beam & upright pans (roles 41..43)
@@ -392,15 +367,17 @@ priv fn compute_sanctuary_layer_opacity(
     std.f32.clamp((0.10 + awaken * 0.84) * pulse_lift, 0.0, 1.25)
 }
 
-/// Steps Underpainting -> wet Paint Front awakening, Harmonic Pulse boost, Data Science
-/// Point Light Slot 6, and emits ordered DrawBatches (Opaque -> Translucent -> Additive)
-/// for all registered Sanctuaries with Halton prefix LOD on Balanced & Low tiers.
+/// Steps Underpainting -> wet Paint Front awakening, Harmonic Pulse boost, Point Light
+/// Slots (Data Science Slot 6 & Python & AI Companion Robot Slot 3), and emits ordered
+/// DrawBatches (Opaque -> Translucent -> Additive) for all registered Sanctuaries with
+/// Halton prefix LOD on Balanced & Low tiers.
 @budget(max_heap_allocs: 0)
-pub fn step_and_emit_sanctuary_worlds(
+pub fn step_and_emit_sanctuary_worlds_with_robot(
     mut world: SanctuaryWorldState,
     sanctuaries: [SanctuaryDesc; 7],
     sanctuary_loaded_mask: u32,
     glider: GliderRuntime,
+    robot: CompanionRobotState,
     camera_pos: math.Vec3,
     aperture_world_radius: f32,
     focused_sanctuary_id: u32,
@@ -538,6 +515,18 @@ pub fn step_and_emit_sanctuary_worlds(
         }
     }
 
+    // 2b. Python & AI Companion Robot Point Light Slot 3
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_PYTHON_AI)) != 0u32 {
+        let py_idx = SANCTUARY_ID_PYTHON_AI.to_u64()
+        write_companion_robot_point_light(
+            robot,
+            world.awaken[py_idx],
+            world.pulse_boost[py_idx],
+            cam_dists[py_idx],
+            mut plan,
+        )
+    }
+
     // 3. Emit DrawBatches in blend order: BLEND_OPAQUE -> BLEND_TRANSLUCENT -> BLEND_ADDITIVE
     for pass_blend in 0u32..3u32 {
         for sid in 0u32..MAX_SANCTUARIES {
@@ -579,27 +568,55 @@ pub fn step_and_emit_sanctuary_worlds(
                     continue
                 }
 
-                let opacity = compute_sanctuary_layer_opacity(
-                    sid,
-                    layer.blend_mode,
-                    layer.layer_role,
-                    awaken_val,
-                    pulse_val,
-                    cam_dist,
-                    time_sec,
-                    reduced_motion,
-                )
+                let opacity = if sid == SANCTUARY_ID_PYTHON_AI
+                    && layer.layer_role >= ROLE_PY_POOL_GLINT
+                    && layer.layer_role <= ROLE_ROBOT_HOVER_WAVE_2
+                {
+                    compute_python_ai_layer_opacity(
+                        layer.blend_mode,
+                        layer.layer_role,
+                        awaken_val,
+                        pulse_val,
+                        robot,
+                        time_sec,
+                        reduced_motion,
+                    )
+                } else {
+                    compute_sanctuary_layer_opacity(
+                        sid,
+                        layer.blend_mode,
+                        layer.layer_role,
+                        awaken_val,
+                        pulse_val,
+                        cam_dist,
+                        time_sec,
+                        reduced_motion,
+                    )
+                }
                 if opacity <= 0.002 {
                     continue
                 }
 
-                let model_cols = compute_sanctuary_layer_model_matrix(
-                    sid,
-                    desc,
-                    layer.layer_role,
-                    time_sec,
-                    reduced_motion,
-                )
+                let model_cols = if sid == SANCTUARY_ID_PYTHON_AI
+                    && layer.layer_role >= ROLE_ROBOT_HEAD_SOLID
+                    && layer.layer_role <= ROLE_ROBOT_HOVER_WAVE_2
+                {
+                    compute_companion_robot_layer_model_matrix(
+                        desc,
+                        layer.layer_role,
+                        robot,
+                        time_sec,
+                        reduced_motion,
+                    )
+                } else {
+                    compute_sanctuary_layer_model_matrix(
+                        sid,
+                        desc,
+                        layer.layer_role,
+                        time_sec,
+                        reduced_motion,
+                    )
+                }
 
                 // Strip high-bit packer metadata (LAYER_FLAG_LOD_ELIGIBLE) and apply runtime batch flags
                 let batch_flags: u32 = (layer.flags & 0x7u32)
@@ -642,4 +659,40 @@ pub fn step_and_emit_sanctuary_worlds(
             }
         }
     }
+}
+
+/// Backward-compatible entrypoint invoking `step_and_emit_sanctuary_worlds_with_robot`
+/// with a neutral Companion Robot state.
+@budget(max_heap_allocs: 0)
+pub fn step_and_emit_sanctuary_worlds(
+    mut world: SanctuaryWorldState,
+    sanctuaries: [SanctuaryDesc; 7],
+    sanctuary_loaded_mask: u32,
+    glider: GliderRuntime,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    focused_sanctuary_id: u32,
+    quality_tier: u32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+    shot_preset_id: u32,
+    mut plan: FramePlan,
+) {
+    step_and_emit_sanctuary_worlds_with_robot(
+        mut world,
+        sanctuaries,
+        sanctuary_loaded_mask,
+        glider,
+        CompanionRobotState.neutral(),
+        camera_pos,
+        aperture_world_radius,
+        focused_sanctuary_id,
+        quality_tier,
+        time_sec,
+        dt_sec,
+        reduced_motion,
+        shot_preset_id,
+        mut plan,
+    )
 }

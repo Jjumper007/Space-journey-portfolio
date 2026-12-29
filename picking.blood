@@ -1,0 +1,276 @@
+namespace painted_ignition
+
+// Allocation-free 3D pointer ray unprojection, Entry Portal aperture clipping,
+// hover/click ray-sphere picking across Sanctuaries and interactive 3D actors,
+// and canonical 3D click focus/reaction dispatch.
+// Extensible ID spaces reserved for AYA (20..29) and DataHelper/ValenHack graphs (100..139).
+
+pub const ACTION_POINTER_CLICK_3D: u32 = 10u32
+
+pub const HOVER_TARGET_NONE: u32 = 0u32
+pub const HOVER_TARGET_SANCTUARY_BASE: u32 = 1u32 // 1 + sanctuary_id -> 1..7 for sanctuary_id 0..6
+pub const HOVER_TARGET_COMPANION_ROBOT: u32 = 10u32
+
+// Reserved hover target ID ranges for downstream interactive 3D worlds:
+//   20..29   : AYA Arbiter pans & tier monoliths (Ticket 07)
+//   100..139 : DataHelper / ValenHack 3D graph nodes (Ticket 08)
+pub const HOVER_TARGET_AYA_BASE: u32 = 20u32
+pub const HOVER_TARGET_GRAPH_NODE_BASE: u32 = 100u32
+
+pub const PICK_MIN_RAY_T: f32 = 0.5
+
+@repr(C) @derive(Copy)
+pub struct PointerRay {
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub valid: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct PickResult {
+    pub target_id: u32 = HOVER_TARGET_NONE
+    pub distance: f32 = 0.0
+    pub hit_point: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn pick_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Unprojects pointer NDC coordinates `[-1, 1]` directly from the active right-handed
+/// camera basis (`position`, `forward`, `right`, `up`, `fov_y_rad`, `viewport_width / viewport_height`)
+/// into a normalized world-space `PointerRay` with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn unproject_pointer_ray(
+    cam_pos: math.Vec3,
+    cam_fwd: math.Vec3,
+    cam_right: math.Vec3,
+    cam_up: math.Vec3,
+    fov_y_rad: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    pointer_ndc_x: f32,
+    pointer_ndc_y: f32,
+) -> PointerRay {
+    if !cam_pos.is_finite() || !cam_fwd.is_finite() || !cam_right.is_finite() || !cam_up.is_finite() {
+        return PointerRay {}
+    }
+
+    let vw = pick_finite(viewport_width, 1280.0)
+    let vh = pick_finite(viewport_height, 720.0)
+    let safe_vw = if vw > 1.0 { vw } else { 1280.0 }
+    let safe_vh = if vh > 1.0 { vh } else { 720.0 }
+    let aspect = std.f32.clamp(safe_vw / safe_vh, 0.25, 8.0)
+
+    let safe_fov = std.f32.clamp(pick_finite(fov_y_rad, CAMERA_FOV_Y_RAD), 0.2, 2.6)
+    let tan_half_y = std.f32.tan(safe_fov * 0.5)
+    let tan_half_x = tan_half_y * aspect
+
+    let ndc_x = std.f32.clamp(pick_finite(pointer_ndc_x, 0.0), -1.0, 1.0)
+    let ndc_y = std.f32.clamp(pick_finite(pointer_ndc_y, 0.0), -1.0, 1.0)
+
+    let raw_dir = cam_fwd
+        .add(cam_right.scale(ndc_x * tan_half_x))
+        .add(cam_up.scale(ndc_y * tan_half_y))
+    let len_sq = raw_dir.length_sq()
+    if !std.f32.is_finite(len_sq) || len_sq < 1e-10 {
+        return PointerRay {}
+    }
+
+    PointerRay {
+        origin: cam_pos,
+        dir: raw_dir.scale(1.0 / std.f32.sqrt(len_sq)),
+        valid: 1u32,
+    }
+}
+
+/// Ray-sphere intersection returning the closest hit distance `t > min_t`, or `-1.0` on miss.
+@budget(max_heap_allocs: 0)
+pub fn ray_intersects_sphere(
+    ray: PointerRay,
+    center: math.Vec3,
+    radius: f32,
+    min_t: f32,
+) -> f32 {
+    if ray.valid == 0u32 || !center.is_finite() || !std.f32.is_finite(radius) || radius <= 0.0 {
+        return -1.0
+    }
+    let oc = ray.origin.sub(center)
+    let b = oc.dot(ray.dir)
+    let c = oc.length_sq() - radius * radius
+    let disc = b * b - c
+    if !std.f32.is_finite(disc) || disc < 0.0 {
+        return -1.0
+    }
+    let sqrt_d = std.f32.sqrt(disc)
+    let t0 = -b - sqrt_d
+    if t0 > min_t {
+        return t0
+    }
+    let t1 = -b + sqrt_d
+    if t1 > min_t {
+        return t1
+    }
+    -1.0
+}
+
+/// Enforces Entry Portal aperture clipping for 3D ray picking:
+/// when `camera.z > 0.25`, any `-Z` target is pickable ONLY if the ray passes inside
+/// `aperture_world_radius` on the `z = 0.0` portal plane.
+@budget(max_heap_allocs: 0)
+pub fn ray_passes_entry_portal_aperture(
+    ray: PointerRay,
+    hit_point: math.Vec3,
+    aperture_world_radius: f32,
+) -> bool {
+    if ray.origin.z <= INNER_SKY_PORTAL_CROSSING_Z {
+        return true
+    }
+    if hit_point.z >= 0.0 {
+        return true
+    }
+    if !std.f32.is_finite(aperture_world_radius) || aperture_world_radius <= INNER_SKY_PORTAL_SEALED_RADIUS {
+        return false
+    }
+    if ray.dir.z >= -1e-6 {
+        return false
+    }
+    let t_plane = -ray.origin.z / ray.dir.z
+    if t_plane <= 0.0 {
+        return false
+    }
+    let hx = ray.origin.x + ray.dir.x * t_plane
+    let hy = ray.origin.y + ray.dir.y * t_plane
+    std.f32.hypot(hx, hy) <= aperture_world_radius
+}
+
+/// Performs allocation-free closest-hit 3D raycast picking across the `Companion Robot`
+/// and all loaded/visible `Sanctuaries`, respecting `Entry Portal` aperture clipping and
+/// prioritizing the `Companion Robot` over the broader `Python & AI` bounding sphere.
+@budget(max_heap_allocs: 0)
+pub fn pick_scene_target(
+    input: FrameInput,
+    intro_dismissed: u32,
+    cam_pos: math.Vec3,
+    cam_fwd: math.Vec3,
+    cam_right: math.Vec3,
+    cam_up: math.Vec3,
+    fov_y_rad: f32,
+    aperture_world_radius: f32,
+    focused_sanctuary_id: u32,
+    sanctuary_loaded_mask: u32,
+    robot_hitbox_center: math.Vec3,
+    robot_hitbox_radius: f32,
+) -> PickResult {
+    if intro_dismissed == 0u32 || input.pointer_active == 0u32 || input.is_dragging != 0u32 {
+        return PickResult {}
+    }
+
+    let ray = unproject_pointer_ray(
+        cam_pos,
+        cam_fwd,
+        cam_right,
+        cam_up,
+        fov_y_rad,
+        input.viewport_width,
+        input.viewport_height,
+        input.pointer_ndc_x,
+        input.pointer_ndc_y,
+    )
+    if ray.valid == 0u32 {
+        return PickResult {}
+    }
+
+    let best_target: u32 = HOVER_TARGET_NONE
+    let best_t: f32 = 1e30
+    let best_hit = math.Vec3.ZERO
+    let hit_robot = false
+
+    // 1. Companion Robot sphere (prioritized over the broader Python & AI Sanctuary sphere)
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_PYTHON_AI)) != 0u32 && robot_hitbox_radius > 0.0 {
+        let t_robot = ray_intersects_sphere(ray, robot_hitbox_center, robot_hitbox_radius, PICK_MIN_RAY_T)
+        if t_robot > PICK_MIN_RAY_T {
+            let hp = ray.origin.add(ray.dir.scale(t_robot))
+            if ray_passes_entry_portal_aperture(ray, hp, aperture_world_radius) {
+                best_target = HOVER_TARGET_COMPANION_ROBOT
+                best_t = t_robot
+                best_hit = hp
+                hit_robot = true
+            }
+        }
+    }
+
+    // 2. Loaded/visible Sanctuaries in the Sanctuary Fan (skip currently focused Sanctuary,
+    //    and yield Python & AI's outer sphere whenever the Companion Robot inside it was hit)
+    for sid in 0u32..MAX_SANCTUARIES {
+        if (sanctuary_loaded_mask & (1u32 << sid)) == 0u32 {
+            continue
+        }
+        if sid == focused_sanctuary_id {
+            continue
+        }
+        if hit_robot && sid == SANCTUARY_ID_PYTHON_AI {
+            continue
+        }
+
+        let spec = sanctuary_fan_spec(sid)
+        let t_sanc = ray_intersects_sphere(ray, spec.position, spec.bounding_radius, PICK_MIN_RAY_T)
+        if t_sanc > PICK_MIN_RAY_T && t_sanc < best_t {
+            let hp = ray.origin.add(ray.dir.scale(t_sanc))
+            if ray_passes_entry_portal_aperture(ray, hp, aperture_world_radius) {
+                best_target = HOVER_TARGET_SANCTUARY_BASE + sid
+                best_t = t_sanc
+                best_hit = hp
+            }
+        }
+    }
+
+    if best_target == HOVER_TARGET_NONE {
+        return PickResult {}
+    }
+
+    PickResult {
+        target_id: best_target,
+        distance: best_t,
+        hit_point: best_hit,
+    }
+}
+
+/// Dispatches a 3D pointer click on a picked target ID:
+/// - `HOVER_TARGET_COMPANION_ROBOT (10)`: triggers the 1.6s Companion Robot reaction envelope
+///   and smoothly focuses Python & AI Act 3 (Q&A act) if already inspecting Python & AI,
+///   or Python & AI Act 1 (act 0) when clicking from outside.
+/// - `1..7` (`HOVER_TARGET_SANCTUARY_BASE + sid`): glides smoothly along One Thread to that
+///   Sanctuary's Act 1 tour stop.
+@budget(max_heap_allocs: 0)
+pub fn apply_3d_pick_click(
+    target_id: u32,
+    active_sanctuary_id: u32,
+    time_sec: f32,
+    mut flight: UnifiedFlightState,
+    mut robot: CompanionRobotState,
+    mut editorial: EditorialState,
+) -> u32 {
+    if target_id == HOVER_TARGET_COMPANION_ROBOT {
+        trigger_companion_robot_reaction(mut robot, time_sec)
+        editorial.robot_reaction_count += 1u32
+        editorial.last_robot_reaction_time = time_sec
+        robot.last_seen_editorial_reaction_count = editorial.robot_reaction_count
+
+        let target_act: u32 = if active_sanctuary_id == SANCTUARY_ID_PYTHON_AI { 2u32 } else { 0u32 }
+        flight.timeline_target = get_sanctuary_act_timeline_center(SANCTUARY_ID_PYTHON_AI, target_act)
+        flight.jump_active = 1u32
+        return 1u32
+    }
+
+    if target_id >= HOVER_TARGET_SANCTUARY_BASE
+        && target_id < HOVER_TARGET_SANCTUARY_BASE + MAX_SANCTUARIES
+    {
+        let clicked_sid = target_id - HOVER_TARGET_SANCTUARY_BASE
+        flight.timeline_target = get_sanctuary_act_timeline_center(clicked_sid, 0u32)
+        flight.jump_active = 1u32
+        return 1u32
+    }
+
+    0u32
+}

@@ -1,0 +1,666 @@
+namespace painted_ignition
+
+// Articulated Companion Robot hierarchical kinematics, smooth visitor gaze tracking,
+// breathing hover-wave rings, 1.6-second Q&A / 3D-click reaction choreography,
+// Point Light Slot 3 modulation, and procedural expanding pool reaction ripple rings.
+// All runtime state is flat @repr(C) @derive(Copy) and frame stepping is @budget(max_heap_allocs: 0).
+
+pub const ROBOT_DEFAULT_SCALE: f32 = 1.48
+pub const ROBOT_DEFAULT_ROOT_Y: f32 = 0.95
+pub const ROBOT_PICK_LOCAL_RADIUS: f32 = 2.1
+pub const ROBOT_PICK_LOCAL_CENTER_Y: f32 = 0.5
+pub const ROBOT_GAZE_PITCH_LIMIT_RAD: f32 = 0.22
+pub const ROBOT_GAZE_DAMP_RATE: f32 = 3.8
+pub const ROBOT_REACTION_DURATION_SEC: f32 = 1.6
+
+// Reflecting pool geometry & Point Light Slot 3 constants (reference-digest.md Sections 3.1 & 4)
+pub const PYTHON_AI_POOL_RADIUS: f32 = 5.2
+pub const PYTHON_AI_POOL_RIPPLE_LOCAL_Y: f32 = 0.39 // pool_water at 0.25 + 0.14 surface lift
+pub const ROBOT_UNDER_RIPPLE_STROKES: u32 = 42u32
+pub const PYTHON_POOL_RIPPLE_STROKES: u32 = 36u32
+
+pub const ROBOT_LIGHT_SLOT_INDEX: u64 = 3u64
+pub const ROBOT_LIGHT_RANGE: f32 = 22.0
+pub const ROBOT_LIGHT_MAX_CAM_DIST: f32 = 62.0
+pub const ROBOT_LIGHT_COL_R: f32 = 0.45
+pub const ROBOT_LIGHT_COL_G: f32 = 0.80
+pub const ROBOT_LIGHT_COL_B: f32 = 0.96
+
+@repr(C) @derive(Copy)
+pub struct CompanionRobotRippleSlots {
+    pub robot_under_ripple: BatchSlice = BatchSlice {}
+    pub python_pool_ripple: BatchSlice = BatchSlice {}
+}
+
+@repr(C) @derive(Copy)
+pub struct CompanionRobotState {
+    pub initialized: u32 = 0u32
+    pub chassis_yaw: f32 = -0.5531
+    pub chassis_pitch: f32 = 0.0
+    pub chassis_roll: f32 = 0.0
+    pub chassis_quat: math.Quat = math.Quat.IDENTITY
+    pub chassis_pos: math.Vec3 = math.Vec3.new(163.0, 20.95, -320.0)
+    pub robot_scale: f32 = ROBOT_DEFAULT_SCALE
+    pub reaction_start_time: f32 = -10.0
+    pub since_react: f32 = 10.0
+    pub react_progress: f32 = 0.0
+    pub react_env: f32 = 0.0
+    pub react_active: u32 = 0u32
+    pub last_seen_editorial_reaction_count: u32 = 0u32
+}
+
+priv fn cr_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn cr_wrap_pi(angle: f32) -> f32 {
+    if !std.f32.is_finite(angle) {
+        return 0.0
+    }
+    std.f32.rem_euclid(angle + std.f32.PI, std.f32.TAU) - std.f32.PI
+}
+
+/// Converts Three.js-compatible `'YXZ'` intrinsic Euler angles `(pitch_x, yaw_y, roll_z)`
+/// into a unit quaternion (`Q_y(yaw) * Q_x(pitch) * Q_z(roll)`).
+@budget(max_heap_allocs: 0)
+pub fn quat_from_euler_yxz(pitch_x: f32, yaw_y: f32, roll_z: f32) -> math.Quat {
+    let qy = math.Quat.from_axis_angle(math.Vec3.Y, yaw_y)
+    let qx = math.Quat.from_axis_angle(math.Vec3.X, pitch_x)
+    let qz = math.Quat.from_axis_angle(math.Vec3.Z, roll_z)
+    glider_quat_mul(glider_quat_mul(qy, qx), qz)
+}
+
+/// Converts Three.js-compatible `'XYZ'` intrinsic Euler angles `(rx, ry, rz)`
+/// into a unit quaternion (`Q_x(rx) * Q_y(ry) * Q_z(rz)`).
+@budget(max_heap_allocs: 0)
+pub fn quat_from_euler_xyz(rx: f32, ry: f32, rz: f32) -> math.Quat {
+    let qx = math.Quat.from_axis_angle(math.Vec3.X, rx)
+    let qy = math.Quat.from_axis_angle(math.Vec3.Y, ry)
+    let qz = math.Quat.from_axis_angle(math.Vec3.Z, rz)
+    glider_quat_mul(glider_quat_mul(qx, qy), qz)
+}
+
+/// Neutral upright Companion Robot state facing the Python & AI Sanctuary Fan approach direction.
+@budget(max_heap_allocs: 0)
+pub fn CompanionRobotState.neutral() -> CompanionRobotState {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_PYTHON_AI)
+    CompanionRobotState {
+        initialized: 0u32,
+        chassis_yaw: spec.diorama_yaw,
+        chassis_pitch: 0.0,
+        chassis_roll: 0.0,
+        chassis_quat: quat_from_euler_yxz(0.0, spec.diorama_yaw, 0.0),
+        chassis_pos: math.Vec3.new(
+            spec.position.x,
+            spec.position.y + ROBOT_DEFAULT_ROOT_Y,
+            spec.position.z,
+        ),
+        robot_scale: ROBOT_DEFAULT_SCALE,
+        reaction_start_time: -10.0,
+        since_react: 10.0,
+        react_progress: 0.0,
+        react_env: 0.0,
+        react_active: 0u32,
+        last_seen_editorial_reaction_count: 0u32,
+    }
+}
+
+/// Evaluates the 1.6-second reaction choreography envelope at `time_sec`,
+/// returning `(react_active, since_react, react_progress, react_env)`.
+@budget(max_heap_allocs: 0)
+pub fn eval_companion_robot_reaction_envelope(
+    reaction_start_time: f32,
+    time_sec: f32,
+) -> (u32, f32, f32, f32) {
+    let t = cr_finite(time_sec, 0.0)
+    let start = cr_finite(reaction_start_time, -10.0)
+    let since = t - start
+    if since >= 0.0 && since < ROBOT_REACTION_DURATION_SEC {
+        let progress = std.f32.clamp(since / ROBOT_REACTION_DURATION_SEC, 0.0, 1.0)
+        let env = std.f32.sin(progress * std.f32.PI)
+        return (1u32, since, progress, env)
+    }
+    (0u32, since, 0.0, 0.0)
+}
+
+/// Starts a fresh 1.6-second reaction choreography envelope at `time_sec`.
+@budget(max_heap_allocs: 0)
+pub fn trigger_companion_robot_reaction(mut robot: CompanionRobotState, time_sec: f32) {
+    robot.reaction_start_time = cr_finite(time_sec, 0.0)
+    robot.since_react = 0.0
+    robot.react_progress = 0.0
+    robot.react_env = 0.0
+    robot.react_active = 1u32
+}
+
+/// Detects new Q&A prompt selections in `EditorialState` and starts the 1.6s reaction envelope.
+@budget(max_heap_allocs: 0)
+pub fn sync_companion_robot_editorial_reaction(
+    mut robot: CompanionRobotState,
+    editorial_reaction_count: u32,
+    time_sec: f32,
+) {
+    if editorial_reaction_count != robot.last_seen_editorial_reaction_count {
+        robot.last_seen_editorial_reaction_count = editorial_reaction_count
+        trigger_companion_robot_reaction(mut robot, time_sec)
+    }
+}
+
+priv fn robot_scale_from_desc(desc: SanctuaryDesc) -> f32 {
+    if std.f32.is_finite(desc.pivots[0u64]) && desc.pivots[0u64] > 0.01 {
+        desc.pivots[0u64]
+    } else {
+        ROBOT_DEFAULT_SCALE
+    }
+}
+
+priv fn robot_root_y_from_desc(desc: SanctuaryDesc) -> f32 {
+    if std.f32.is_finite(desc.pivots[1u64]) && std.f32.abs(desc.pivots[1u64]) > 1e-4 {
+        desc.pivots[1u64]
+    } else {
+        ROBOT_DEFAULT_ROOT_Y
+    }
+}
+
+/// Computes the world-space 3D picking sphere `(center, world_radius)` for the Companion Robot:
+/// `world_radius = 2.1 * robot_scale = 3.108` centered at `[163.0, 20.0 + robot_y_hover + 0.5 * robot_scale, -320.0]`.
+@budget(max_heap_allocs: 0)
+pub fn compute_companion_robot_hitbox(
+    robot: CompanionRobotState,
+    desc: SanctuaryDesc,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> (math.Vec3, f32) {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_PYTHON_AI)
+    let scale = robot_scale_from_desc(desc)
+    let root_y = robot_root_y_from_desc(desc)
+    let t = cr_finite(time_sec, 0.0)
+    let (react_active, _, react_progress, react_env) = eval_companion_robot_reaction_envelope(
+        robot.reaction_start_time,
+        t,
+    )
+    let hover_bob = if reduced_motion { 0.0 } else { std.f32.sin(t * 1.45) * 0.30 }
+    let hop_y = if react_active != 0u32 {
+        react_env * 0.42 + std.f32.sin(react_progress * std.f32.TAU) * 0.08 * react_env
+    } else {
+        0.0
+    }
+    let chassis_y = spec.position.y + root_y + hover_bob + hop_y
+    let center = math.Vec3.new(
+        spec.position.x,
+        chassis_y + ROBOT_PICK_LOCAL_CENTER_Y * scale,
+        spec.position.z,
+    )
+    (center, ROBOT_PICK_LOCAL_RADIUS * scale)
+}
+
+/// Steps the Companion Robot's chassis hover/hop vertical motion, smooth visitor gaze tracking
+/// (pitch clamped strictly to `[-0.22, +0.22]` rad, slerp rate `min(1.0, dt * 3.8)`),
+/// gentle idle roll, and 1.6-second reaction envelope with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn step_companion_robot(
+    mut robot: CompanionRobotState,
+    desc: SanctuaryDesc,
+    camera_pos: math.Vec3,
+    glider_pos: math.Vec3,
+    focused_sanctuary_id: u32,
+    time_sec: f32,
+    dt_sec: f32,
+    reduced_motion: bool,
+) {
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_PYTHON_AI)
+    let scale = robot_scale_from_desc(desc)
+    let root_y = robot_root_y_from_desc(desc)
+    let t = cr_finite(time_sec, 0.0)
+    let dt = std.f32.clamp(cr_finite(dt_sec, 0.0166667), 0.0, 0.1)
+
+    let (react_active, since_react, react_progress, react_env) = eval_companion_robot_reaction_envelope(
+        robot.reaction_start_time,
+        t,
+    )
+    robot.react_active = react_active
+    robot.since_react = since_react
+    robot.react_progress = react_progress
+    robot.react_env = react_env
+    robot.robot_scale = scale
+
+    let hover_bob = if reduced_motion { 0.0 } else { std.f32.sin(t * 1.45) * 0.30 }
+    let hop_y = if react_active != 0u32 {
+        react_env * 0.42 + std.f32.sin(react_progress * std.f32.TAU) * 0.08 * react_env
+    } else {
+        0.0
+    }
+
+    let chassis_pos = math.Vec3.new(
+        spec.position.x,
+        spec.position.y + root_y + hover_bob + hop_y,
+        spec.position.z,
+    )
+    robot.chassis_pos = chassis_pos
+
+    // Gaze target: visitor camera when focused on Python & AI, otherwise the Explorer Glider
+    let aim_target = if focused_sanctuary_id == SANCTUARY_ID_PYTHON_AI {
+        camera_pos
+    } else {
+        glider_pos
+    }
+    let dx = cr_finite(aim_target.x - chassis_pos.x, 0.0)
+    let dy = cr_finite(aim_target.y - chassis_pos.y, 0.0)
+    let dz = cr_finite(aim_target.z - chassis_pos.z, 1.0)
+    let horiz_len = std.f32.max(1e-4, std.f32.hypot(dx, dz))
+
+    let target_yaw = std.f32.atan2(dx, dz)
+    let target_pitch = std.f32.clamp(
+        -std.f32.atan2(dy, horiz_len) * 0.32,
+        -ROBOT_GAZE_PITCH_LIMIT_RAD,
+        ROBOT_GAZE_PITCH_LIMIT_RAD,
+    )
+    let target_roll = if reduced_motion { 0.0 } else { std.f32.sin(t * 0.9) * 0.035 }
+    let target_quat = quat_from_euler_yxz(target_pitch, target_yaw, target_roll)
+
+    if robot.initialized == 0u32 {
+        robot.chassis_yaw = spec.diorama_yaw
+        robot.chassis_pitch = 0.0
+        robot.chassis_roll = 0.0
+        robot.chassis_quat = quat_from_euler_yxz(0.0, spec.diorama_yaw, 0.0)
+        robot.initialized = 1u32
+    }
+
+    let alpha = if reduced_motion {
+        1.0
+    } else {
+        std.f32.min(1.0, dt * ROBOT_GAZE_DAMP_RATE)
+    }
+
+    let yaw_delta = cr_wrap_pi(target_yaw - robot.chassis_yaw)
+    robot.chassis_yaw = cr_wrap_pi(robot.chassis_yaw + yaw_delta * alpha)
+    robot.chassis_pitch = std.f32.clamp(
+        std.f32.lerp(robot.chassis_pitch, target_pitch, alpha),
+        -ROBOT_GAZE_PITCH_LIMIT_RAD,
+        ROBOT_GAZE_PITCH_LIMIT_RAD,
+    )
+    robot.chassis_roll = std.f32.lerp(robot.chassis_roll, target_roll, alpha)
+    robot.chassis_quat = glider_quat_slerp(robot.chassis_quat, target_quat, alpha)
+}
+
+/// Computes the hierarchical world-space `model_matrix` (`chassis_world * local_part`)
+/// for all 9 `Companion Robot` PISB1 layers (`roles 31..39`).
+@budget(max_heap_allocs: 0)
+pub fn compute_companion_robot_layer_model_matrix(
+    desc: SanctuaryDesc,
+    layer_role: u32,
+    robot: CompanionRobotState,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> [f32; 16] {
+    let t = cr_finite(time_sec, 0.0)
+    let scale = if robot.initialized != 0u32 && robot.robot_scale > 0.01 {
+        robot.robot_scale
+    } else {
+        robot_scale_from_desc(desc)
+    }
+    let spec = sanctuary_fan_spec(SANCTUARY_ID_PYTHON_AI)
+    let chassis_pos = if robot.initialized != 0u32 {
+        robot.chassis_pos
+    } else {
+        math.Vec3.new(spec.position.x, spec.position.y + robot_root_y_from_desc(desc), spec.position.z)
+    }
+    let chassis_quat = if robot.initialized != 0u32 {
+        robot.chassis_quat
+    } else {
+        quat_from_euler_yxz(0.0, spec.diorama_yaw, 0.0)
+    }
+
+    let chassis_mat = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.splat(scale),
+        chassis_quat,
+        chassis_pos,
+    )
+
+    let idle_s: f32 = if reduced_motion { 0.0 } else { 1.0 }
+    let react_env = if robot.react_active != 0u32 { robot.react_env } else { 0.0 }
+    let since_react = if robot.react_active != 0u32 { robot.since_react } else { 0.0 }
+
+    let local_pos = math.Vec3.ZERO
+    let local_rot = math.Quat.IDENTITY
+    let local_scale = math.Vec3.ONE
+
+    if layer_role == ROLE_ROBOT_HEAD_SOLID || layer_role == ROLE_ROBOT_HEAD_GLOW {
+        let head_y = 1.62 + std.f32.sin(t * 2.2) * 0.03 * idle_s + react_env * 0.05
+        let rx = std.f32.sin(t * 1.15) * 0.045 * idle_s
+            + std.f32.sin(since_react * std.f32.PI * 3.2) * 0.24 * react_env
+        let ry = std.f32.sin(t * 0.65) * 0.08 * idle_s
+        let rz = std.f32.cos(t * 0.78) * 0.05 * idle_s
+            + std.f32.sin(since_react * std.f32.PI * 1.4) * 0.14 * react_env
+        local_pos = math.Vec3.new(0.0, head_y, 0.0)
+        local_rot = quat_from_euler_xyz(rx, ry, rz)
+    } else if layer_role == ROLE_ROBOT_LEFT_ARM {
+        local_pos = math.Vec3.new(
+            -1.36 - react_env * 0.08,
+            0.12 + std.f32.sin(t * 1.85 + 0.6) * 0.075 * idle_s,
+            0.08,
+        )
+        let rx = 0.06 + std.f32.sin(t * 1.5) * 0.08 * idle_s
+        let ry: f32 = 0.12
+        let rz = -0.24 - std.f32.sin(t * 1.2) * 0.06 * idle_s - react_env * 0.16
+        local_rot = quat_from_euler_xyz(rx, ry, rz)
+    } else if layer_role == ROLE_ROBOT_RIGHT_ARM {
+        local_pos = math.Vec3.new(
+            1.36 + react_env * 0.14,
+            0.12 + std.f32.sin(t * 1.85 + 2.2) * 0.075 * idle_s + react_env * 0.52,
+            0.08 + react_env * 0.18,
+        )
+        let rx = 0.06 - react_env * 0.28 - std.f32.sin(t * 1.5) * 0.08 * idle_s
+        let ry: f32 = -0.12
+        let rz = 0.24
+            + std.f32.sin(t * 1.2) * 0.06 * idle_s
+            + react_env * 1.05
+            + std.f32.sin(since_react * 15.0) * 0.26 * react_env
+        local_rot = quat_from_euler_xyz(rx, ry, rz)
+    } else if layer_role >= ROLE_ROBOT_HOVER_WAVE_0 && layer_role <= ROLE_ROBOT_HOVER_WAVE_2 {
+        let wi = (layer_role - ROLE_ROBOT_HOVER_WAVE_0).to_f32()
+        let phase = if reduced_motion {
+            wi / 3.0
+        } else {
+            std.f32.fract(t * 0.65 + wi / 3.0)
+        }
+        let s_xz = 0.78 + phase * 0.55 + react_env * 0.14
+        local_pos = math.Vec3.new(0.0, -1.48 - phase * 0.85, 0.0)
+        local_scale = math.Vec3.new(s_xz, 1.0, s_xz)
+    } else {
+        // ROLE_ROBOT_TORSO_SOLID (33) & ROLE_ROBOT_TORSO_GLOW (34): fixed at chassis origin
+        return mat4_to_cols_array(chassis_mat)
+    }
+
+    let local_mat = math.Mat4.from_scale_rotation_translation(local_scale, local_rot, local_pos)
+    mat4_to_cols_array(chassis_mat.mul(local_mat))
+}
+
+/// Computes per-layer opacity for `Python & AI` additive/glow layers (`roles 30, 32, 34, 37..39`).
+@budget(max_heap_allocs: 0)
+pub fn compute_python_ai_layer_opacity(
+    layer_blend: u32,
+    layer_role: u32,
+    awaken: f32,
+    pulse_boost: f32,
+    robot: CompanionRobotState,
+    time_sec: f32,
+    reduced_motion: bool,
+) -> f32 {
+    if layer_blend == BLEND_OPAQUE {
+        return 1.0
+    }
+    let t = cr_finite(time_sec, 0.0)
+    let react_env = if robot.react_active != 0u32 { robot.react_env } else { 0.0 }
+    let glow_amt = std.f32.clamp(awaken + pulse_boost * 0.45 + react_env * 0.35, 0.0, 1.25)
+
+    if layer_role >= ROLE_ROBOT_HOVER_WAVE_0 && layer_role <= ROLE_ROBOT_HOVER_WAVE_2 {
+        let wi = (layer_role - ROLE_ROBOT_HOVER_WAVE_0).to_f32()
+        let phase = if reduced_motion {
+            wi / 3.0
+        } else {
+            std.f32.fract(t * 0.65 + wi / 3.0)
+        }
+        return std.f32.min(1.0, (1.0 - phase) * 0.9 * (0.55 + glow_amt * 0.45))
+    }
+
+    if layer_role == ROLE_PY_POOL_GLINT {
+        let shimmer = if reduced_motion {
+            1.0
+        } else {
+            0.86 + 0.14 * std.f32.sin(t * 1.9)
+        }
+        let pulse_lift = 1.0 + pulse_boost * 0.65
+        return std.f32.clamp((0.14 + awaken * 0.78 + react_env * 0.45) * pulse_lift * shimmer, 0.0, 1.35)
+    }
+
+    if layer_role == ROLE_ROBOT_HEAD_GLOW || layer_role == ROLE_ROBOT_TORSO_GLOW {
+        let pulse_lift = 1.0 + pulse_boost * 0.45
+        return std.f32.clamp((0.45 + glow_amt * 0.55 + react_env * 0.35) * pulse_lift, 0.0, 1.35)
+    }
+
+    let pulse_lift = 1.0 + pulse_boost * 0.65
+    std.f32.clamp((0.10 + awaken * 0.84) * pulse_lift, 0.0, 1.25)
+}
+
+/// Populates shared Point Light Slot 3 for the `Python & AI` Companion Robot when `cam_dist < 62`.
+@budget(max_heap_allocs: 0)
+pub fn write_companion_robot_point_light(
+    robot: CompanionRobotState,
+    awaken: f32,
+    pulse_boost: f32,
+    cam_dist: f32,
+    mut plan: FramePlan,
+) {
+    if !std.f32.is_finite(cam_dist) || cam_dist >= ROBOT_LIGHT_MAX_CAM_DIST {
+        return
+    }
+    let fade = 1.0 - std.f32.smoothstep(52.0, ROBOT_LIGHT_MAX_CAM_DIST, cam_dist)
+    if fade <= 0.001 {
+        return
+    }
+    let react_env = if robot.react_active != 0u32 { robot.react_env } else { 0.0 }
+    let glow_amt = std.f32.clamp(awaken + pulse_boost * 0.45, 0.0, 1.25)
+    let intensity = (0.45 + glow_amt * 0.65 + react_env * 0.65) * fade
+
+    let base = ROBOT_LIGHT_SLOT_INDEX * 4u64
+    plan.point_light_pos[base + 0u64] = robot.chassis_pos.x
+    plan.point_light_pos[base + 1u64] = robot.chassis_pos.y - 0.8
+    plan.point_light_pos[base + 2u64] = robot.chassis_pos.z
+    plan.point_light_pos[base + 3u64] = 1.0 / (ROBOT_LIGHT_RANGE * ROBOT_LIGHT_RANGE)
+    plan.point_light_col[base + 0u64] = ROBOT_LIGHT_COL_R
+    plan.point_light_col[base + 1u64] = ROBOT_LIGHT_COL_G
+    plan.point_light_col[base + 2u64] = ROBOT_LIGHT_COL_B
+    plan.point_light_col[base + 3u64] = intensity
+}
+
+// ============================================================================
+// Procedural Expanding Reaction Ripple Ring Stroke Clouds (Static Init Slices)
+// ============================================================================
+
+priv fn build_ripple_ring_stroke_cloud(
+    count: u32,
+    radius: f32,
+    hex_primary: u32,
+    hex_secondary: u32,
+    stroke_width: f32,
+    emit: f32,
+    seed: u32,
+) -> StrokeBuffer {
+    let buf = StrokeBuffer.with_capacity(count)
+    let rng = SeededRng.new(seed)
+    let flags = StrokeFlags {
+        facing: STROKE_FACING_SURFACE,
+        unlit: true,
+        nofog: false,
+        motion: STROKE_MOTION_SWIRL,
+        body: STROKE_BODY_WATER,
+        portal_clip: true,
+    }
+
+    for i in 0u32..count {
+        let ang = (i.to_f32() / count.to_f32()) * std.f32.TAU + (next_f32(mut rng) - 0.5) * 0.08
+        let r = radius * (0.94 + next_f32(mut rng) * 0.12)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let arc_len = ((std.f32.TAU * r) / count.to_f32()) * 1.42
+        let m = i % 3u32
+        let brush = if m == 0u32 {
+            BRUSH_LINER
+        } else if m == 1u32 {
+            BRUSH_DRY_ROUND
+        } else {
+            BRUSH_WASH
+        }
+        let hex_c = if (i % 3u32) == 0u32 { hex_secondary } else { hex_primary }
+
+        add_stroke(mut buf, StrokeSpec {
+            pos: math.Vec3.new(ca * r, (next_f32(mut rng) - 0.5) * 0.02, sa * r),
+            part_id: 0.0,
+            dir: math.Vec3.new(-sa, 0.0, ca),
+            len: arc_len,
+            normal: math.Vec3.Y,
+            wid: stroke_width * (0.80 + next_f32(mut rng) * 0.40),
+            color: hex_to_linear_rgb(hex_c, 0.0),
+            emit: emit,
+            seed: next_f32(mut rng),
+            brush: brush,
+            flags: flags,
+            delay: 0.01,
+            bend: 0.14,
+            sway: 0.22,
+        })
+    }
+    buf
+}
+
+/// Builds and packs the 2 static procedural Companion Robot reaction ripple slices
+/// into the static stroke slab during `ignition_init`:
+/// - `robot_under_ripple`: 42 additive strokes, unit circle r = 1.1, `#74d6ff` / `#fff0d8`
+/// - `python_pool_ripple`: 36 additive strokes, unit circle r = 1.0, `#78d8ff` / `#e6f5ff`
+pub fn pack_companion_robot_ripples_into_slab(
+    mut dst_strokes: [f32],
+    start_cursor: u32,
+) -> (CompanionRobotRippleSlots, u32) {
+    let under_buf = build_ripple_ring_stroke_cloud(
+        ROBOT_UNDER_RIPPLE_STROKES,
+        1.1,
+        0x74_D6FFu32,
+        0xFF_F0D8u32,
+        0.16,
+        1.35,
+        6201u32,
+    )
+    let pool_buf = build_ripple_ring_stroke_cloud(
+        PYTHON_POOL_RIPPLE_STROKES,
+        1.0,
+        0x78_D8FFu32,
+        0xE6_F5FFu32,
+        0.18,
+        1.30,
+        6239u32,
+    )
+
+    let c0 = start_cursor
+    let n_under = copy_into_slab(under_buf, mut dst_strokes, c0)
+    let bs_under = bounding_sphere(under_buf)
+    let under_slice = BatchSlice {
+        first_stroke: c0,
+        stroke_count: n_under,
+        bounding_sphere: [bs_under.center.x, bs_under.center.y, bs_under.center.z, bs_under.radius],
+    }
+
+    let c1 = c0 + n_under
+    let n_pool = copy_into_slab(pool_buf, mut dst_strokes, c1)
+    let bs_pool = bounding_sphere(pool_buf)
+    let pool_slice = BatchSlice {
+        first_stroke: c1,
+        stroke_count: n_pool,
+        bounding_sphere: [bs_pool.center.x, bs_pool.center.y, bs_pool.center.z, bs_pool.radius],
+    }
+
+    let slots = CompanionRobotRippleSlots {
+        robot_under_ripple: under_slice,
+        python_pool_ripple: pool_slice,
+    }
+    (slots, c1 + n_pool)
+}
+
+/// Emits the 2 expanding additive reaction ripple ring DrawBatches while `0 <= since_react < 1.6`
+/// and `Python & AI` is loaded and visible past the Entry Portal.
+@budget(max_heap_allocs: 0)
+pub fn emit_companion_robot_ripple_batches(
+    robot: CompanionRobotState,
+    slots: CompanionRobotRippleSlots,
+    py_desc: SanctuaryDesc,
+    sanctuary_loaded_mask: u32,
+    camera_pos: math.Vec3,
+    aperture_world_radius: f32,
+    time_sec: f32,
+    mut plan: FramePlan,
+) {
+    if robot.react_active == 0u32 {
+        return
+    }
+    if (sanctuary_loaded_mask & (1u32 << SANCTUARY_ID_PYTHON_AI)) == 0u32 {
+        return
+    }
+    if is_sealed_behind_entry_portal(camera_pos.z, aperture_world_radius) {
+        return
+    }
+
+    let t = cr_finite(time_sec, 0.0)
+    let p = std.f32.clamp(robot.react_progress, 0.0, 1.0)
+    let one_minus_p = std.f32.max(0.0, 1.0 - p)
+    let flags = BATCH_FLAG_DEPTH_TEST | BATCH_FLAG_PORTAL_CLIP
+
+    // 1. Expanding under-robot ripple ring (child of robot chassis)
+    let under_op = std.f32.pow(one_minus_p, 1.35) * 0.95
+    if under_op > 0.004 && slots.robot_under_ripple.stroke_count > 0u32 && plan.batch_count < MAX_DRAW_BATCHES {
+        let scale = if robot.robot_scale > 0.01 { robot.robot_scale } else { ROBOT_DEFAULT_SCALE }
+        let chassis_mat = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.splat(scale),
+            robot.chassis_quat,
+            robot.chassis_pos,
+        )
+        let s_xz = 0.72 + p * 2.15
+        let local_mat = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.new(s_xz, 1.0, s_xz),
+            math.Quat.from_axis_angle(math.Vec3.Y, t * 0.45),
+            math.Vec3.new(0.0, -1.62 - p * 0.95, 0.0),
+        )
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: slots.robot_under_ripple.first_stroke,
+            stroke_count: slots.robot_under_ripple.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: flags,
+            model_matrix: mat4_to_cols_array(chassis_mat.mul(local_mat)),
+            opacity: under_op,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: slots.robot_under_ripple.bounding_sphere,
+        }
+        plan.batch_count += 1u32
+    }
+
+    // 2. Expanding Python & AI reflecting pool surface ripple ring
+    let pool_op = std.f32.pow(one_minus_p, 1.3) * 0.95
+    if pool_op > 0.004 && slots.python_pool_ripple.stroke_count > 0u32 && plan.batch_count < MAX_DRAW_BATCHES {
+        let spec = sanctuary_fan_spec(SANCTUARY_ID_PYTHON_AI)
+        let go_y = cr_finite(py_desc.group_offset[1u64], -3.55)
+        let pool_world_pos = math.Vec3.new(
+            spec.position.x,
+            spec.position.y + go_y + PYTHON_AI_POOL_RIPPLE_LOCAL_Y,
+            spec.position.z,
+        )
+        let s_xz = 0.7 + p * (PYTHON_AI_POOL_RADIUS - 0.8)
+        let pool_mat = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.new(s_xz, 1.0, s_xz),
+            math.Quat.from_axis_angle(math.Vec3.Y, spec.diorama_yaw + t * 0.28),
+            pool_world_pos,
+        )
+        let idx = plan.batch_count.to_u64()
+        plan.batches[idx] = DrawBatch {
+            first_stroke: slots.python_pool_ripple.first_stroke,
+            stroke_count: slots.python_pool_ripple.stroke_count,
+            blend_mode: BLEND_ADDITIVE,
+            flags: flags,
+            model_matrix: mat4_to_cols_array(pool_mat),
+            opacity: pool_op,
+            awaken: 1.0,
+            awaken_age: 10.0,
+            iris_radius: 0.0,
+            retract_radius: 0.0,
+            reveal_head: 2.0,
+            sky_portal_mode: 0.0,
+            sky_palette_tint: 0.0,
+            bounding_sphere: slots.python_pool_ripple.bounding_sphere,
+        }
+        plan.batch_count += 1u32
+    }
+}
